@@ -172,6 +172,109 @@ class ConversationHistoryStoreTest {
     }
 
     @Test
+    fun clockRollbackInsertsLiveMessagesIntoEarlierPagesWithoutReplayingOldBubbles() {
+        withHistoryDirectory("msngr-history-clock-rollback") { directory ->
+            val store = FileConversationHistoryStore(directory, pageSize = 2)
+            store.selectAccount(ACCOUNT)
+            store.merge(mapOf(CONTACT to (1L..6L).map(::message)))
+            store.deselectAccount()
+            store.selectAccount(ACCOUNT)
+            store.loadLatest(CONTACT)
+            val late = message(9).copy(timestampMillis = message(2).timestampMillis)
+            val snapshot = mapOf(CONTACT to listOf(message(1), late, message(7)))
+            repeat(2) { store.merge(snapshot) }
+            assertFalse(1L in store.loadedIds())
+            assertTrue(late in store.messages.value.getValue(CONTACT))
+
+            val reopened = FileConversationHistoryStore(directory, pageSize = 2)
+            reopened.selectAccount(ACCOUNT)
+            reopened.loadLatest(CONTACT)
+            assertEquals(listOf(6L, 7L), reopened.loadedIds())
+            reopened.loadOlder(CONTACT)
+            assertEquals(listOf(4L, 5L, 6L, 7L), reopened.loadedIds())
+            reopened.loadOlder(CONTACT)
+            assertEquals(listOf(9L, 3L, 4L, 5L, 6L, 7L), reopened.loadedIds())
+            reopened.loadOlder(CONTACT)
+            assertEquals(listOf(1L, 2L, 9L, 3L, 4L, 5L, 6L, 7L), reopened.loadedIds())
+        }
+    }
+
+    @Test
+    fun offlineDeliveryPreservesAHistoryPathThatCannotBeListed() {
+        withHistoryDirectory("msngr-history-listing-failure") { directory ->
+            val store = FileConversationHistoryStore(directory)
+            store.selectAccount(ACCOUNT)
+            store.merge(mapOf(CONTACT to listOf(message(2))))
+            val path = directory.walkTopDown().single { it.extension == "bin" }.parentFile!!
+            assertTrue(path.renameTo(File(path.parentFile, "saved-pages")))
+            path.writeText("unrecognized history")
+            assertThrows(IllegalStateException::class.java) { store.persistOfflineMessage(message(1)) }
+            assertEquals("unrecognized history", path.readText())
+        }
+    }
+
+    @Test
+    fun offlineDeliveryKeepsTheCurrentSendingStateOfOtherMessages() {
+        withHistoryDirectory("msngr-history-live-status") { directory ->
+            val store = FileConversationHistoryStore(directory)
+            store.selectAccount(ACCOUNT)
+            val sending = message(2).copy(isSending = true)
+            store.merge(mapOf(CONTACT to listOf(sending)))
+            assertTrue(store.persistOfflineMessage(message(1)))
+            assertEquals(listOf(message(1), sending), store.messages.value[CONTACT])
+        }
+    }
+
+    @Test
+    fun blockedEarlierPageRetainsLateLiveMessagesUntilTheyCanBeSaved() {
+        withHistoryDirectory("msngr-history-late-retry") { directory ->
+            val store = FileConversationHistoryStore(directory, pageSize = 2)
+            store.selectAccount(ACCOUNT)
+            store.merge(mapOf(CONTACT to (1L..5L).map(::message)))
+            val firstPage = directory.walkTopDown().single { it.name == "chunk-00000000.bin" }
+            val original = firstPage.readBytes()
+            firstPage.writeText("unreadable")
+            val late = message(7).copy(timestampMillis = 500L)
+            store.merge(mapOf(CONTACT to listOf(late)))
+            assertEquals("unreadable", firstPage.readText())
+            assertTrue(late in store.messages.value.getValue(CONTACT))
+            store.selectAccount("another-account")
+            firstPage.writeBytes(original)
+            store.selectAccount(ACCOUNT)
+
+            val reopened = FileConversationHistoryStore(directory, pageSize = 2)
+            reopened.selectAccount(ACCOUNT)
+            reopened.loadLatest(CONTACT)
+            while (reopened.pageState().canLoadOlder) reopened.loadOlder(CONTACT)
+            assertEquals(listOf(late) + (1L..5L).map(::message), reopened.messages.value[CONTACT])
+        }
+    }
+
+    @Test
+    fun deliveryUpdateWaitsForItsUnreadablePageWithoutAppendingAnotherCopy() {
+        withHistoryDirectory("msngr-history-unreadable-update") { directory ->
+            val store = FileConversationHistoryStore(directory, pageSize = 2)
+            store.selectAccount(ACCOUNT)
+            store.merge(mapOf(CONTACT to (1L..4L).map(::message)))
+            val first = directory.walkTopDown().single { it.name == "chunk-00000000.bin" }
+            val original = first.readBytes()
+            first.writeText("unreadable")
+            val update = message(2).copy(deliveryError = "Rejected")
+            store.merge(mapOf(CONTACT to listOf(update)))
+            assertEquals(2, directory.historyChunkCount())
+            first.writeBytes(original)
+            store.merge(emptyMap())
+
+            val reopened = FileConversationHistoryStore(directory, pageSize = 2)
+            reopened.selectAccount(ACCOUNT)
+            reopened.loadLatest(CONTACT)
+            assertEquals(listOf(3L, 4L), reopened.loadedIds())
+            reopened.loadOlder(CONTACT)
+            assertEquals(listOf(message(1), update, message(3), message(4)), reopened.messages.value[CONTACT])
+        }
+    }
+
+    @Test
     fun failedGlobalEraseKeepsTheCurrentHistoryAndCanBeRetried() {
         withHistoryDirectory("msngr-history-erase-failure") { directory ->
             val legacy = File(directory.parentFile, "conversation_history.bin")
@@ -182,7 +285,17 @@ class ConversationHistoryStoreTest {
                 // A nonempty directory cannot be deleted as a legacy backup file on any platform.
                 assertTrue(backup.mkdir())
                 backup.resolve("blocking-file").writeText("fixture")
+                val chunk = directory.walkTopDown().single { it.extension == "bin" }
+                val blockedWrite = File(chunk.parentFile, "${chunk.name}.tmp")
+                assertTrue(blockedWrite.mkdir())
+                blockedWrite.resolve("blocking-file").writeText("fixture")
+                merge(mapOf(CONTACT to listOf(message(2))))
+                assertEquals(listOf(1L, 2L), loadedIds())
                 assertThrows(IllegalStateException::class.java) { clearAll() }
+                assertTrue(blockedWrite.deleteRecursively())
+                deselectAccount()
+                selectAccount(ACCOUNT)
+                loadLatest(CONTACT)
                 assertEquals(listOf(1L), loadedIds())
                 assertEquals(1, directory.historyChunkCount())
                 assertTrue(backup.deleteRecursively())
