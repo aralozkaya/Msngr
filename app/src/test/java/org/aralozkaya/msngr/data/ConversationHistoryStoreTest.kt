@@ -219,6 +219,31 @@ class ConversationHistoryStoreTest {
     }
 
     @Test
+    fun clearContactErasesAnInvalidBackupAndItsPendingWrites() {
+        withHistoryDirectory("msngr-history-erase-invalid-backup") { directory ->
+            val store = FileConversationHistoryStore(directory)
+            store.selectAccount(ACCOUNT)
+            store.merge(mapOf(CONTACT to listOf(message(1))))
+            val contact = directory.walkTopDown().single { it.extension == "bin" }.parentFile!!
+            val backup = File(contact.parentFile, "${contact.name}.offline-backup")
+            assertTrue(contact.deleteRecursively())
+            backup.writeText("invalid backup")
+            store.deselectAccount()
+            store.selectAccount(ACCOUNT)
+            store.merge(mapOf(CONTACT to listOf(message(2))))
+            assertEquals(listOf(2L), store.loadedIds())
+
+            store.clearContact(CONTACT)
+            assertFalse(backup.exists())
+            store.deselectAccount()
+            store.selectAccount(ACCOUNT)
+            store.loadLatest(CONTACT)
+            assertTrue(store.loadedIds().isEmpty())
+            assertEquals(0, directory.historyChunkCount())
+        }
+    }
+
+    @Test
     fun failedMigrationPreservesTheLegacyFileForRecovery() {
         withHistoryDirectory("msngr-history-invalid-legacy") { directory ->
             val legacy = File(directory.parentFile, "conversation_history.bin")
@@ -258,6 +283,40 @@ class ConversationHistoryStoreTest {
             while (reopened.pageState().canLoadOlder) reopened.loadOlder(CONTACT)
             assertEquals(entries, reopened.messages.value[CONTACT])
             assertEquals(3, directory.historyChunkCount())
+        }
+    }
+
+    @Test
+    fun deliveryUpdateAfterPartialWriteRecoveryStaysInItsOriginalPage() {
+        withHistoryDirectory("msngr-history-recovered-update") { directory ->
+            val store = FileConversationHistoryStore(directory, pageSize = 2)
+            store.selectAccount(ACCOUNT)
+            store.merge(mapOf(CONTACT to listOf(message(1))))
+            val firstChunk = directory.walkTopDown().single { it.extension == "bin" }
+            val obstruction = File(firstChunk.parentFile, "chunk-00000002.bin.tmp")
+            assertTrue(obstruction.mkdir())
+            File(obstruction, "occupied").writeText("prevent the third page from being written")
+            val batch = (2L..6L).map(::message)
+            store.merge(mapOf(CONTACT to batch))
+            assertEquals(2, directory.historyChunkCount())
+            store.selectAccount("another-account")
+            assertTrue(obstruction.deleteRecursively())
+            store.selectAccount(ACCOUNT)
+            assertEquals(batch, store.messages.value[CONTACT])
+            assertTrue(store.pageState().canLoadOlder)
+
+            val rejected = message(2).copy(deliveryError = "Rejected")
+            store.merge(mapOf(CONTACT to listOf(rejected)))
+            assertTrue(store.pageState().canLoadOlder)
+            assertEquals(3, directory.historyChunkCount())
+            val restarted = FileConversationHistoryStore(directory, pageSize = 2)
+            restarted.selectAccount(ACCOUNT)
+            restarted.loadLatest(CONTACT)
+            assertEquals(listOf(5L, 6L), restarted.loadedIds())
+            restarted.loadOlder(CONTACT)
+            assertEquals(listOf(3L, 4L, 5L, 6L), restarted.loadedIds())
+            restarted.loadOlder(CONTACT)
+            assertEquals(listOf(message(1), rejected) + (3L..6L).map(::message), restarted.messages.value[CONTACT])
         }
     }
 

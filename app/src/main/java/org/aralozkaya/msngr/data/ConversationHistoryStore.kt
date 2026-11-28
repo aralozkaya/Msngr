@@ -205,7 +205,6 @@ internal class FileConversationHistoryStore(
             val currentById = current.messages.associateBy(ChatMessage::id)
             val latest = current.messages.lastOrNull()
             val writes = retry.toMutableMap()
-            var containsUpdates = writes.isNotEmpty()
             for (message in incoming) {
                 if (message.id in retry) {
                     writes[message.id] = message
@@ -213,9 +212,7 @@ internal class FileConversationHistoryStore(
                 }
                 val previous = currentById[message.id]
                 if (previous == message) continue
-                if (previous != null) {
-                    containsUpdates = true
-                } else if (latest != null && CHAT_MESSAGE_COMPARATOR.compare(message, latest) <= 0) {
+                if (previous == null && latest != null && CHAT_MESSAGE_COMPARATOR.compare(message, latest) <= 0) {
                     continue
                 }
                 writes[message.id] = message
@@ -225,22 +222,20 @@ internal class FileConversationHistoryStore(
             val visible = mergeMessageLists(current.messages, writes.values.toList())
             val updated = try {
                 val remaining = writes.toMutableMap()
-                // After a partial write or account switch, a pending ID can be outside the loaded page.
-                val retryChunks = if (retry.isEmpty()) emptyList() else chunkIndices(contactId)
-                if (containsUpdates) {
-                    val indices: Iterable<Int> = if (retry.isEmpty()) {
-                        current.oldestChunkIndex..current.newestChunkIndex
-                    } else {
-                        retryChunks
+                // A recovered message can be visible before its original page has been loaded.
+                val toLocate = writes.keys.filterTo(mutableSetOf()) { it in retry || it in currentById }
+                val indices = if (toLocate.isEmpty()) emptyList() else chunkIndices(contactId)
+                for (index in indices.asReversed()) {
+                    val chunk = readChunk(contactId, index) ?: continue
+                    val replacement = chunk.map { saved ->
+                        toLocate.remove(saved.id)
+                        remaining.remove(saved.id) ?: saved
                     }
-                    for (index in indices) {
-                        val chunk = readChunk(contactId, index) ?: continue
-                        val replacement = chunk.map { remaining.remove(it.id) ?: it }
-                        if (replacement != chunk) writeChunk(contactId, index, replacement)
-                    }
+                    if (replacement != chunk) writeChunk(contactId, index, replacement)
+                    if (toLocate.isEmpty()) break
                 }
                 val newest = appendToLatestChunk(
-                    contactId, retryChunks.lastOrNull() ?: current.newestChunkIndex, remaining.values.toList(),
+                    contactId, indices.lastOrNull() ?: current.newestChunkIndex, remaining.values.toList(),
                 )
                 pending.remove(contactId)
                 current.copy(messages = visible, newestChunkIndex = newest)
@@ -291,7 +286,7 @@ internal class FileConversationHistoryStore(
 
     override fun clearContact(contactId: String): Unit = synchronized(lock) {
         if (selectedAccount == null) return
-        val contactDirectory = contactDirectory(contactId)
+        val contactDirectory = contactDirectoryPath(contactId)
         val parent = contactDirectory.parentFile
         for (copy in listOf(
             File(parent, "${contactDirectory.name}.offline-backup"),
@@ -410,9 +405,13 @@ internal class FileConversationHistoryStore(
     private fun chunkFile(contactId: String, index: Int): File =
         File(contactDirectory(contactId), "chunk-${index.toString().padStart(8, '0')}.bin")
 
-    private fun contactDirectory(contactId: String): File {
+    private fun contactDirectoryPath(contactId: String): File {
         val account = checkNotNull(selectedAccount)
-        val result = File(File(directory, account.sha256Hex()), contactId.sha256Hex())
+        return File(File(directory, account.sha256Hex()), contactId.sha256Hex())
+    }
+
+    private fun contactDirectory(contactId: String): File {
+        val result = contactDirectoryPath(contactId)
         val backup = File(result.parentFile, "${result.name}.offline-backup")
         if (!result.exists() && backup.exists()) {
             check(backup.isDirectory && backup.renameTo(result)) { "Could not restore interrupted offline message history." }
