@@ -912,6 +912,96 @@ class ConversationHistoryStoreTest {
         }
     }
 
+    @Test
+    fun retriedTimestampChangeReordersPageInsteadOfWritingUnsortedChunk() {
+        withHistoryDirectory("msngr-history-retry-timestamp") { directory ->
+            val store = FileConversationHistoryStore(directory, pageSize = 2)
+            store.selectAccount(ACCOUNT)
+            store.merge(mapOf(CONTACT to listOf(message(1), message(2))))
+
+            val path = directory.walkTopDown().single { it.name == "chunk-00000000.bin" }.parentFile!!
+            val savedPages = File(path.parentFile, "saved-pages")
+            assertTrue(path.renameTo(savedPages))
+            path.writeText("unrecognized history")
+
+            store.deselectAccount()
+            store.selectAccount(ACCOUNT)
+            val movedFirst = message(1).copy(timestampMillis = 3_000L)
+            store.merge(mapOf(CONTACT to listOf(movedFirst)))
+
+            assertTrue(path.delete())
+            assertTrue(savedPages.renameTo(path))
+            store.deselectAccount()
+            store.selectAccount(ACCOUNT)
+
+            val reopened = FileConversationHistoryStore(directory, pageSize = 2)
+            reopened.selectAccount(ACCOUNT)
+            reopened.loadLatest(CONTACT)
+            assertEquals(listOf(message(2), movedFirst), reopened.messages.value[CONTACT])
+
+            val chunk0Tmp = File(path, "chunk-00000000.bin.tmp")
+            assertTrue(chunk0Tmp.mkdir())
+            File(chunk0Tmp, "occupied").writeText("obstruct")
+            val movedSecond = message(2).copy(timestampMillis = 5_000L)
+            reopened.merge(mapOf(CONTACT to listOf(movedSecond)))
+            assertEquals(listOf(movedFirst, movedSecond), reopened.messages.value[CONTACT])
+            assertTrue(chunk0Tmp.deleteRecursively())
+            reopened.merge(emptyMap())
+
+            val verified = FileConversationHistoryStore(directory, pageSize = 2)
+            verified.selectAccount(ACCOUNT)
+            verified.loadLatest(CONTACT)
+            assertEquals(listOf(movedFirst, movedSecond), verified.messages.value[CONTACT])
+        }
+    }
+
+    @Test
+    fun timestampMovePastLatestWithoutIndexDoesNotDuplicateOlderMessage() {
+        withHistoryDirectory("msngr-history-move-no-index") { directory ->
+            FileConversationHistoryStore(directory, pageSize = 2).apply {
+                selectAccount(ACCOUNT)
+                merge(mapOf(CONTACT to (0L..4L).map(::message)))
+            }
+            val contactDir = directory.walkTopDown().single { it.name == "chunk-00000000.bin" }.parentFile!!
+            File(contactDir, "chunk-index.idx").delete()
+            File(contactDir, "chunk-index.idx.bak").delete()
+
+            val moved = message(0).copy(timestampMillis = 99_000L)
+            val restarted = FileConversationHistoryStore(directory, pageSize = 2)
+            restarted.selectAccount(ACCOUNT)
+            restarted.merge(mapOf(CONTACT to listOf(moved)))
+
+            val reopened = FileConversationHistoryStore(directory, pageSize = 2)
+            reopened.selectAccount(ACCOUNT)
+            reopened.loadLatest(CONTACT)
+            while (reopened.pageState().canLoadOlder) reopened.loadOlder(CONTACT)
+            assertEquals(
+                listOf(message(1), message(2), message(3), message(4), moved),
+                reopened.messages.value[CONTACT],
+            )
+
+            val chunk0 = File(contactDir, "chunk-00000000.bin")
+            val original0 = chunk0.readBytes()
+            chunk0.writeText("unreadable")
+            val chronological = message(5).copy(timestampMillis = 100_000L)
+            val nextStore = FileConversationHistoryStore(directory, pageSize = 2)
+            nextStore.selectAccount(ACCOUNT)
+            nextStore.merge(mapOf(CONTACT to listOf(message(1), chronological)))
+            assertEquals(listOf(moved, chronological), nextStore.messages.value[CONTACT])
+            assertEquals("unreadable", chunk0.readText())
+
+            chunk0.writeBytes(original0)
+            val finalStore = FileConversationHistoryStore(directory, pageSize = 2)
+            finalStore.selectAccount(ACCOUNT)
+            finalStore.loadLatest(CONTACT)
+            while (finalStore.pageState().canLoadOlder) finalStore.loadOlder(CONTACT)
+            assertEquals(
+                listOf(message(1), message(2), message(3), message(4), moved, chronological),
+                finalStore.messages.value[CONTACT],
+            )
+        }
+    }
+
     private fun message(id: Long) = ChatMessage(
         id = id,
         contactId = CONTACT,
