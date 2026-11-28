@@ -772,6 +772,37 @@ class GameProtocolTest {
     }
 
     @Test
+    fun overlappingChildRedirectsConsumeOneBudgetPerFrame() {
+        val redirects = PendingGameChildRedirects()
+        val board = "https://games.example/board"
+        val settings = "https://games.example/settings"
+        val frame = mapOf("Sec-Fetch-Dest" to "iframe")
+        assertTrue(redirects.add(board, 9))
+        assertTrue(redirects.add(settings, 1))
+        assertTrue(redirects.add(board, 3))
+
+        assertNull(redirects.take(board, mapOf("Sec-Fetch-Dest" to "script")))
+        assertNull(redirects.take("https://other.example/board", frame))
+        assertEquals(9, redirects.take(board, frame))
+        assertEquals(3, redirects.take(board, frame))
+        assertNull(redirects.take(board, frame))
+        assertEquals(1, redirects.take(settings, frame))
+    }
+
+    @Test
+    fun pendingChildRedirectsBoundTheTotalNumberOfOutstandingFrames() {
+        val redirects = PendingGameChildRedirects()
+        val board = "https://games.example/board"
+        repeat(64) { assertTrue(redirects.add(board, 2)) }
+        assertFalse(redirects.add(board, 1))
+        assertEquals(2, redirects.take(board, emptyMap()))
+        assertTrue(redirects.add(board, 0))
+        repeat(63) { assertEquals(2, redirects.take(board, emptyMap())) }
+        assertEquals(0, redirects.take(board, emptyMap()))
+        assertNull(redirects.take(board, emptyMap()))
+    }
+
+    @Test
     fun pendingChildRedirectsRespectBrowserRequestMetadataWhenAvailable() {
         assertTrue(isGameFrameNavigation(emptyMap()))
         assertTrue(isGameFrameNavigation(mapOf("sec-fetch-dest" to "iframe")))

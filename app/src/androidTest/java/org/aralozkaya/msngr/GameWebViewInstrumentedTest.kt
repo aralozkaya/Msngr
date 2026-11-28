@@ -1164,7 +1164,7 @@ class GameWebViewInstrumentedTest {
                     val path = requestLine.split(' ').getOrNull(1).orEmpty()
                     val redirect = when (path) {
                         "/games/start" -> "http://127.0.0.1:$port/games/unstyled.htm"
-                        "/games/board.htm" -> "/games/board"
+                        "/games/left.htm", "/games/right.htm" -> "/games/board"
                         "/games/loop-a.htm", "/games/loop-b.htm" -> {
                             val count = loopRequests.incrementAndGet()
                             if (count == 11) lastAllowedRequest.countDown()
@@ -1269,7 +1269,8 @@ class GameWebViewInstrumentedTest {
                             </head>
                             <body>
                                 <div id="label">Custom Background Game</div>
-                                <iframe src="/games/board.htm"></iframe>
+                                <iframe id="left" src="/games/left.htm"></iframe>
+                                <iframe id="right" src="/games/right.htm"></iframe>
                             </body>
                             </html>
                         """.trimIndent()
@@ -1278,7 +1279,7 @@ class GameWebViewInstrumentedTest {
                             <!DOCTYPE html><html><head><script>
                                 if (typeof window.external.Channel.Initialize === 'function') {
                                     window.external.Channel.Initialize();
-                                    parent.boardInitializedAt = location.pathname;
+                                    window.boardInitializedAt = location.pathname;
                                 }
                             </script></head><body></body></html>
                         """.trimIndent()
@@ -1358,7 +1359,13 @@ class GameWebViewInstrumentedTest {
                 }
                 assertEquals("\"rgb(34, 139, 34)\"", bodyBg)
                 assertEquals("\"false\"", hasDefaultStyle)
-                compose.waitUntil(5_000) { evaluate(customController, "window.boardInitializedAt") == "\"/games/board\"" }
+                compose.waitUntil(5_000) {
+                    evaluate(customController, """
+                        ['left', 'right'].every(function(id) {
+                            return document.getElementById(id).contentWindow.boardInitializedAt === '/games/board';
+                        })
+                    """.trimIndent()) == "true"
+                }
             } finally {
                 instrumentation.runOnMainSync { customController.destroy() }
             }

@@ -724,7 +724,7 @@ internal class GameWebViewController(
     private var navigation = 0L
     @Volatile private var topPageUrl = entry.url
     private val remainingMainRedirects = AtomicInteger(MAX_GAME_REDIRECTS)
-    private val childDocumentRedirects = LruCache<String, Int>(64)
+    @Volatile private var childDocumentRedirects = PendingGameChildRedirects()
     private val gameScript = buildP4PolyfillScript(paneWidth)
     private val hostScript = """
         if (window === window.top && !window.__p4Host) {
@@ -819,7 +819,7 @@ internal class GameWebViewController(
                 navigation++
                 pageFinished = false
                 topPageUrl = url.orEmpty()
-                childDocumentRedirects.evictAll()
+                childDocumentRedirects = PendingGameChildRedirects()
                 messagePort?.close()
                 messagePort = null
             }
@@ -833,10 +833,9 @@ internal class GameWebViewController(
                 val mainFrame = request.isForMainFrame
                 if (mainFrame) topPageUrl = rawUrl
                 if (rawUrl != upgraded && gameOrigin(rawUrl) == null) return unavailableGameResource()
-                val childRedirect = if (!mainFrame && request.method == "GET" && childDocumentRedirects.size() > 0 &&
-                    gameOrigin(rawUrl) != null && isGameFrameNavigation(request.requestHeaders)
-                ) {
-                    childDocumentRedirects.remove(gameRedirectKey(rawUrl))
+                val childRedirects = childDocumentRedirects
+                val childRedirect = if (!mainFrame && request.method == "GET") {
+                    childRedirects.take(rawUrl, request.requestHeaders)
                 } else null
                 val inject = shouldInjectGameBridgeHtml(topPageUrl, rawUrl, mainFrame, redirectedChildDocument = childRedirect != null)
                 if (request.method == "GET" && (inject || mainFrame && rawUrl != upgraded)) {
@@ -846,7 +845,7 @@ internal class GameWebViewController(
                         if (remaining == 0) return unavailableGameResource()
                         if (mainFrame) remainingMainRedirects.set(remaining - 1)
                         else if (gameOrigin(next) == gameOrigin(topPageUrl)) {
-                            childDocumentRedirects.put(gameRedirectKey(next), remaining - 1)
+                            if (!childRedirects.add(next, remaining - 1)) return unavailableGameResource()
                         }
                         return gameDocumentRedirect(next)
                     }
@@ -1096,6 +1095,25 @@ private fun resolveHtmlCharset(contentType: String?, bytes: ByteArray): Charset 
 
 private val gameHeadTag = Regex("<head\\b[^>]*>", RegexOption.IGNORE_CASE)
 private const val MAX_GAME_REDIRECTS = 10
+
+internal class PendingGameChildRedirects {
+    private val pending = ArrayDeque<Pair<String, Int>>()
+
+    @Synchronized
+    fun add(destination: String, remaining: Int): Boolean {
+        if (pending.size >= 64) return false
+        pending.addLast(gameRedirectKey(destination) to remaining)
+        return true
+    }
+
+    @Synchronized
+    fun take(url: String, headers: Map<String, String>): Int? {
+        if (pending.isEmpty() || !isGameFrameNavigation(headers) || gameOrigin(url) == null) return null
+        val key = gameRedirectKey(url)
+        val index = pending.indexOfFirst { it.first == key }
+        return if (index >= 0) pending.removeAt(index).second else null
+    }
+}
 
 internal fun isGameFrameNavigation(headers: Map<String, String>): Boolean {
     fun header(name: String) = headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
