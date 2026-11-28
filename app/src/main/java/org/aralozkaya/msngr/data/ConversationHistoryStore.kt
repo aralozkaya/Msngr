@@ -13,6 +13,8 @@ import java.io.DataOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.OutputStream
+import java.security.MessageDigest
 import org.aralozkaya.msngr.sha256Hex
 import java.util.Locale
 
@@ -129,6 +131,7 @@ internal class FileConversationHistoryStore(
 
     private val lock = Any()
     private val loaded = mutableMapOf<String, LoadedConversation>()
+    private val persistedVersions = mutableMapOf<String, MutableMap<Long, MessageVersion>>()
     private val pendingWrites = mutableMapOf<String, MutableMap<String, Map<Long, ChatMessage>>>()
     private val mutableMessages = MutableStateFlow<Map<String, List<ChatMessage>>>(emptyMap())
     private val mutablePageStates =
@@ -151,6 +154,7 @@ internal class FileConversationHistoryStore(
         if (selectedAccount == normalizedAccount) return
         selectedAccount = normalizedAccount
         loaded.clear()
+        persistedVersions.clear()
         mutableMessages.value = emptyMap()
         mutablePageStates.value = emptyMap()
         if (normalizedAccount in pendingWrites) merge(emptyMap())
@@ -159,26 +163,61 @@ internal class FileConversationHistoryStore(
     override fun deselectAccount() = synchronized(lock) {
         selectedAccount = null
         loaded.clear()
+        persistedVersions.clear()
         mutableMessages.value = emptyMap()
         mutablePageStates.value = emptyMap()
     }
 
     override fun loadLatest(contactId: String): Unit = synchronized(lock) {
-        if (selectedAccount == null) return
-        val conversation = loaded[contactId] ?: readLatestConversation(contactId)
-        loaded[contactId] = conversation
+        val account = selectedAccount ?: return
+        val existing = loaded[contactId]
+        val conversation = if (existing != null) {
+            existing
+        } else {
+            val read = try {
+                readLatestConversation(contactId)
+            } catch (_: Exception) {
+                val visible = mergeMessageLists(
+                    mutableMessages.value[contactId].orEmpty(),
+                    pendingWrites[account]?.get(contactId).orEmpty().values.toList(),
+                )
+                mutableMessages.value = mutableMessages.value + (contactId to visible)
+                mutablePageStates.value = mutablePageStates.value +
+                    (contactId to ConversationHistoryPageState(isInitialPageLoaded = true, canLoadOlder = false))
+                return
+            }
+            val pending = pendingWrites[account]?.get(contactId).orEmpty().values.toList()
+            val withPending = if (pending.isEmpty()) {
+                read
+            } else {
+                read.copy(messages = mergeMessageLists(read.messages, pending))
+            }
+            loaded[contactId] = withPending
+            withPending
+        }
         publish(contactId, conversation, isInitialPageLoaded = true)
     }
 
     override fun loadOlder(contactId: String): Unit = synchronized(lock) {
         val current = loaded[contactId] ?: return
-        val olderIndex = chunkIndices(contactId)
-            .lastOrNull { it < current.oldestChunkIndex }
+        val olderIndex = try {
+            chunkIndices(contactId).lastOrNull { it < current.oldestChunkIndex }
+        } catch (_: Exception) {
+            mutablePageStates.value = mutablePageStates.value +
+                (contactId to ConversationHistoryPageState(isInitialPageLoaded = true, canLoadOlder = false))
+            return
+        }
             ?: run {
                 publish(contactId, current, isInitialPageLoaded = true)
                 return
             }
-        val olderMessages = readChunk(contactId, olderIndex) ?: emptyList()
+        val olderMessages = try {
+            readChunk(contactId, olderIndex) ?: emptyList()
+        } catch (_: Exception) {
+            mutablePageStates.value = mutablePageStates.value +
+                (contactId to ConversationHistoryPageState(isInitialPageLoaded = true, canLoadOlder = false))
+            return
+        }
         val updated = current.copy(
             messages = mergeMessageLists(olderMessages, current.messages),
             oldestChunkIndex = olderIndex,
@@ -203,18 +242,32 @@ internal class FileConversationHistoryStore(
                 continue
             }
             val currentById = current.messages.associateBy(ChatMessage::id)
+            val versions = runCatching { readPersistedVersions(contactId) }.getOrElse { mutableMapOf() }
             val latest = current.messages.lastOrNull()
             val writes = retry.toMutableMap()
             for (message in incoming) {
-                if (message.id in retry || currentById[message.id] != message) writes[message.id] = message
+                val existing = currentById[message.id]
+                if (message.id in retry) {
+                    writes[message.id] = message
+                } else if (existing != null) {
+                    if (existing != message) writes[message.id] = message
+                } else {
+                    val persisted = versions[message.id]
+                    if (persisted == null || runCatching { messageVersion(message) }.getOrNull() != persisted) {
+                        writes[message.id] = message
+                    }
+                }
             }
             if (writes.isEmpty()) continue
 
             val updated = try {
                 val needsOrderedMerge = writes.values.any { message ->
                     val previous = currentById[message.id]
-                    if (previous != null && message.id !in retry) previous.timestampMillis != message.timestampMillis
-                    else latest != null && CHAT_MESSAGE_COMPARATOR.compare(message, latest) <= 0
+                    when {
+                        previous != null && message.id !in retry -> previous.timestampMillis != message.timestampMillis
+                        message.id in versions -> true
+                        else -> latest != null && CHAT_MESSAGE_COMPARATOR.compare(message, latest) <= 0
+                    }
                 }
                 val saved = if (needsOrderedMerge) {
                     mergeAcrossPages(contactId, current, writes, currentById.keys + retry.keys)
@@ -235,10 +288,13 @@ internal class FileConversationHistoryStore(
         if (pending.isEmpty()) pendingWrites.remove(account)
     }
 
-    private fun readSavedMessages(contactId: String): List<ChatMessage> =
-        chunkIndices(contactId).flatMap { index ->
-            checkNotNull(readChunk(contactId, index)) { "Conversation history could not be read." }
+    private fun readSavedChunks(contactId: String): List<Pair<Int, List<ChatMessage>>> =
+        chunkIndices(contactId).map { index ->
+            index to checkNotNull(readChunk(contactId, index)) { "Conversation history could not be read." }
         }
+
+    private fun readSavedMessages(contactId: String): List<ChatMessage> =
+        readSavedChunks(contactId).flatMap { it.second }
 
     private fun updateAndAppend(
         contactId: String,
@@ -249,21 +305,42 @@ internal class FileConversationHistoryStore(
         if (toLocate.isEmpty()) return appendToLatestChunk(contactId, newest, writes.values.toList())
         val remaining = writes.toMutableMap()
         var unreadablePage = false
-        for (index in chunkIndices(contactId).asReversed()) {
+        val indices = chunkIndices(contactId)
+        val lastIndex = indices.lastOrNull()
+        val versions = readPersistedVersions(contactId)
+        val updatedSealed = mutableMapOf<Long, MessageVersion>()
+        for (index in indices.asReversed()) {
             val chunk = readChunk(contactId, index)
             if (chunk == null) {
                 unreadablePage = true
                 continue
             }
+            val changedIds = mutableSetOf<Long>()
             val replacement = chunk.map { saved ->
                 toLocate.remove(saved.id)
-                remaining.remove(saved.id) ?: saved
+                val next = remaining.remove(saved.id)
+                if (next != null && next != saved) changedIds += saved.id
+                next ?: saved
             }
-            if (replacement != chunk) writeChunk(contactId, index, replacement)
+            if (replacement != chunk) {
+                invalidateIndexedIds(contactId, versions, changedIds)
+                writeChunk(contactId, index, replacement)
+                if (lastIndex != null && index < lastIndex) {
+                    for (message in replacement) {
+                        if (message.id in changedIds) {
+                            runCatching { messageVersion(message) }.getOrNull()?.let { version ->
+                                updatedSealed[message.id] = version
+                            }
+                        }
+                    }
+                }
+            }
             if (toLocate.isEmpty()) break
         }
         check(toLocate.isEmpty() || !unreadablePage) { "Conversation history could not be read." }
-        return appendToLatestChunk(contactId, newest, remaining.values.toList())
+        val finalNewest = appendToLatestChunk(contactId, newest, remaining.values.toList())
+        recordSealedVersionEntries(contactId, updatedSealed)
+        return finalNewest
     }
 
     private fun mergeAcrossPages(
@@ -272,7 +349,8 @@ internal class FileConversationHistoryStore(
         writes: Map<Long, ChatMessage>,
         visibleIds: Set<Long>,
     ): LoadedConversation {
-        val saved = readSavedMessages(contactId)
+        val savedChunks = readSavedChunks(contactId)
+        val saved = savedChunks.flatMap { it.second }
         val savedById = saved.associateBy(ChatMessage::id)
         val changes = writes.values.filter { savedById[it.id] != it }
         val visibleWrites = writes.values.filter { it.id in visibleIds || it.id !in savedById }
@@ -281,6 +359,8 @@ internal class FileConversationHistoryStore(
         val tail = saved.lastOrNull()
         if (changes.all { it.id !in savedById && (tail == null || CHAT_MESSAGE_COMPARATOR.compare(it, tail) > 0) }) {
             val newest = appendToLatestChunk(contactId, current.newestChunkIndex, changes)
+            val sealedIndex = savedChunks.lastOrNull()?.first?.let { maxOf(it, newest) } ?: newest
+            recordSealedVersions(contactId, savedChunks.filter { it.first < sealedIndex }.flatMap { it.second })
             return current.copy(messages = visible, newestChunkIndex = newest)
         }
         val combined = mergeMessageLists(saved, changes)
@@ -315,9 +395,23 @@ internal class FileConversationHistoryStore(
         val backup = File(destination.parentFile, "${destination.name}.offline-backup")
         check(!staging.exists() || staging.deleteRecursively()) { "Could not prepare conversation history storage." }
         check(staging.mkdirs()) { "Could not create conversation history storage." }
+        val pages = combined.chunked(pageSize)
+        val sealedVersions = LinkedHashMap<Long, MessageVersion>()
         try {
-            combined.chunked(pageSize).forEachIndexed { index, messages ->
+            pages.forEachIndexed { index, messages ->
                 writeHistoryChunk(File(staging, "chunk-${index.toString().padStart(8, '0')}.bin"), contactId, messages)
+            }
+            if (pages.size > 1) {
+                for (page in pages.dropLast(1)) {
+                    for (message in page) {
+                        runCatching { messageVersion(message) }.getOrNull()?.let { version ->
+                            sealedVersions[message.id] = version
+                        }
+                    }
+                }
+                if (sealedVersions.isNotEmpty()) {
+                    writeIndexAtomically(File(staging, INDEX_FILE_NAME), contactId, sealedVersions)
+                }
             }
             check(!backup.exists() || backup.deleteRecursively()) { "Could not prepare the history backup." }
             if (destination.exists()) check(destination.renameTo(backup)) { "Could not back up conversation history." }
@@ -325,6 +419,7 @@ internal class FileConversationHistoryStore(
                 if (backup.exists()) check(backup.renameTo(destination)) { "Could not restore conversation history." }
                 error("Could not replace conversation history.")
             }
+            persistedVersions[contactId] = sealedVersions
             backup.deleteRecursively()
         } finally { staging.deleteRecursively() }
     }
@@ -344,6 +439,7 @@ internal class FileConversationHistoryStore(
             }
         }
         loaded.remove(contactId)
+        persistedVersions.remove(contactId)
         mutableMessages.value = mutableMessages.value - contactId
         mutablePageStates.value = mutablePageStates.value +
             (contactId to ConversationHistoryPageState(isInitialPageLoaded = true))
@@ -362,6 +458,7 @@ internal class FileConversationHistoryStore(
         check(!directory.exists() || directory.deleteRecursively()) { eraseError }
         val openedContacts = mutablePageStates.value.keys
         loaded.clear()
+        persistedVersions.clear()
         mutableMessages.value = emptyMap()
         mutablePageStates.value = openedContacts.associateWith {
             ConversationHistoryPageState(isInitialPageLoaded = true)
@@ -396,11 +493,78 @@ internal class FileConversationHistoryStore(
             else -> lastIndex
         }
         val combined = mergeMessageLists(existing.orEmpty(), additions)
-        combined.chunked(pageSize).forEachIndexed { offset, chunk ->
+        val pages = combined.chunked(pageSize)
+        pages.forEachIndexed { offset, chunk ->
             writeChunk(contactId, chunkIndex + offset, chunk)
         }
-        chunkIndex += (combined.size - 1).coerceAtLeast(0) / pageSize
+        if (pages.size > 1) {
+            recordSealedVersions(contactId, pages.dropLast(1).flatten())
+        }
+        chunkIndex += (pages.size - 1).coerceAtLeast(0)
         return chunkIndex
+    }
+
+    private fun indexFile(contactId: String): File =
+        File(contactDirectory(contactId), INDEX_FILE_NAME)
+
+    private fun readPersistedVersions(contactId: String): MutableMap<Long, MessageVersion> {
+        persistedVersions[contactId]?.let { return it }
+        val file = indexFile(contactId)
+        val loadedVersions = sequenceOf(file, file.backupFile())
+            .filter(File::isFile)
+            .mapNotNull { candidate -> runCatching { readIndexFile(candidate, contactId) }.getOrNull() }
+            .firstOrNull()
+            ?: mutableMapOf()
+        persistedVersions[contactId] = loadedVersions
+        return loadedVersions
+    }
+
+    private fun invalidateIndexedIds(
+        contactId: String,
+        versions: MutableMap<Long, MessageVersion>,
+        ids: Set<Long>,
+    ) {
+        if (ids.none { it in versions }) return
+        val pruned = versions.filterKeys { it !in ids }
+        val file = indexFile(contactId)
+        if (pruned.isEmpty()) {
+            for (candidate in listOf(file, file.backupFile(), file.temporaryFile())) {
+                check(!candidate.exists() || candidate.delete()) { "Could not update conversation history index." }
+            }
+        } else {
+            file.parentFile?.mkdirs()
+            writeIndexAtomically(file, contactId, pruned)
+        }
+        ids.forEach(versions::remove)
+    }
+
+    private fun recordSealedVersions(contactId: String, messages: List<ChatMessage>) {
+        if (messages.isEmpty()) return
+        val entries = LinkedHashMap<Long, MessageVersion>(messages.size)
+        for (message in messages) {
+            val version = runCatching { messageVersion(message) }.getOrNull() ?: continue
+            entries[message.id] = version
+        }
+        recordSealedVersionEntries(contactId, entries)
+    }
+
+    private fun recordSealedVersionEntries(
+        contactId: String,
+        entries: Map<Long, MessageVersion>,
+    ) {
+        if (entries.isEmpty()) return
+        runCatching {
+            val versions = readPersistedVersions(contactId)
+            var changed = false
+            for ((id, version) in entries) {
+                if (versions.put(id, version) != version) changed = true
+            }
+            val file = indexFile(contactId)
+            if (changed || (!file.isFile && !file.backupFile().isFile)) {
+                file.parentFile?.mkdirs()
+                writeIndexAtomically(file, contactId, versions)
+            }
+        }
     }
 
     private fun publish(
@@ -501,22 +665,46 @@ internal class FileConversationHistoryStore(
                         val contactId = input.readSizedString()
                         val messageCount = input.readBoundedCount()
                         val page = ArrayList<ChatMessage>(minOf(pageSize, messageCount))
+                        var pendingPage: List<ChatMessage>? = null
+                        val sealedVersions = LinkedHashMap<Long, MessageVersion>()
                         var chunkIndex = 0
                         repeat(messageCount) {
                             page += input.readChatMessage(contactId)
                             if (page.size == pageSize) {
+                                val completed = page.toList()
+                                pendingPage?.forEach { previous ->
+                                    runCatching { messageVersion(previous) }.getOrNull()?.let { version ->
+                                        sealedVersions[previous.id] = version
+                                    }
+                                }
+                                pendingPage = completed
                                 writeMigrationChunk(
                                     staging,
                                     accountId,
                                     contactId,
                                     chunkIndex++,
-                                    page,
+                                    completed,
                                 )
                                 page.clear()
                             }
                         }
                         if (page.isNotEmpty()) {
+                            pendingPage?.forEach { previous ->
+                                runCatching { messageVersion(previous) }.getOrNull()?.let { version ->
+                                    sealedVersions[previous.id] = version
+                                }
+                            }
                             writeMigrationChunk(staging, accountId, contactId, chunkIndex, page)
+                        }
+                        if (sealedVersions.isNotEmpty()) {
+                            val indexOutFile = File(
+                                File(File(staging, accountId.sha256Hex()), contactId.sha256Hex()),
+                                INDEX_FILE_NAME,
+                            )
+                            indexOutFile.parentFile?.mkdirs()
+                            DataOutputStream(BufferedOutputStream(FileOutputStream(indexOutFile))).use { output ->
+                                writeIndexPayload(output, contactId, sealedVersions)
+                            }
                         }
                     }
                 }
@@ -730,6 +918,75 @@ private fun writeAtomically(file: File, write: (DataOutputStream) -> Unit) {
     backup.delete()
 }
 
+private data class MessageVersion(val h0: Long, val h1: Long, val h2: Long, val h3: Long)
+
+private fun messageVersion(message: ChatMessage): MessageVersion {
+    val digest = MessageDigest.getInstance("SHA-256")
+    val stream = object : OutputStream() {
+        override fun write(b: Int) = digest.update(b.toByte())
+        override fun write(b: ByteArray, off: Int, len: Int) = digest.update(b, off, len)
+    }
+    DataOutputStream(BufferedOutputStream(stream)).use { output ->
+        output.writeChatMessage(message)
+        output.flush()
+    }
+    val hash = digest.digest()
+    fun longAt(offset: Int): Long {
+        var value = 0L
+        for (i in 0 until 8) {
+            value = (value shl 8) or (hash[offset + i].toLong() and 0xFFL)
+        }
+        return value
+    }
+    return MessageVersion(longAt(0), longAt(8), longAt(16), longAt(24))
+}
+
+private fun readIndexFile(file: File, expectedContactId: String): MutableMap<Long, MessageVersion> =
+    DataInputStream(BufferedInputStream(FileInputStream(file))).use { input ->
+        require(input.readInt() == INDEX_MAGIC) { "Not a Msngr history index." }
+        require(input.readInt() == INDEX_VERSION) { "Unsupported history index version." }
+        val contactId = input.readSizedString()
+        require(contactId == expectedContactId) { "History index belongs to another contact." }
+        val count = input.readBoundedCount()
+        val versions = LinkedHashMap<Long, MessageVersion>(count)
+        repeat(count) {
+            versions[input.readLong()] = MessageVersion(
+                input.readLong(),
+                input.readLong(),
+                input.readLong(),
+                input.readLong(),
+            )
+        }
+        require(input.read() == -1) { "Unexpected trailing bytes in history index." }
+        versions
+    }
+
+private fun writeIndexPayload(
+    output: DataOutputStream,
+    contactId: String,
+    versions: Map<Long, MessageVersion>,
+) {
+    output.writeInt(INDEX_MAGIC)
+    output.writeInt(INDEX_VERSION)
+    output.writeSizedString(contactId)
+    output.writeInt(versions.size)
+    versions.forEach { (id, version) ->
+        output.writeLong(id)
+        output.writeLong(version.h0)
+        output.writeLong(version.h1)
+        output.writeLong(version.h2)
+        output.writeLong(version.h3)
+    }
+}
+
+private fun writeIndexAtomically(
+    file: File,
+    contactId: String,
+    versions: Map<Long, MessageVersion>,
+) = writeAtomically(file) { output ->
+    writeIndexPayload(output, contactId, versions)
+}
+
 private fun DataInputStream.readBoundedCount(): Int =
     readInt().also { require(it in 0..MAX_ENTRY_COUNT) }
 
@@ -753,9 +1010,12 @@ private fun File.backupFile() = File(parentFile, "$name.bak")
 
 private val CHAT_MESSAGE_COMPARATOR = compareBy(ChatMessage::timestampMillis, ChatMessage::id)
 private val CHUNK_FILE_REGEX = Regex("chunk-(\\d{8})\\.bin")
+private const val INDEX_FILE_NAME = "chunk-index.idx"
 private const val DEFAULT_PAGE_SIZE = 200
 private const val CHUNK_MAGIC = 0x4D534743
 private const val CHUNK_VERSION = 8
+private const val INDEX_MAGIC = 0x4D534749
+private const val INDEX_VERSION = 1
 private const val LEGACY_FILE_MAGIC = 0x4D534748
 private const val LEGACY_FILE_VERSION = 1
 private const val MAX_ENTRY_COUNT = 1_000_000

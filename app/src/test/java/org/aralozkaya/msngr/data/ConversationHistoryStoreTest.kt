@@ -1,8 +1,14 @@
 package org.aralozkaya.msngr.data
 
-import org.aralozkaya.msngr.createTestTempDir
-
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import org.aralozkaya.msngr.AccountIdentity
 import org.aralozkaya.msngr.MsnEmoticonRange
+import org.aralozkaya.msngr.ProviderOptions
+import org.aralozkaya.msngr.ServerOverrides
+import org.aralozkaya.msngr.ServerPresets
+import org.aralozkaya.msngr.createTestTempDir
+import org.aralozkaya.msngr.sha256Hex
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertArrayEquals
@@ -712,6 +718,198 @@ class ConversationHistoryStoreTest {
         assertEquals(listOf(message(3)), store.messages.value[CONTACT])
         store.selectAccount(ACCOUNT)
         assertTrue(store.messages.value[CONTACT].isNullOrEmpty())
+    }
+
+    @Test
+    fun replayedSnapshotsAfterRestartSkipReadingEarlierChunks() {
+        withHistoryDirectory("msngr-history-replay-index") { directory ->
+            FileConversationHistoryStore(directory, pageSize = 2).apply {
+                selectAccount(ACCOUNT)
+                merge(mapOf(CONTACT to (0L..4L).map(::message)))
+            }
+            val contactDir = directory.walkTopDown().single { it.name == "chunk-00000000.bin" }.parentFile!!
+            val chunk0 = File(contactDir, "chunk-00000000.bin")
+            val chunk1 = File(contactDir, "chunk-00000001.bin")
+            val original0 = chunk0.readBytes()
+            val original1 = chunk1.readBytes()
+            chunk0.writeText("unreadable")
+            chunk1.writeText("unreadable")
+
+            val restarted = FileConversationHistoryStore(directory, pageSize = 2)
+            restarted.selectAccount(ACCOUNT)
+            restarted.merge(mapOf(CONTACT to listOf(message(0), message(5))))
+            restarted.merge(mapOf(CONTACT to listOf(message(0), message(5), message(6))))
+            assertEquals(listOf(4L, 5L, 6L), restarted.loadedIds())
+            assertTrue(restarted.pageState().canLoadOlder)
+            assertEquals("unreadable", chunk0.readText())
+            assertEquals("unreadable", chunk1.readText())
+
+            chunk0.writeBytes(original0)
+            chunk1.writeBytes(original1)
+            val reopened = FileConversationHistoryStore(directory, pageSize = 2)
+            reopened.selectAccount(ACCOUNT)
+            reopened.loadLatest(CONTACT)
+            while (reopened.pageState().canLoadOlder) reopened.loadOlder(CONTACT)
+            assertEquals((0L..6L).map(::message), reopened.messages.value[CONTACT])
+        }
+    }
+
+    @Test
+    fun preIndexHistoryBuildsIndexOnFirstReplayAndSkipsFullScansAfterward() {
+        withHistoryDirectory("msngr-history-preindex-upgrade") { directory ->
+            FileConversationHistoryStore(directory, pageSize = 2).apply {
+                selectAccount(ACCOUNT)
+                merge(mapOf(CONTACT to (0L..4L).map(::message)))
+            }
+            val contactDir = directory.walkTopDown().single { it.name == "chunk-00000000.bin" }.parentFile!!
+            File(contactDir, "chunk-index.idx").delete()
+            File(contactDir, "chunk-index.idx.bak").delete()
+
+            val restarted = FileConversationHistoryStore(directory, pageSize = 2)
+            restarted.selectAccount(ACCOUNT)
+            restarted.merge(mapOf(CONTACT to listOf(message(0), message(5))))
+            assertEquals(listOf(4L, 5L), restarted.loadedIds())
+            assertTrue(restarted.pageState().canLoadOlder)
+
+            val chunk0 = File(contactDir, "chunk-00000000.bin")
+            val original0 = chunk0.readBytes()
+            chunk0.writeText("unreadable")
+            restarted.merge(mapOf(CONTACT to listOf(message(0), message(5), message(6))))
+            assertEquals(listOf(4L, 5L, 6L), restarted.loadedIds())
+            assertEquals("unreadable", chunk0.readText())
+
+            chunk0.writeBytes(original0)
+            val reopened = FileConversationHistoryStore(directory, pageSize = 2)
+            reopened.selectAccount(ACCOUNT)
+            reopened.loadLatest(CONTACT)
+            while (reopened.pageState().canLoadOlder) reopened.loadOlder(CONTACT)
+            assertEquals((0L..6L).map(::message), reopened.messages.value[CONTACT])
+        }
+    }
+
+    @Test
+    fun genuineUpdatesToSealedOlderMessagesAfterRestartStillReconcile() {
+        withHistoryDirectory("msngr-history-sealed-reconcile") { directory ->
+            FileConversationHistoryStore(directory, pageSize = 2).apply {
+                selectAccount(ACCOUNT)
+                merge(mapOf(CONTACT to (0L..4L).map(::message)))
+            }
+            val editedContent = message(1).copy(deliveryError = "Rejected")
+            val movedTimestamp = message(0).copy(timestampMillis = 99_000L)
+            val lateMessage = message(9).copy(timestampMillis = 500L)
+
+            FileConversationHistoryStore(directory, pageSize = 2).apply {
+                selectAccount(ACCOUNT)
+                merge(mapOf(CONTACT to listOf(editedContent, movedTimestamp, lateMessage)))
+            }
+
+            val reopened = FileConversationHistoryStore(directory, pageSize = 2)
+            reopened.selectAccount(ACCOUNT)
+            reopened.loadLatest(CONTACT)
+            while (reopened.pageState().canLoadOlder) reopened.loadOlder(CONTACT)
+            assertEquals(
+                listOf(lateMessage, editedContent, message(2), message(3), message(4), movedTimestamp),
+                reopened.messages.value[CONTACT],
+            )
+        }
+    }
+
+    @Test
+    fun regularFileHistoryPathDoesNotCrashLoadLatestLoadOlderOrRepository() {
+        withHistoryDirectory("msngr-history-regular-file-load") { directory ->
+            FileConversationHistoryStore(directory, pageSize = 2).apply {
+                selectAccount(ACCOUNT)
+                merge(mapOf(CONTACT to (0L..4L).map(::message)))
+            }
+            val path = directory.walkTopDown().single { it.name == "chunk-00000000.bin" }.parentFile!!
+            val savedPages = File(path.parentFile, "saved-pages")
+            assertTrue(path.renameTo(savedPages))
+            path.writeText("unrecognized history")
+
+            val store = FileConversationHistoryStore(directory, pageSize = 2)
+            store.selectAccount(ACCOUNT)
+            store.loadLatest(CONTACT)
+            assertTrue(store.messages.value[CONTACT].orEmpty().isEmpty())
+            assertEquals(
+                ConversationHistoryPageState(isInitialPageLoaded = true, canLoadOlder = false),
+                store.pageState(),
+            )
+            assertEquals("unrecognized history", path.readText())
+            assertThrows(IllegalStateException::class.java) { store.persistOfflineMessage(message(-1)) }
+
+            store.merge(mapOf(CONTACT to listOf(message(5))))
+            assertEquals(listOf(5L), store.loadedIds())
+            store.loadLatest(CONTACT)
+            assertEquals(listOf(5L), store.loadedIds())
+
+            assertTrue(path.delete())
+            assertTrue(savedPages.renameTo(path))
+            store.loadLatest(CONTACT)
+            assertEquals(listOf(4L, 5L), store.loadedIds())
+            store.merge(emptyMap())
+            assertEquals(listOf(4L, 5L), store.loadedIds())
+
+            val reader = FileConversationHistoryStore(directory, pageSize = 2)
+            reader.selectAccount(ACCOUNT)
+            reader.loadLatest(CONTACT)
+            assertEquals(listOf(4L, 5L), reader.loadedIds())
+            assertTrue(reader.pageState().canLoadOlder)
+            assertTrue(path.renameTo(savedPages))
+            path.writeText("unrecognized history")
+            reader.loadOlder(CONTACT)
+            assertEquals(listOf(4L, 5L), reader.loadedIds())
+            assertEquals(
+                ConversationHistoryPageState(isInitialPageLoaded = true, canLoadOlder = false),
+                reader.pageState(),
+            )
+            assertEquals("unrecognized history", path.readText())
+            assertTrue(path.delete())
+            assertTrue(savedPages.renameTo(path))
+        }
+
+        withHistoryDirectory("msngr-history-repo-regular-file") { directory ->
+            val request = SignInRequest(
+                MockServerData.ACCOUNT_EMAIL,
+                MockServerData.ACCOUNT_PASSWORD,
+                ServerPresets.resolveForProvider(ProviderOptions.ESCARGOT, ServerOverrides()),
+            )
+            val accountId = AccountIdentity.forServer(request.email, request.serverConfig, true).storageId
+            FileConversationHistoryStore(directory, pageSize = 1).apply {
+                selectAccount(accountId)
+                merge(mapOf("selin" to (0L..1L).map { message(it).copy(contactId = "selin") }))
+            }
+            val accountDir = File(directory, accountId.trim().lowercase(java.util.Locale.ROOT).sha256Hex())
+            val contactPath = File(accountDir, CONTACT.sha256Hex())
+            contactPath.writeText("unrecognized history")
+
+            val repository = MessengerRepository(
+                MockMsnp18Client(signInDelayMillis = 0),
+                historyStore = FileConversationHistoryStore(directory, pageSize = 1),
+            )
+            runBlocking {
+                try {
+                    repository.signIn(request).getOrThrow()
+                    repository.loadConversation(CONTACT)
+                    assertEquals(
+                        ConversationState(isHistoryLoaded = true, canLoadOlderMessages = false),
+                        repository.conversation(CONTACT).first(),
+                    )
+                    assertEquals("unrecognized history", contactPath.readText())
+
+                    repository.loadConversation("selin")
+                    assertTrue(repository.conversation("selin").first().canLoadOlderMessages)
+                    val selinPath = File(accountDir, "selin".sha256Hex())
+                    val selinBackup = File(accountDir, "selin-saved")
+                    assertTrue(selinPath.renameTo(selinBackup))
+                    selinPath.writeText("unrecognized history")
+                    repository.loadOlderMessages("selin")
+                    assertFalse(repository.conversation("selin").first().canLoadOlderMessages)
+                    assertEquals("unrecognized history", selinPath.readText())
+                } finally {
+                    repository.logout()
+                }
+            }
+        }
     }
 
     private fun message(id: Long) = ChatMessage(
