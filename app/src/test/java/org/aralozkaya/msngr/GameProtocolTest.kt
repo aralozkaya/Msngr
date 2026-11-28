@@ -772,6 +772,58 @@ class GameProtocolTest {
     }
 
     @Test
+    fun overlappingChildRedirectsConsumeOneBudgetPerFrame() {
+        val redirects = PendingGameChildRedirects()
+        val board = "https://games.example/board"
+        val settings = "https://games.example/settings"
+        val frame = mapOf("Sec-Fetch-Dest" to "iframe")
+        assertTrue(redirects.add(board, 9))
+        assertTrue(redirects.add(settings, 1))
+        assertTrue(redirects.add(board, 3))
+
+        assertNull(redirects.take(board, mapOf("Sec-Fetch-Dest" to "script")))
+        assertNull(redirects.take("https://other.example/board", frame))
+        assertEquals(9, redirects.take(board, frame))
+        assertEquals(3, redirects.take(board, frame))
+        assertNull(redirects.take(board, frame))
+        assertEquals(1, redirects.take(settings, frame))
+    }
+
+    @Test
+    fun pendingChildRedirectsBoundTheTotalNumberOfOutstandingFrames() {
+        val redirects = PendingGameChildRedirects()
+        val board = "https://games.example/board"
+        repeat(64) { assertTrue(redirects.add(board, 2)) }
+        assertFalse(redirects.add(board, 1))
+        assertEquals(2, redirects.take(board, emptyMap()))
+        assertTrue(redirects.add(board, 0))
+        repeat(63) { assertEquals(2, redirects.take(board, emptyMap())) }
+        assertEquals(0, redirects.take(board, emptyMap()))
+        assertNull(redirects.take(board, emptyMap()))
+    }
+
+    @Test
+    fun pendingChildRedirectsRespectBrowserRequestMetadataWhenAvailable() {
+        assertTrue(isGameFrameNavigation(emptyMap()))
+        assertTrue(isGameFrameNavigation(mapOf("sec-fetch-dest" to "iframe")))
+        assertTrue(isGameFrameNavigation(mapOf("sec-fetch-mode" to "navigate")))
+        assertTrue(isGameFrameNavigation(mapOf("Accept" to "text/html,*/*")))
+        assertFalse(isGameFrameNavigation(mapOf("accept" to "image/*")))
+        assertFalse(isGameFrameNavigation(mapOf("Sec-Fetch-Mode" to "cors", "Accept" to "text/html")))
+        assertFalse(isGameFrameNavigation(mapOf("Sec-Fetch-Dest" to "script")))
+    }
+
+    @Test
+    fun redirectedChildDocumentsKeepTheBridgeOnlyOnTheirOwnOrigin() {
+        val game = "https://games.example/launch"
+        val board = "https://games.example/board"
+        assertTrue(shouldInjectGameBridgeHtml(game, board, isMainFrame = false, redirectedChildDocument = true))
+        assertFalse(shouldInjectGameBridgeHtml(game, board, isMainFrame = false))
+        assertFalse(shouldInjectGameBridgeHtml(game, "https://other.example/board", isMainFrame = false, redirectedChildDocument = true))
+        assertFalse(shouldInjectGameBridgeHtml(game, "https://games.example/help", isMainFrame = false, redirectedChildDocument = true))
+    }
+
+    @Test
     fun bridgeHtmlInjectionAndHostAllowlistCoverCrossTalkEscargotAndCustomServers() {
         val crossTalkTtt = "http://mactivities.msgrsvcs.ctsrv.xyz/static/app-data/tic-tac-toe/tictactoe.htm"
         val crossTalkBattleships = "http://mactivities.msgrsvcs.ctsrv.xyz/static/app-data/messbe/battleships/battleships.htm"
@@ -799,6 +851,12 @@ class GameProtocolTest {
         assertFalse(isAllowedGameHost(crossTalkTtt, "intent://scan/#Intent;end"))
         assertTrue(isAllowedGameHost(customEntry, "https://cdn.unrelated.example/index.html"))
         assertTrue(shouldInjectGameBridgeHtml(customEntry, "https://cdn.unrelated.example/index.html", isMainFrame = true))
+
+        assertFalse(shouldInjectGameBridgeHtml(customEntry, "http://games.custom.example:8081/board.html", isMainFrame = false))
+        assertFalse(shouldInjectGameBridgeHtml(customEntry, "https://cdn.unrelated.example/index.html", isMainFrame = false))
+        assertFalse(shouldInjectGameBridgeHtml(customEntry, "https://games.custom.example:8080/board.html", isMainFrame = false))
+        assertFalse(isAllowedGameHost(customEntry, "content://games.custom.example/asset"))
+        assertFalse(isAllowedGameHost(customEntry, "https://user@elsewhere.example/game"))
 
         val crossTalkWordle = MsnpGameCatalogService.defaultCatalog().findEntry(103000)!!.copy(appId = 999999)
         assertEquals(500 to WORDLE_NATIVE_PANE_HEIGHT, nativeGamePaneDimensions(crossTalkWordle))
