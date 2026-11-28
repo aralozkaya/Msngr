@@ -1164,6 +1164,7 @@ class GameWebViewInstrumentedTest {
                     val path = requestLine.split(' ').getOrNull(1).orEmpty()
                     val redirect = when (path) {
                         "/games/start" -> "http://127.0.0.1:$port/games/unstyled.htm"
+                        "/games/board.htm" -> "/games/board"
                         "/games/loop-a.htm", "/games/loop-b.htm" -> {
                             val count = loopRequests.incrementAndGet()
                             if (count == 11) lastAllowedRequest.countDown()
@@ -1268,8 +1269,18 @@ class GameWebViewInstrumentedTest {
                             </head>
                             <body>
                                 <div id="label">Custom Background Game</div>
+                                <iframe src="/games/board.htm"></iframe>
                             </body>
                             </html>
+                        """.trimIndent()
+
+                        path == "/games/board" -> "text/html; charset=utf-8" to """
+                            <!DOCTYPE html><html><head><script>
+                                if (typeof window.external.Channel.Initialize === 'function') {
+                                    window.external.Channel.Initialize();
+                                    parent.boardInitializedAt = location.pathname;
+                                }
+                            </script></head><body></body></html>
                         """.trimIndent()
 
                         else -> "text/plain; charset=utf-8" to "Not Found"
@@ -1347,6 +1358,7 @@ class GameWebViewInstrumentedTest {
                 }
                 assertEquals("\"rgb(34, 139, 34)\"", bodyBg)
                 assertEquals("\"false\"", hasDefaultStyle)
+                compose.waitUntil(5_000) { evaluate(customController, "window.boardInitializedAt") == "\"/games/board\"" }
             } finally {
                 instrumentation.runOnMainSync { customController.destroy() }
             }

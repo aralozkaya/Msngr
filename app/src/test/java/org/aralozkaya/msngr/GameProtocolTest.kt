@@ -772,6 +772,27 @@ class GameProtocolTest {
     }
 
     @Test
+    fun pendingChildRedirectsRespectBrowserRequestMetadataWhenAvailable() {
+        assertTrue(isGameFrameNavigation(emptyMap()))
+        assertTrue(isGameFrameNavigation(mapOf("sec-fetch-dest" to "iframe")))
+        assertTrue(isGameFrameNavigation(mapOf("sec-fetch-mode" to "navigate")))
+        assertTrue(isGameFrameNavigation(mapOf("Accept" to "text/html,*/*")))
+        assertFalse(isGameFrameNavigation(mapOf("accept" to "image/*")))
+        assertFalse(isGameFrameNavigation(mapOf("Sec-Fetch-Mode" to "cors", "Accept" to "text/html")))
+        assertFalse(isGameFrameNavigation(mapOf("Sec-Fetch-Dest" to "script")))
+    }
+
+    @Test
+    fun redirectedChildDocumentsKeepTheBridgeOnlyOnTheirOwnOrigin() {
+        val game = "https://games.example/launch"
+        val board = "https://games.example/board"
+        assertTrue(shouldInjectGameBridgeHtml(game, board, isMainFrame = false, redirectedChildDocument = true))
+        assertFalse(shouldInjectGameBridgeHtml(game, board, isMainFrame = false))
+        assertFalse(shouldInjectGameBridgeHtml(game, "https://other.example/board", isMainFrame = false, redirectedChildDocument = true))
+        assertFalse(shouldInjectGameBridgeHtml(game, "https://games.example/help", isMainFrame = false, redirectedChildDocument = true))
+    }
+
+    @Test
     fun bridgeHtmlInjectionAndHostAllowlistCoverCrossTalkEscargotAndCustomServers() {
         val crossTalkTtt = "http://mactivities.msgrsvcs.ctsrv.xyz/static/app-data/tic-tac-toe/tictactoe.htm"
         val crossTalkBattleships = "http://mactivities.msgrsvcs.ctsrv.xyz/static/app-data/messbe/battleships/battleships.htm"

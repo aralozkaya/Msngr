@@ -474,12 +474,14 @@ internal fun shouldInjectGameBridgeHtml(
     entryUrl: String,
     requestUrl: String,
     isMainFrame: Boolean,
+    redirectedChildDocument: Boolean = false,
 ): Boolean {
     if (!isAllowedGameHost(entryUrl, requestUrl)) return false
     val path = URI(requestUrl).path.orEmpty().lowercase()
     if (path.contains("help")) return false
     if (isMainFrame) return true
-    return gameOrigin(entryUrl) == gameOrigin(requestUrl) && (path.endsWith(".htm") || path.endsWith(".html"))
+    return gameOrigin(entryUrl) == gameOrigin(requestUrl) &&
+        (redirectedChildDocument || path.endsWith(".htm") || path.endsWith(".html"))
 }
 
 internal const val DEFAULT_GAME_PANE_BG_HEX = "#516CA1"
@@ -817,6 +819,7 @@ internal class GameWebViewController(
                 navigation++
                 pageFinished = false
                 topPageUrl = url.orEmpty()
+                childDocumentRedirects.evictAll()
                 messagePort?.close()
                 messagePort = null
             }
@@ -830,14 +833,21 @@ internal class GameWebViewController(
                 val mainFrame = request.isForMainFrame
                 if (mainFrame) topPageUrl = rawUrl
                 if (rawUrl != upgraded && gameOrigin(rawUrl) == null) return unavailableGameResource()
-                val inject = shouldInjectGameBridgeHtml(topPageUrl, rawUrl, mainFrame)
+                val childRedirect = if (!mainFrame && request.method == "GET" && childDocumentRedirects.size() > 0 &&
+                    gameOrigin(rawUrl) != null && isGameFrameNavigation(request.requestHeaders)
+                ) {
+                    childDocumentRedirects.remove(gameRedirectKey(rawUrl))
+                } else null
+                val inject = shouldInjectGameBridgeHtml(topPageUrl, rawUrl, mainFrame, redirectedChildDocument = childRedirect != null)
                 if (request.method == "GET" && (inject || mainFrame && rawUrl != upgraded)) {
                     val remaining = if (mainFrame) remainingMainRedirects.getAndSet(MAX_GAME_REDIRECTS)
-                    else childDocumentRedirects.remove(gameRedirectKey(rawUrl)) ?: MAX_GAME_REDIRECTS
+                    else childRedirect ?: MAX_GAME_REDIRECTS
                     fun redirect(next: String): WebResourceResponse {
                         if (remaining == 0) return unavailableGameResource()
                         if (mainFrame) remainingMainRedirects.set(remaining - 1)
-                        else childDocumentRedirects.put(gameRedirectKey(next), remaining - 1)
+                        else if (gameOrigin(next) == gameOrigin(topPageUrl)) {
+                            childDocumentRedirects.put(gameRedirectKey(next), remaining - 1)
+                        }
                         return gameDocumentRedirect(next)
                     }
                     if (rawUrl != upgraded) return redirect(upgraded)
@@ -1086,6 +1096,14 @@ private fun resolveHtmlCharset(contentType: String?, bytes: ByteArray): Charset 
 
 private val gameHeadTag = Regex("<head\\b[^>]*>", RegexOption.IGNORE_CASE)
 private const val MAX_GAME_REDIRECTS = 10
+
+internal fun isGameFrameNavigation(headers: Map<String, String>): Boolean {
+    fun header(name: String) = headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
+    header("Sec-Fetch-Dest")?.let { return it == "iframe" || it == "frame" }
+    header("Sec-Fetch-Mode")?.let { return it == "navigate" }
+    // Older WebViews can omit all three headers. The caller still requires an exact pending redirect.
+    return header("Accept")?.contains("text/html", ignoreCase = true) ?: true
+}
 
 private fun gameRedirectKey(url: String): String {
     val uri = URI(url).normalize()
