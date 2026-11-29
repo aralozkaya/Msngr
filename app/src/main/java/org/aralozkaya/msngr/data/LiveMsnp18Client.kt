@@ -869,6 +869,7 @@ internal class LiveMsnp18Client(
             else -> normalizedHash != storageDisplayPictureHash && !alreadyMatchesUploadedMapping
         }
         var confirmedServerHash: String? = if (normalized != null) previousRemoteHash else null
+        val ownPresenceBeforeUpload = ownPresencePicture
         if (pictureContentChanged) {
             if (normalized == null) {
                 if (storageDisplayPictureAttached) {
@@ -935,6 +936,7 @@ internal class LiveMsnp18Client(
                     endpoint = endpoint,
                     uploadedHash = requireNotNull(normalizedHash),
                     previousRemoteHash = previousRemoteHash,
+                    ownPresenceBeforeUpload = ownPresenceBeforeUpload,
                 )
                 storageDisplayPictureHash = confirmedServerHash ?: normalizedHash
             }
@@ -956,36 +958,35 @@ internal class LiveMsnp18Client(
         endpoint: String,
         uploadedHash: String,
         previousRemoteHash: String?,
+        ownPresenceBeforeUpload: String?,
     ): String? {
         var lastHash: String? = null
-        repeat(3) { attempt ->
+        for (attempt in 0 until 3) {
             if (attempt > 0) delay(300L * attempt)
             val refreshed = try {
                 refreshStorageProfileIdentifiers()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                return lastHash
+                continue
             }
-            if (endpoint != machineGuid) return lastHash
-            val url = refreshed.displayPictureUrl ?: return lastHash
+            if (endpoint != machineGuid || ownPresencePicture != ownPresenceBeforeUpload) return null
+            val url = refreshed.displayPictureUrl ?: continue
             val storedBytes = try {
                 fetchDisplayPicture(url, MAX_DISPLAY_PICTURE_BYTES)?.takeIf(ByteArray::isNotEmpty)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
                 null
-            }
-            if (endpoint != machineGuid) return lastHash
-            if (storedBytes != null) {
-                val hash = storedBytes.sha256Hex()
-                lastHash = hash
-                if (hash == uploadedHash || previousRemoteHash == null || hash != previousRemoteHash) {
-                    return hash
-                }
+            } ?: continue
+            if (endpoint != machineGuid || ownPresencePicture != ownPresenceBeforeUpload) return null
+            val hash = storedBytes.sha256Hex()
+            lastHash = hash
+            if (hash == uploadedHash || previousRemoteHash == null || hash != previousRemoteHash) {
+                return hash
             }
         }
-        return lastHash
+        return lastHash.takeIf { endpoint == machineGuid && ownPresencePicture == ownPresenceBeforeUpload }
     }
 
     override suspend fun adoptIncomingDisplayPicture(image: ByteArray?) = ownDisplayPictureMutex.withLock {

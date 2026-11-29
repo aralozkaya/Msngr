@@ -640,6 +640,83 @@ class LiveMsnp18ClientContractTest {
         } finally { client.close() }
     }
 
+    @Test fun firstPictureUploadRetriesConfirmationUntilDisplayPictureUrlPropagates() = runBlocking {
+        val notification = ContractNotificationTransport(email)
+        val original = mockDisplayPictureBytes()
+        val reencoded = original + byteArrayOf(0x21, 0x22)
+        val created = AtomicInteger(0)
+        var postCreateReads = 0
+        val client = LiveMsnp18Client(transport = notification,
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList()) },
+            fetchStorageProfile = { _, _ ->
+                if (created.get() == 0) {
+                    StorageProfile(profileResourceId = "profile")
+                } else {
+                    postCreateReads++
+                    StorageProfile(
+                        profileResourceId = "profile",
+                        photoResourceId = "photo-created",
+                        displayPictureUrl = if (postCreateReads >= 2) "https://example.test/created.png" else null,
+                    )
+                }
+            },
+            fetchDisplayPicture = { _, _ -> reencoded.copyOf() },
+            createStorageDisplayPicture = { _, _, _, _ ->
+                created.incrementAndGet()
+                "photo-created"
+            })
+        try {
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            client.changeDisplayPicture(original)
+            assertEquals(1, created.get())
+            assertEquals(2, postCreateReads)
+            assertEquals(reencoded.sha256Hex(), client.syncedDisplayPictureStorageHash(original))
+        } finally { client.close() }
+    }
+
+    @Test fun concurrentRemotePictureAnnouncementPreventsMisattributingConfirmedStorageHash() = runBlocking {
+        val notification = ContractNotificationTransport(email)
+        val original = mockDisplayPictureBytes()
+        val remotePicture = original + byteArrayOf(0x31, 0x32)
+        val remoteMsnObject = MsnDisplayPicture.create(email, remotePicture).toEncodedValue()
+        val uploaded = AtomicInteger(0)
+        val confirmationFetchStarted = CompletableDeferred<Unit>()
+        val releaseConfirmationFetch = CompletableDeferred<Unit>()
+        val client = LiveMsnp18Client(transport = notification,
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList()) },
+            fetchStorageProfile = { _, _ ->
+                StorageProfile(
+                    profileResourceId = "profile",
+                    photoResourceId = "photo",
+                    displayPictureUrl = if (uploaded.get() > 0) "https://example.test/tile.png" else null,
+                )
+            },
+            fetchDisplayPicture = { _, _ ->
+                confirmationFetchStarted.complete(Unit)
+                releaseConfirmationFetch.await()
+                remotePicture.copyOf()
+            },
+            updateStorageDisplayPicture = { _, _, _, _ -> uploaded.incrementAndGet() })
+        try {
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            val uploadJob = async { client.changeDisplayPicture(original) }
+            withTimeout(2_000) { confirmationFetchStarted.await() }
+            val announcementReceived = async(start = CoroutineStart.UNDISPATCHED) {
+                client.events.first { it is MessengerEvent.OwnDisplayPictureChanged }
+            }
+            notification.deliver(MsnpCommand("NLN", parameters = listOf("NLN", "1:$email", "You", "0:0", remoteMsnObject)))
+            withTimeout(2_000) { announcementReceived.await() }
+            releaseConfirmationFetch.complete(Unit)
+            uploadJob.await()
+            assertNull(client.syncedDisplayPictureStorageHash(original))
+        } finally {
+            releaseConfirmationFetch.complete(Unit)
+            client.close()
+        }
+    }
+
     @Test fun ownPictureFetchDistinguishesProfileAndDownloadFailuresFromServerRemoval() = runBlocking {
         val notification = ContractNotificationTransport(email)
         var profileFails = true
