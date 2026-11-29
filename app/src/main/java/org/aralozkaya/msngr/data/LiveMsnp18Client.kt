@@ -309,6 +309,7 @@ internal class LiveMsnp18Client(
     private var signedInAtMillis = 0L
     private var signedInStorageAccount = ""
     private var signedInIdentity: AccountIdentity? = null
+    @Volatile private var currentSessionToken: Any? = null
     private var machineGuid = ""
     private var switchboardFallbackPort = DEFAULT_SWITCHBOARD_PORT
     @Volatile private var currentPresence = Presence.Online
@@ -351,6 +352,7 @@ internal class LiveMsnp18Client(
     override val messages = mutableMessages.asStateFlow()
     override val typing = mutableTyping.asStateFlow()
     override val events = mutableEvents.asSharedFlow()
+    override val activeSessionToken: Any? get() = currentSessionToken
     override val sessions = mutableSessions.asStateFlow()
     override val displayPictureStorageIssue = mutablePictureStorageIssue.asStateFlow()
     override val portalState = mutablePortalState.asStateFlow()
@@ -403,6 +405,7 @@ internal class LiveMsnp18Client(
         signedInStorageAccount = AccountIdentity.forServer(email, request.serverConfig, false).storageId
         winkLimiter.selectAccount(signedInStorageAccount)
         signedInIdentity = AccountIdentity.forServer(email, request.serverConfig, false)
+        currentSessionToken = Any()
         machineGuid = endpointGuid
         accountSessionsReceived = CompletableDeferred()
         mutableSessions.value = listOf(AccountSession(endpointGuid, endpointName(), isCurrent = true,
@@ -2278,6 +2281,7 @@ internal class LiveMsnp18Client(
                                             announcedOfflineMessages = true
                                         }
                                         val account = signedInIdentity
+                                        val token = currentSessionToken
                                         if (account != null) {
                                             mutableEvents.emit(
                                                 MessengerEvent.IncomingMessage(
@@ -2285,6 +2289,7 @@ internal class LiveMsnp18Client(
                                                     message.id,
                                                     isOffline = true,
                                                     account = account,
+                                                    sessionToken = token,
                                                 ),
                                             )
                                         }
@@ -2686,12 +2691,8 @@ internal class LiveMsnp18Client(
         } else {
             incrementUnread(id)
             if (!nudge || allowNudgeAlert) {
-                signedInIdentity?.let { account ->
-                    mutableEvents.tryEmit(
-                        if (nudge) MessengerEvent.IncomingNudge(id, account = account)
-                        else MessengerEvent.IncomingMessage(id, message.id, account = account),
-                    )
-                }
+                if (nudge) emitIncomingNudgeEvent(id)
+                else emitIncomingMessageEvent(id, message.id)
             }
         }
     }
@@ -2712,9 +2713,7 @@ internal class LiveMsnp18Client(
             onRepliedFromOtherSession(group.id)
         } else {
             incrementUnread(group.id)
-            signedInIdentity?.let { account ->
-                mutableEvents.tryEmit(MessengerEvent.IncomingMessage(group.id, id, account = account))
-            }
+            emitIncomingMessageEvent(group.id, id)
         }
         mutableTyping.update { it + (group.id to false) }
         startWinkTimeout(key, group.id, pending)
@@ -3790,7 +3789,7 @@ internal class LiveMsnp18Client(
                 appendMessage(ChatMessage(id, contactId, if (mine) MessageAuthor.Me else MessageAuthor.Contact,
                     "Wink: $name", System.currentTimeMillis(), wink = org.aralozkaya.msngr.protocol.WinkReference(event.metadata, name), isWinkPending = true))
                 if (mine) onRepliedFromOtherSession(contactId)
-                else { incrementUnread(contactId); mutableEvents.tryEmit(MessengerEvent.IncomingMessage(contactId, id)) }
+                else { incrementUnread(contactId); emitIncomingMessageEvent(contactId, id) }
                 mutableTyping.update { it + (contactId to false) }
                 startWinkTimeout(key, contactId, pending)
             }
@@ -3819,7 +3818,7 @@ internal class LiveMsnp18Client(
                     val message = ChatMessage(messageIds.incrementAndGet(), contactId, MessageAuthor.System,
                         if (event.share.outgoing) "Photo sharing invitation sent." else "Photo sharing invitation received.", System.currentTimeMillis())
                     appendMessage(message)
-                    if (!event.share.outgoing) { incrementUnread(contactId); mutableEvents.tryEmit(MessengerEvent.IncomingMessage(contactId, message.id)) }
+                    if (!event.share.outgoing) { incrementUnread(contactId); emitIncomingMessageEvent(contactId, message.id) }
                 } else if (previous.status != merged.status && merged.status in listOf(PhotoShareStatus.Stopped, PhotoShareStatus.Declined, PhotoShareStatus.Failed)) {
                     val text = when (merged.status) {
                         PhotoShareStatus.Stopped -> if (merged.remoteStopped) "The other person stopped sharing photos." else "You stopped sharing photos."
@@ -3830,7 +3829,7 @@ internal class LiveMsnp18Client(
                     appendMessage(message)
                     if (merged.remoteStopped) {
                         incrementUnread(contactId)
-                        mutableEvents.tryEmit(MessengerEvent.IncomingMessage(contactId, message.id))
+                        emitIncomingMessageEvent(contactId, message.id)
                     }
                 }
             }
@@ -3856,7 +3855,7 @@ internal class LiveMsnp18Client(
                     appendMessage(message)
                     if (!event.session.outgoing) {
                         incrementUnread(contactId)
-                        mutableEvents.tryEmit(MessengerEvent.IncomingMessage(contactId, message.id))
+                        emitIncomingMessageEvent(contactId, message.id)
                     }
                 } else if (previous.status != event.session.status && event.session.status in listOf(
                         GameSessionStatus.Stopped,
@@ -3883,7 +3882,7 @@ internal class LiveMsnp18Client(
                     appendMessage(message)
                     if (event.session.remoteStopped) {
                         incrementUnread(contactId)
-                        mutableEvents.tryEmit(MessengerEvent.IncomingMessage(contactId, message.id))
+                        emitIncomingMessageEvent(contactId, message.id)
                     }
                 }
             }
@@ -3926,9 +3925,7 @@ internal class LiveMsnp18Client(
                     appendMessage(message)
                     if (!event.transfer.outgoing) {
                         incrementUnread(contactId)
-                        signedInIdentity?.let { account ->
-                            mutableEvents.tryEmit(MessengerEvent.IncomingMessage(contactId, message.id, account = account))
-                        }
+                        emitIncomingMessageEvent(contactId, message.id)
                     }
                 } else mutableMessages.update { all -> all + (contactId to all[contactId].orEmpty().map {
                     if (it.id == existing.id) it.copy(fileTransfer = event.transfer) else it
@@ -3946,9 +3943,7 @@ internal class LiveMsnp18Client(
                     onRepliedFromOtherSession(contactId)
                 } else {
                     incrementUnread(contactId)
-                    signedInIdentity?.let { account ->
-                        mutableEvents.tryEmit(MessengerEvent.IncomingMessage(contactId, id, account = account))
-                    }
+                    emitIncomingMessageEvent(contactId, id)
                 }
                 mutableTyping.update { it + (contactId to false) }
                 scope.launch {
@@ -3977,9 +3972,7 @@ internal class LiveMsnp18Client(
                 if (mine) onRepliedFromOtherSession(contactId)
                 else {
                     incrementUnread(contactId)
-                    signedInIdentity?.let { account ->
-                        mutableEvents.tryEmit(MessengerEvent.IncomingMessage(contactId, message.id, account = account))
-                    }
+                    emitIncomingMessageEvent(contactId, message.id)
                 }
             }
             is SwitchboardEvent.Text -> {
@@ -3999,9 +3992,7 @@ internal class LiveMsnp18Client(
                 if (mine) onRepliedFromOtherSession(contactId)
                 else {
                     incrementUnread(contactId)
-                    signedInIdentity?.let { account ->
-                        mutableEvents.tryEmit(MessengerEvent.IncomingMessage(contactId, message.id, account = account))
-                    }
+                    emitIncomingMessageEvent(contactId, message.id)
                 }
             }
             is SwitchboardEvent.Typing -> {
@@ -4031,9 +4022,7 @@ internal class LiveMsnp18Client(
                 } else {
                     incrementUnread(contactId)
                     if (allowAlert) {
-                        signedInIdentity?.let { account ->
-                            mutableEvents.tryEmit(MessengerEvent.IncomingNudge(contactId, account = account))
-                        }
+                        emitIncomingNudgeEvent(contactId)
                     }
                 }
             }
@@ -4168,11 +4157,43 @@ internal class LiveMsnp18Client(
         )
     }
 
+    private fun emitIncomingMessageEvent(contactId: String, messageId: Long, isOffline: Boolean = false) {
+        val account = signedInIdentity ?: return
+        val token = currentSessionToken
+        mutableEvents.tryEmit(
+            MessengerEvent.IncomingMessage(
+                contactId = contactId,
+                messageId = messageId,
+                isOffline = isOffline,
+                account = account,
+                sessionToken = token,
+            ),
+        )
+    }
+
+    private fun emitIncomingNudgeEvent(contactId: String) {
+        val account = signedInIdentity ?: return
+        val token = currentSessionToken
+        mutableEvents.tryEmit(
+            MessengerEvent.IncomingNudge(
+                contactId = contactId,
+                account = account,
+                sessionToken = token,
+            ),
+        )
+    }
+
     private fun onRepliedFromOtherSession(contactId: String) {
         markRead(contactId)
-        signedInIdentity?.let { account ->
-            mutableEvents.tryEmit(MessengerEvent.ConversationRepliedElsewhere(contactId, account = account))
-        }
+        val account = signedInIdentity ?: return
+        val token = currentSessionToken
+        mutableEvents.tryEmit(
+            MessengerEvent.ConversationRepliedElsewhere(
+                contactId = contactId,
+                account = account,
+                sessionToken = token,
+            ),
+        )
     }
 
     private fun incrementUnread(contactId: String) {
@@ -4350,6 +4371,7 @@ internal class LiveMsnp18Client(
         signedInAtMillis = 0L
         signedInStorageAccount = ""
         signedInIdentity = null
+        currentSessionToken = null
         machineGuid = ""
         accountSessionsReceived?.completeExceptionally(LiveMsnpException("This session has already ended."))
         accountSessionsReceived = null

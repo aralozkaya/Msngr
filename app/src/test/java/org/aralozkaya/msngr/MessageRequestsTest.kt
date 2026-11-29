@@ -434,6 +434,51 @@ class MessageRequestsTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun mockReplyDelayedAfterGenerationCheckIsNotRecordedAfterSameAccountReSignIn(): Unit = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val client = MockMsnp18Client(signInDelayMillis = 0L, deleteContactDelayMillis = 0L)
+        val repository = MessengerRepository(client, scope, useMockServer = true)
+        val reachedAfterCheck = CompletableDeferred<Unit>()
+        val releaseTryEmit = CompletableDeferred<Unit>()
+        val resumed = CompletableDeferred<Unit>()
+        try {
+            repository.signIn(SignInRequest("alice@example.test", "mock-only", config)).getOrThrow()
+            repository.deleteContact("selin", block = false).getOrThrow()
+
+            client.onAfterGenerationCheck = {
+                withContext(NonCancellable) {
+                    reachedAfterCheck.complete(Unit)
+                    releaseTryEmit.await()
+                    resumed.complete(Unit)
+                }
+            }
+            repository.sendMessageNow("selin", "Hello before same-account re-sign-in").getOrThrow()
+            withTimeout(5_000) { reachedAfterCheck.await() }
+
+            client.onAfterGenerationCheck = null
+            repository.logout()
+            repository.signIn(SignInRequest("alice@example.test", "mock-only", config)).getOrThrow()
+            repository.deleteContact("selin", block = false).getOrThrow()
+
+            releaseTryEmit.complete(Unit)
+            withTimeout(2_000) { resumed.await() }
+            delay(50)
+            assertTrue(repository.messageRequests.value.isEmpty())
+
+            client.deliverIncomingMessage("selin", "Fresh in session 2")
+            withTimeout(2_000) {
+                repository.messageRequests.first { list ->
+                    list.any { it.id == "selin@msngr.dev" && it.lastMessagePreview == "Fresh in session 2" }
+                }
+            }
+        } finally {
+            releaseTryEmit.complete(Unit)
+            repository.logout()
+            scope.cancel()
+        }
+    }
 }
 
 private class StrangerNotificationTransport(
