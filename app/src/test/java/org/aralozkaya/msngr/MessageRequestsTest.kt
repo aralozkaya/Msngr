@@ -479,6 +479,35 @@ class MessageRequestsTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun repositoryPrunesStoredMessageRequestForForwardListContactOnSignIn(): Unit = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val accountId = AccountIdentity.forServer(owner, config, useMockServer = true).storageId
+        val store = MessageRequestStore()
+        store.selectAccount(accountId)
+        store.recordIncoming(
+            email = "selin@msngr.dev",
+            preview = "Old request before accepted elsewhere",
+            timestampMillis = 1_000L,
+            conversationId = "selin",
+        )
+        store.deselectAccount()
+
+        val client = MockMsnp18Client(signInDelayMillis = 0L, deleteContactDelayMillis = 0L)
+        val repository = MessengerRepository(client, scope, useMockServer = true, messageRequestStore = store)
+        try {
+            repository.signIn(SignInRequest(owner, "mock-only", config)).getOrThrow()
+            assertTrue(repository.messageRequests.value.isEmpty())
+            assertTrue(store.requests.value.isEmpty())
+
+            repository.deleteContact("selin", block = false).getOrThrow()
+            assertTrue(repository.messageRequests.value.isEmpty())
+        } finally {
+            repository.logout()
+            scope.cancel()
+        }
+    }
 }
 
 private class StrangerNotificationTransport(

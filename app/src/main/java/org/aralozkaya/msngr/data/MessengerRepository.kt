@@ -565,14 +565,21 @@ class MessengerRepository(
         }
         repositoryScope.launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
             client.contacts.collect { currentContacts ->
-                if (mutableRequestAccount.value == null) return@collect
-                currentContacts.forEach { contact ->
-                    if (contact.isForwardListContact || contact.isBlocked || contact.isGroup) {
-                        messageRequestStore.remove(contact.id)
-                        if (!contact.email.equals(contact.id, ignoreCase = true)) {
-                            messageRequestStore.remove(contact.email)
-                        }
+                synchronized(sessionLock) {
+                    if (mutableRequestAccount.value != null && !retired) {
+                        pruneResolvedMessageRequests(currentContacts)
                     }
+                }
+            }
+        }
+    }
+
+    private fun pruneResolvedMessageRequests(currentContacts: List<Contact>) {
+        currentContacts.forEach { contact ->
+            if (contact.isForwardListContact || contact.isBlocked || contact.isGroup) {
+                messageRequestStore.remove(contact.id)
+                if (!contact.email.equals(contact.id, ignoreCase = true)) {
+                    messageRequestStore.remove(contact.email)
                 }
             }
         }
@@ -660,6 +667,7 @@ class MessengerRepository(
                     if (activateRemembered?.invoke() == false) throw SessionUnavailableException("The selected account has changed.")
                     lastSignInRequest = request
                     mutableRequestAccount.value = account.storageId
+                    pruneResolvedMessageRequests(client.contacts.value)
                     mutableProfile.value = profile
                     mutableConnectionIssue.value = null
                     val buffered = pendingMessageRequestEvents.filter { it.generation == generation }
