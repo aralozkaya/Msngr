@@ -565,6 +565,79 @@ class DisplayPictureSyncInstrumentedTest {
         assertArrayEquals(old, context.loadDisplayPictureBytes(repository.profile.value.avatarUri))
     }
 
+    @Test fun reencodingServerDoesNotCauseConflictLoopAfterExplicitSave() = runBlocking {
+        val reencoded = old + byteArrayOf(0x11, 0x22)
+        client.serverTransform = { reencoded.copyOf() }
+        sync.restore(repository, connect(IncomingDisplayPicture(null, true)))
+        sync.saveProfile(repository, "You", old.displayPictureDataUri(), old,
+            pictureChanged = true, statusMessage = "").getOrThrow()
+        assertEquals(reencoded.sha256Hex(), OwnDisplayPictureStore.read(context, account).syncedServerHash)
+        client.adopted.clear()
+
+        repeat(3) {
+            sync.refresh(repository)
+            assertNull(sync.state.value.conflict)
+            assertArrayEquals(old, OwnDisplayPictureStore.read(context, account).bytes)
+            assertArrayEquals(old, context.loadDisplayPictureBytes(repository.profile.value.avatarUri))
+        }
+        assertEquals(1, client.published.size)
+        assertEquals(3, client.adopted.size)
+        assertTrue(client.adopted.all { it?.contentEquals(old) == true })
+    }
+
+    @Test fun flatteningServerPreservesAnimatedGifAcrossPollsAndSignInRestoresUnderEveryPolicy() = runBlocking {
+        val flattenedStatic = old // Server flattens the animated GIF into a static PNG.
+        client.serverTransform = { flattenedStatic.copyOf() }
+        sync.restore(repository, connect(IncomingDisplayPicture(null, true)))
+        sync.saveProfile(repository, "You", new.displayPictureDataUri(), new,
+            pictureChanged = true, statusMessage = "").getOrThrow()
+        assertEquals(flattenedStatic.sha256Hex(), OwnDisplayPictureStore.read(context, account).syncedServerHash)
+
+        for (behavior in DisplayPictureSyncBehavior.entries) {
+            DisplayPictureSyncPrefs.setBehavior(context, behavior)
+            client.incoming = IncomingDisplayPicture(flattenedStatic, true)
+            val freshRepo = MessengerRepository(client, useMockServer = true)
+            val relaunched = DisplayPictureSync(context)
+            try {
+                val profile = freshRepo.signIn(SignInRequest(email, "password",
+                    ServerPresets.resolveForProvider(ProviderOptions.ESCARGOT, ServerOverrides()))).getOrThrow()
+                relaunched.restore(freshRepo, profile)
+                relaunched.refresh(freshRepo)
+                assertNull(relaunched.state.value.conflict)
+                assertArrayEquals(new, OwnDisplayPictureStore.read(context, account).bytes)
+                assertArrayEquals(new, context.loadDisplayPictureBytes(freshRepo.profile.value.avatarUri))
+            } finally {
+                relaunched.close()
+                freshRepo.logout()
+            }
+        }
+        assertEquals(1, client.published.size)
+        assertTrue(client.adopted.last()?.contentEquals(new) == true)
+    }
+
+    @Test fun genuineRemoteChangeStillPromptsAndKeepingLocalStopsTheLoop() = runBlocking {
+        val reencoded = old + byteArrayOf(0x33)
+        val remoteChanged = old + byteArrayOf(0x44)
+        client.serverTransform = { reencoded.copyOf() }
+        sync.restore(repository, connect(IncomingDisplayPicture(null, true)))
+        sync.saveProfile(repository, "You", old.displayPictureDataUri(), old,
+            pictureChanged = true, statusMessage = "").getOrThrow()
+
+        client.incoming = IncomingDisplayPicture(remoteChanged, true)
+        sync.refresh(repository)
+        val conflict = requireNotNull(sync.state.value.conflict)
+        assertArrayEquals(old, conflict.local.bytes)
+        assertArrayEquals(remoteChanged, conflict.incoming.bytes)
+
+        client.serverTransform = { (old + byteArrayOf(0x55)).copyOf() }
+        client.incoming = IncomingDisplayPicture(remoteChanged, true)
+        sync.resolve(repository, conflict.id, incoming = false)
+        assertNull(sync.state.value.conflict)
+        sync.refresh(repository)
+        assertNull(sync.state.value.conflict)
+        assertArrayEquals(old, OwnDisplayPictureStore.read(context, account).bytes)
+    }
+
     private fun login() = SessionPrefs.completeLogin(context, email, "password", true, ProviderOptions.ESCARGOT,
         ServerOverrides(), useMockServer = true)
 
@@ -583,6 +656,8 @@ class DisplayPictureSyncInstrumentedTest {
     private class PictureClient : MsnpClient by MockMsnp18Client(signInDelayMillis = 0) {
         override val events = MutableSharedFlow<MessengerEvent>(extraBufferCapacity = 16)
         @Volatile var incoming = IncomingDisplayPicture()
+        @Volatile var serverTransform: (ByteArray) -> ByteArray = { it }
+        @Volatile private var lastSyncedServerMapping: Pair<String, String>? = null
         private val fetchCount = AtomicInteger()
         val fetches get() = fetchCount.get()
         var uploadFailure: Exception? = null
@@ -590,6 +665,7 @@ class DisplayPictureSyncInstrumentedTest {
         @Volatile private var gate: FetchGate? = null
         fun pauseFetches() = FetchGate().also { gate = it }
         val published = mutableListOf<ByteArray?>()
+        val adopted = mutableListOf<ByteArray?>()
         val publishedStatuses = mutableListOf<String>()
         override suspend fun signIn(request: SignInRequest) = Result.success(UserProfileSnapshot("You", request.email,
             request.initialPresence, incoming.bytes?.takeIf { org.aralozkaya.msngr.protocol.DisplayPictureFormat.detect(it) != null }?.displayPictureDataUri(),
@@ -602,12 +678,24 @@ class DisplayPictureSyncInstrumentedTest {
             }
             return incoming
         }
+        override fun syncedDisplayPictureStorageHash(localBytes: ByteArray?): String? {
+            val hash = localBytes?.sha256Hex() ?: return null
+            return lastSyncedServerMapping?.takeIf { it.first == hash }?.second
+        }
         override suspend fun changeDisplayPicture(image: ByteArray?) {
             uploadFailure?.let { throw it }
             published += image?.copyOf()
-            incoming = IncomingDisplayPicture(image?.copyOf(), true)
+            val stored = image?.let(serverTransform)?.copyOf()
+            lastSyncedServerMapping = if (image != null && stored != null) {
+                image.sha256Hex() to stored.sha256Hex()
+            } else {
+                null
+            }
+            incoming = IncomingDisplayPicture(stored, true)
         }
-        override suspend fun adoptIncomingDisplayPicture(image: ByteArray?) = Unit
+        override suspend fun adoptIncomingDisplayPicture(image: ByteArray?) {
+            adopted += image?.copyOf()
+        }
         override suspend fun changePersonalMessage(statusMessage: String) {
             statusFailure?.let { throw it }
             publishedStatuses += statusMessage

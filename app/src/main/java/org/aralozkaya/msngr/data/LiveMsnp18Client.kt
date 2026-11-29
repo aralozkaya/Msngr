@@ -332,6 +332,7 @@ internal class LiveMsnp18Client(
     private var storagePhotoResourceId: String? = null
     private var storageDisplayPictureAttached = false
     private var storageDisplayPictureHash: String? = null
+    @Volatile private var lastUploadedPictureMapping: Pair<String, String>? = null
     @Volatile
     private var localDisplayPicture: LocalDisplayPicture? = null
     @Volatile
@@ -824,11 +825,18 @@ internal class LiveMsnp18Client(
         finally { if (ownPictureDownload === download) ownPictureDownload = null }
     }
 
+    override fun syncedDisplayPictureStorageHash(localBytes: ByteArray?): String? {
+        val localHash = localBytes?.takeIf(ByteArray::isNotEmpty)?.sha256Hex() ?: return null
+        return lastUploadedPictureMapping?.takeIf { it.first == localHash }?.second
+    }
+
     override suspend fun changeDisplayPicture(image: ByteArray?) = ownDisplayPictureMutex.withLock {
         check(signedInEmail.isNotEmpty()) { "Sign in before changing your display picture." }
         val endpoint = machineGuid
         val normalized = image?.takeIf(ByteArray::isNotEmpty)?.copyOf()
+        val normalizedHash = normalized?.sha256Hex()
         if (!isRoamingProfileEnabled()) {
+            lastUploadedPictureMapping = null
             ignoredOwnPresencePicture = ownPresencePicture
             adoptIncomingDisplayPictureLocked(normalized)
             mutablePictureStorageIssue.value = null
@@ -842,6 +850,7 @@ internal class LiveMsnp18Client(
             check(endpoint == machineGuid) { "The signed-in session changed. Please try again." }
             // MSNP pictures also work without roaming (as in WLM with roaming disabled).
             // Keep that ability during a profile-service outage, with an explicit notice.
+            lastUploadedPictureMapping = null
             ignoredOwnPresencePicture = ownPresencePicture
             adoptIncomingDisplayPictureLocked(normalized)
             mutablePictureStorageIssue.value = "Picture updated for this session. Your service couldn't save it for future sign-ins."
@@ -850,11 +859,16 @@ internal class LiveMsnp18Client(
         check(profile.displayPictureStateKnown) { "The service did not return a complete display picture. Try again." }
         val remoteBytes = profile.displayPictureUrl?.let { fetchDisplayPicture(it, MAX_DISPLAY_PICTURE_BYTES) }
         check(endpoint == machineGuid) { "The signed-in session changed. Please try again." }
-        storageDisplayPictureHash = remoteBytes?.sha256Hex()
+        val previousRemoteHash = remoteBytes?.sha256Hex()
+        storageDisplayPictureHash = previousRemoteHash
+        val alreadyMatchesUploadedMapping = normalizedHash != null &&
+            previousRemoteHash != null &&
+            lastUploadedPictureMapping == (normalizedHash to previousRemoteHash)
         val pictureContentChanged = when {
             normalized == null -> storageDisplayPictureAttached
-            else -> normalized.sha256Hex() != storageDisplayPictureHash
+            else -> normalizedHash != storageDisplayPictureHash && !alreadyMatchesUploadedMapping
         }
+        var confirmedServerHash: String? = if (normalized != null) previousRemoteHash else null
         if (pictureContentChanged) {
             if (normalized == null) {
                 if (storageDisplayPictureAttached) {
@@ -888,6 +902,9 @@ internal class LiveMsnp18Client(
                     storagePhotoResourceId = null
                     storageDisplayPictureAttached = false
                 }
+                storageDisplayPictureHash = null
+                lastUploadedPictureMapping = null
+                confirmedServerHash = null
             } else {
                 if (storagePhotoResourceId == null && storageProfileResourceId == null) {
                     refreshStorageProfileIdentifiers()
@@ -914,15 +931,61 @@ internal class LiveMsnp18Client(
                     )
                 }
                 storageDisplayPictureAttached = true
+                confirmedServerHash = confirmUploadedStorageHash(
+                    endpoint = endpoint,
+                    uploadedHash = requireNotNull(normalizedHash),
+                    previousRemoteHash = previousRemoteHash,
+                )
+                storageDisplayPictureHash = confirmedServerHash ?: normalizedHash
             }
-            storageDisplayPictureHash = normalized?.sha256Hex()
         }
         check(endpoint == machineGuid) { "The signed-in session changed. Please try again." }
+        lastUploadedPictureMapping = if (normalizedHash != null && confirmedServerHash != null) {
+            normalizedHash to confirmedServerHash
+        } else {
+            null
+        }
         // A community server can keep advertising the first endpoint's old object after
         // a successful local upload. Ignore that unchanged publication until it changes.
         ignoredOwnPresencePicture = ownPresencePicture
         adoptIncomingDisplayPictureLocked(normalized)
         mutablePictureStorageIssue.value = null
+    }
+
+    private suspend fun confirmUploadedStorageHash(
+        endpoint: String,
+        uploadedHash: String,
+        previousRemoteHash: String?,
+    ): String? {
+        var lastHash: String? = null
+        repeat(3) { attempt ->
+            if (attempt > 0) delay(300L * attempt)
+            val refreshed = try {
+                refreshStorageProfileIdentifiers()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                return lastHash
+            }
+            if (endpoint != machineGuid) return lastHash
+            val url = refreshed.displayPictureUrl ?: return lastHash
+            val storedBytes = try {
+                fetchDisplayPicture(url, MAX_DISPLAY_PICTURE_BYTES)?.takeIf(ByteArray::isNotEmpty)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+            if (endpoint != machineGuid) return lastHash
+            if (storedBytes != null) {
+                val hash = storedBytes.sha256Hex()
+                lastHash = hash
+                if (hash == uploadedHash || previousRemoteHash == null || hash != previousRemoteHash) {
+                    return hash
+                }
+            }
+        }
+        return lastHash
     }
 
     override suspend fun adoptIncomingDisplayPicture(image: ByteArray?) = ownDisplayPictureMutex.withLock {
@@ -4392,6 +4455,7 @@ internal class LiveMsnp18Client(
         storagePhotoResourceId = null
         storageDisplayPictureAttached = false
         storageDisplayPictureHash = null
+        lastUploadedPictureMapping = null
         localDisplayPicture = null
         lastAdvertisedDisplayPictureHash = null
         ownPresencePicture = null
@@ -4745,6 +4809,8 @@ private suspend fun fetchRemoteDisplayPicture(url: String, maxBytes: Int): ByteA
             connection.connectTimeout = 10_000
             connection.readTimeout = 10_000
             connection.instanceFollowRedirects = true
+            connection.useCaches = false
+            connection.setRequestProperty("Cache-Control", "no-cache")
             connection.setRequestProperty("User-Agent", "MSNMSGR/14.0.8117.0416")
             if (connection.responseCode !in 200..299) return@withContext null
             val declaredLength = connection.contentLengthLong

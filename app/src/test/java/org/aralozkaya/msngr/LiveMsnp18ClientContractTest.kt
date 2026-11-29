@@ -540,6 +540,106 @@ class LiveMsnp18ClientContractTest {
         } finally { client.close() }
     }
 
+    @Test fun reencodingStorageConfirmsStoredHashAdvertisesOriginalAndSkipsDuplicateUploadOnRetry() = runBlocking {
+        val notification = ContractNotificationTransport(email)
+        val original = mockDisplayPictureBytes()
+        val reencoded = original + byteArrayOf(0x42, 0x43)
+        val remote = AtomicReference<ByteArray?>(null)
+        var uploads = 0
+        val client = LiveMsnp18Client(transport = notification,
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList()) },
+            fetchStorageProfile = { _, _ -> StorageProfile(profileResourceId = "profile", photoResourceId = "photo",
+                displayPictureUrl = remote.get()?.let { "https://example.test/current.png" }) },
+            fetchDisplayPicture = { _, _ -> remote.get()?.copyOf() },
+            updateStorageDisplayPicture = { _, _, _, _ -> uploads++; remote.set(reencoded.copyOf()) })
+        try {
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            notification.failNextChg()
+            assertTrue(runCatching { client.changeDisplayPicture(original) }.isFailure)
+            assertEquals(1, uploads)
+            assertEquals(reencoded.sha256Hex(), client.syncedDisplayPictureStorageHash(original))
+
+            client.changeDisplayPicture(original)
+            assertEquals(1, uploads)
+            assertEquals(reencoded.sha256Hex(), client.syncedDisplayPictureStorageHash(original))
+            val advertised = MsnDisplayPicture.parse(notification.sent.last { it.verb == "CHG" }.parameters[2])
+            assertTrue(requireNotNull(advertised).matches(original))
+        } finally { client.close() }
+    }
+
+    @Test fun flatteningStorageOnGifUploadConfirmsStaticHashWhileAdvertisingAnimatedGif() = runBlocking {
+        val notification = ContractNotificationTransport(email)
+        val gif = requireNotNull(javaClass.getResourceAsStream("/animated-profile/two-frame.gif"))
+            .use { it.readBytes() }
+        val flattenedStatic = mockDisplayPictureBytes()
+        val remote = AtomicReference<ByteArray?>(null)
+        var profileReadsAfterUpload = 0
+        val client = LiveMsnp18Client(transport = notification,
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList()) },
+            fetchStorageProfile = { _, _ -> StorageProfile(profileResourceId = "profile", photoResourceId = "photo",
+                displayPictureUrl = remote.get()?.let { "https://example.test/static.png" }) },
+            fetchDisplayPicture = { _, _ ->
+                if (remote.get() == null) null
+                else {
+                    profileReadsAfterUpload++
+                    if (profileReadsAfterUpload == 1) mockDisplayPictureBytes() + byteArrayOf(9) else remote.get()?.copyOf()
+                }
+            },
+            updateStorageDisplayPicture = { _, _, _, _ ->
+                profileReadsAfterUpload = 0
+                remote.set(flattenedStatic.copyOf())
+            })
+        try {
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            // Simulate a previous picture so propagation-delay retry runs once before seeing the flattened static PNG.
+            remote.set(mockDisplayPictureBytes() + byteArrayOf(9))
+            client.changeDisplayPicture(gif)
+            assertEquals(flattenedStatic.sha256Hex(), client.syncedDisplayPictureStorageHash(gif))
+            val advertised = MsnDisplayPicture.parse(notification.sent.last { it.verb == "CHG" }.parameters[2])
+            assertTrue(requireNotNull(advertised).matches(gif))
+        } finally { client.close() }
+    }
+
+    @Test fun storageOutageAndRemovalClearSyncedDisplayPictureStorageHash() = runBlocking {
+        val notification = ContractNotificationTransport(email)
+        val original = mockDisplayPictureBytes()
+        val reencoded = original + byteArrayOf(5, 6)
+        val remote = AtomicReference<ByteArray?>(null)
+        var storageFails = false
+        val client = LiveMsnp18Client(transport = notification,
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList()) },
+            fetchStorageProfile = { _, _ ->
+                if (storageFails) throw IOException("storage offline")
+                StorageProfile(profileResourceId = "profile", expressionProfileResourceId = "expr",
+                    photoResourceId = remote.get()?.let { "photo" },
+                    displayPictureUrl = remote.get()?.let { "https://example.test/current.png" })
+            },
+            fetchDisplayPicture = { _, _ -> remote.get()?.copyOf() },
+            updateStorageDisplayPicture = { _, _, _, _ -> remote.set(reencoded.copyOf()) },
+            createStorageDisplayPicture = { _, _, _, _ -> remote.set(reencoded.copyOf()); "photo" },
+            removeStorageDisplayPicture = { _, _, _, _ -> remote.set(null) })
+        try {
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            remote.set(reencoded.copyOf())
+            client.changeDisplayPicture(original)
+            assertEquals(reencoded.sha256Hex(), client.syncedDisplayPictureStorageHash(original))
+
+            client.changeDisplayPicture(null)
+            assertNull(client.syncedDisplayPictureStorageHash(original))
+
+            client.changeDisplayPicture(original)
+            assertEquals(reencoded.sha256Hex(), client.syncedDisplayPictureStorageHash(original))
+
+            storageFails = true
+            client.changeDisplayPicture(original + byteArrayOf(1))
+            assertNull(client.syncedDisplayPictureStorageHash(original + byteArrayOf(1)))
+            assertNull(client.syncedDisplayPictureStorageHash(original))
+        } finally { client.close() }
+    }
+
     @Test fun ownPictureFetchDistinguishesProfileAndDownloadFailuresFromServerRemoval() = runBlocking {
         val notification = ContractNotificationTransport(email)
         var profileFails = true
