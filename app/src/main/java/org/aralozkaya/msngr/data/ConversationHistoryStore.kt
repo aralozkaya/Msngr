@@ -165,6 +165,13 @@ internal class FileConversationHistoryStore(
         val messages: List<ChatMessage>,
         val oldestChunkIndex: Int,
         val newestChunkIndex: Int,
+        val hasSkippedChunks: Boolean = false,
+    )
+
+    private data class DirectoryTimestampScan(
+        val contactId: String?,
+        val latestTimestampMillis: Long?,
+        val hadUnreadableChunk: Boolean,
     )
 
     private data class MergeAcrossPagesResult(
@@ -249,10 +256,14 @@ internal class FileConversationHistoryStore(
         }
         if (contactId !in pendingWrites[account].orEmpty()) {
             val nextTime = computeUpdatedTimestamp(contactId, conversation)
-            val needsUpdate = nextTime != null && persistedLastMessageTimes[contactId] != nextTime
+            val needsUpdate = persistedLastMessageTimes[contactId] != nextTime
             if (needsUpdate || account in dirtyLastMessageTimesAccounts) {
-                if (nextTime != null && persistedLastMessageTimes[contactId] != nextTime) {
-                    persistedLastMessageTimes = persistedLastMessageTimes + (contactId to nextTime)
+                if (needsUpdate) {
+                    persistedLastMessageTimes = if (nextTime != null) {
+                        persistedLastMessageTimes + (contactId to nextTime)
+                    } else {
+                        persistedLastMessageTimes - contactId
+                    }
                 }
                 persistOrInvalidateLastMessageTimes(account, persistedLastMessageTimes)
                 publishLastMessageTimes(account)
@@ -275,15 +286,16 @@ internal class FileConversationHistoryStore(
                 return
             }
         val olderMessages = try {
-            readChunk(contactId, olderIndex) ?: emptyList()
+            readChunk(contactId, olderIndex)
         } catch (_: Exception) {
             mutablePageStates.value = mutablePageStates.value +
                 (contactId to ConversationHistoryPageState(isInitialPageLoaded = true, canLoadOlder = false))
             return
         }
         val updated = current.copy(
-            messages = mergeMessageLists(olderMessages, current.messages),
+            messages = mergeMessageLists(olderMessages ?: emptyList(), current.messages),
             oldestChunkIndex = olderIndex,
+            hasSkippedChunks = current.hasSkippedChunks || olderMessages == null,
         )
         loaded[contactId] = updated
         publish(contactId, updated, isInitialPageLoaded = true)
@@ -294,6 +306,7 @@ internal class FileConversationHistoryStore(
         val pending = pendingWrites.getOrPut(account) { mutableMapOf() }
         val updatedPersisted = persistedLastMessageTimes.toMutableMap()
         var persistedTimesChanged = false
+        var indexInvalidated = false
         for (contactId in messages.keys + pending.keys) {
             val incoming = messages[contactId].orEmpty()
             val retry = pending[contactId].orEmpty()
@@ -325,13 +338,21 @@ internal class FileConversationHistoryStore(
             }
             if (writes.isEmpty()) {
                 val nextTime = computeUpdatedTimestamp(contactId, current, updatedPersisted[contactId])
-                if (nextTime != null && updatedPersisted[contactId] != nextTime) {
-                    updatedPersisted[contactId] = nextTime
+                if (nextTime != updatedPersisted[contactId]) {
+                    if (nextTime != null) updatedPersisted[contactId] = nextTime else updatedPersisted.remove(contactId)
                     persistedTimesChanged = true
                 }
                 continue
             }
 
+            val replacedIndexedMaxWithIneligible = writes.values.any { message ->
+                val previous = currentById[message.id]
+                val indexedMax = updatedPersisted[contactId]
+                previous != null &&
+                    previous.countsTowardLastMessageTime() &&
+                    !message.countsTowardLastMessageTime() &&
+                    (indexedMax == null || previous.timestampMillis >= indexedMax)
+            }
             var saveSucceeded = false
             var exactSavedTimestamp: Long? = null
             var hasExactSavedTimestamp = false
@@ -355,20 +376,40 @@ internal class FileConversationHistoryStore(
                 } else {
                     val toLocate = writes.keys.filterTo(mutableSetOf()) { it in currentById }
                     val newest = updateAndAppend(contactId, current.newestChunkIndex, writes, toLocate)
-                    current.copy(messages = mergeMessageLists(current.messages, writes.values.toList()), newestChunkIndex = newest)
+                    val skippedUnreadable = current.hasSkippedChunks ||
+                        runCatching { chunkIndices(contactId).any { it > current.newestChunkIndex && it < newest } }
+                            .getOrDefault(false)
+                    current.copy(
+                        messages = mergeMessageLists(current.messages, writes.values.toList()),
+                        newestChunkIndex = newest,
+                        hasSkippedChunks = skippedUnreadable,
+                    )
                 }
                 pending.remove(contactId)
                 saveSucceeded = true
                 saved
             } catch (_: Exception) {
                 pending[contactId] = writes
+                indexInvalidated = true
                 current.copy(messages = mergeMessageLists(current.messages, writes.values.toList()))
             }
             if (saveSucceeded) {
-                val nextTime = if (hasExactSavedTimestamp) {
-                    exactSavedTimestamp
-                } else {
-                    computeUpdatedTimestamp(contactId, updated, updatedPersisted[contactId])
+                val nextTime = when {
+                    hasExactSavedTimestamp -> exactSavedTimestamp
+                    replacedIndexedMaxWithIneligible -> {
+                        if (hasCompleteLoadedHistory(contactId, updated)) {
+                            updated.messages.latestExchangeTimestampMillis()
+                        } else {
+                            val scan = runCatching {
+                                scanContactDirectory(contactDirectory(contactId), contactId.sha256Hex())
+                            }.getOrNull()
+                            if (scan == null || scan.hadUnreadableChunk) {
+                                indexInvalidated = true
+                            }
+                            scan?.latestTimestampMillis ?: updated.messages.latestExchangeTimestampMillis()
+                        }
+                    }
+                    else -> computeUpdatedTimestamp(contactId, updated, updatedPersisted[contactId])
                 }
                 if (nextTime != null) {
                     if (updatedPersisted[contactId] != nextTime) {
@@ -384,8 +425,12 @@ internal class FileConversationHistoryStore(
             publish(contactId, updated, isInitialPageLoaded = true)
         }
         if (pending.isEmpty()) pendingWrites.remove(account)
-        if (persistedTimesChanged || account in dirtyLastMessageTimesAccounts) {
+        if (persistedTimesChanged) {
             persistedLastMessageTimes = updatedPersisted.toMap()
+        }
+        if (indexInvalidated) {
+            invalidateLastMessageTimesIndex(account)
+        } else if (persistedTimesChanged || account in dirtyLastMessageTimesAccounts) {
             persistOrInvalidateLastMessageTimes(account, persistedLastMessageTimes)
         }
         publishLastMessageTimes(account)
@@ -465,7 +510,12 @@ internal class FileConversationHistoryStore(
         val newest = combined.lastIndex / pageSize
         val oldest = current.oldestChunkIndex.coerceAtMost(newest)
         return MergeAcrossPagesResult(
-            LoadedConversation(mergeMessageLists(combined.drop(oldest * pageSize), visible), oldest, newest),
+            LoadedConversation(
+                messages = mergeMessageLists(combined.drop(oldest * pageSize), visible),
+                oldestChunkIndex = oldest,
+                newestChunkIndex = newest,
+                hasSkippedChunks = false,
+            ),
             combined.latestExchangeTimestampMillis(),
         )
     }
@@ -609,14 +659,25 @@ internal class FileConversationHistoryStore(
     private fun lastMessageTimesFile(account: String): File =
         File(File(directory, account.sha256Hex()), LAST_MESSAGE_TIMES_FILE_NAME)
 
+    private fun hasCompleteLoadedHistory(contactId: String, conversation: LoadedConversation): Boolean =
+        !conversation.hasSkippedChunks &&
+            runCatching { chunkIndices(contactId).none { it < conversation.oldestChunkIndex } }.getOrDefault(false)
+
     private fun computeUpdatedTimestamp(
         contactId: String,
         conversation: LoadedConversation,
         existing: Long? = persistedLastMessageTimes[contactId],
     ): Long? {
         val inLoaded = conversation.messages.latestExchangeTimestampMillis()
-        if (conversation.oldestChunkIndex == 0) return inLoaded
+        if (hasCompleteLoadedHistory(contactId, conversation)) return inLoaded
         return maxTimestamp(existing, inLoaded)
+    }
+
+    private fun invalidateLastMessageTimesIndex(account: String) {
+        dirtyLastMessageTimesAccounts.add(account)
+        val file = lastMessageTimesFile(account)
+        runCatching { file.delete() }
+        runCatching { file.backupFile().delete() }
     }
 
     private fun persistOrInvalidateLastMessageTimes(
@@ -627,6 +688,20 @@ internal class FileConversationHistoryStore(
         val file = lastMessageTimesFile(account)
         val backup = file.backupFile()
         val temporary = file.temporaryFile()
+        if (account in dirtyLastMessageTimesAccounts && !pendingWrites[account].isNullOrEmpty()) {
+            invalidateLastMessageTimesIndex(account)
+            if (requireNoStaleContactId != null) {
+                check(
+                    sequenceOf(file, backup).none { candidate ->
+                        candidate.isFile &&
+                            runCatching { readLastMessageTimesFile(candidate, account) }
+                                .getOrNull()
+                                ?.containsKey(requireNoStaleContactId) == true
+                    },
+                ) { "Could not erase this contact's saved history. Please try again." }
+            }
+            return
+        }
         if (times.isEmpty()) {
             runCatching { temporary.delete() }
             val deletedBackup = !backup.exists() || backup.delete()
@@ -722,6 +797,35 @@ internal class FileConversationHistoryStore(
         return scanLastMessageTimes(account)
     }
 
+    private fun scanContactDirectory(dir: File, baseDirName: String): DirectoryTimestampScan {
+        val indices = dir.listFiles().orEmpty()
+            .mapNotNull { file ->
+                CHUNK_FILE_REGEX.matchEntire(file.name.removeSuffix(".bak"))?.groupValues?.get(1)?.toIntOrNull()
+            }
+            .distinct()
+            .sortedDescending()
+        var matchedContactId: String? = null
+        var latest: Long? = null
+        var hadUnreadableChunk = false
+        for (chunkIndex in indices) {
+            val chunkFile = File(dir, "chunk-${chunkIndex.toString().padStart(8, '0')}.bin")
+            val decoded = sequenceOf(chunkFile, chunkFile.backupFile())
+                .filter(File::isFile)
+                .mapNotNull { candidate ->
+                    runCatching { readChunkFileWithContactId(candidate) }.getOrNull()
+                        ?.takeIf { (decodedContactId, _) -> decodedContactId.sha256Hex() == baseDirName }
+                }
+                .firstOrNull()
+            if (decoded == null) {
+                hadUnreadableChunk = true
+                continue
+            }
+            matchedContactId = decoded.first
+            latest = maxTimestamp(latest, decoded.second.latestExchangeTimestampMillis())
+        }
+        return DirectoryTimestampScan(matchedContactId, latest, hadUnreadableChunk)
+    }
+
     private fun scanLastMessageTimes(account: String): Map<String, Long> {
         val accountDir = File(directory, account.sha256Hex())
         if (!accountDir.isDirectory) {
@@ -740,31 +844,20 @@ internal class FileConversationHistoryStore(
             }
         }
         val scanned = LinkedHashMap<String, Long>()
+        var anyUnreadableChunk = false
         for (dir in candidates) {
             val baseDirName = dir.name.removeSuffix(".offline-backup")
-            val indices = dir.listFiles().orEmpty()
-                .mapNotNull { file ->
-                    CHUNK_FILE_REGEX.matchEntire(file.name.removeSuffix(".bak"))?.groupValues?.get(1)?.toIntOrNull()
-                }
-                .distinct()
-                .sortedDescending()
-            for (chunkIndex in indices) {
-                val chunkFile = File(dir, "chunk-${chunkIndex.toString().padStart(8, '0')}.bin")
-                val (contactId, messages) = sequenceOf(chunkFile, chunkFile.backupFile())
-                    .filter(File::isFile)
-                    .mapNotNull { candidate -> runCatching { readChunkFileWithContactId(candidate) }.getOrNull() }
-                    .firstOrNull()
-                    ?: continue
-                if (contactId.sha256Hex() != baseDirName) continue
-                val latest = messages.latestExchangeTimestampMillis() ?: continue
-                val existing = scanned[contactId]
-                if (existing == null || latest > existing) {
-                    scanned[contactId] = latest
-                }
-                break
-            }
+            if (!SHA256_HEX_REGEX.matches(baseDirName)) continue
+            val scan = scanContactDirectory(dir, baseDirName)
+            if (scan.hadUnreadableChunk) anyUnreadableChunk = true
+            val contactId = scan.contactId ?: continue
+            val latest = scan.latestTimestampMillis ?: continue
+            val merged = maxTimestamp(scanned[contactId], latest) ?: continue
+            scanned[contactId] = merged
         }
-        if (scanned.isNotEmpty() || account in dirtyLastMessageTimesAccounts) {
+        if (anyUnreadableChunk) {
+            invalidateLastMessageTimesIndex(account)
+        } else if (scanned.isNotEmpty() || account in dirtyLastMessageTimesAccounts) {
             persistOrInvalidateLastMessageTimes(account, scanned)
         }
         return scanned.toMap()
@@ -775,10 +868,16 @@ internal class FileConversationHistoryStore(
         val latestPair = indices.asReversed()
             .firstNotNullOfOrNull { index -> readChunk(contactId, index)?.let { index to it } }
         val latestIndex = latestPair?.first ?: 0
+        val hasSkippedChunks = if (latestPair == null) {
+            indices.isNotEmpty()
+        } else {
+            latestPair.first != indices.last()
+        }
         return LoadedConversation(
             messages = latestPair?.second.orEmpty(),
             oldestChunkIndex = latestIndex,
             newestChunkIndex = latestIndex,
+            hasSkippedChunks = hasSkippedChunks,
         )
     }
 
@@ -1408,6 +1507,7 @@ private fun File.backupFile() = File(parentFile, "$name.bak")
 
 private val CHAT_MESSAGE_COMPARATOR = compareBy(ChatMessage::timestampMillis, ChatMessage::id)
 private val CHUNK_FILE_REGEX = Regex("chunk-(\\d{8})\\.bin")
+private val SHA256_HEX_REGEX = Regex("[0-9a-f]{64}")
 private const val INDEX_FILE_NAME = "chunk-index.idx"
 private const val LAST_MESSAGE_TIMES_FILE_NAME = "last-message-times.idx"
 private const val DEFAULT_PAGE_SIZE = 200
