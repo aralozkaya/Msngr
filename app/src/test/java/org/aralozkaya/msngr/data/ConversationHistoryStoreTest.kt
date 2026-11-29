@@ -1513,6 +1513,7 @@ class ConversationHistoryStoreTest {
             val late = message(3).copy(timestampMillis = 500L)
             store.merge(mapOf(CONTACT to listOf(late)))
             assertTrue(indexFile.isFile)
+            assertFalse(File(accountDir, "last-message-times.pending").exists())
 
             val restarted = FileConversationHistoryStore(directory, pageSize = 1)
             restarted.selectAccount(ACCOUNT)
@@ -1599,6 +1600,37 @@ class ConversationHistoryStoreTest {
             recovered.selectAccount(ACCOUNT)
             assertEquals(mapOf(alice to 5_000L, bob to 2_000L), recovered.lastMessageTimes.value)
             assertTrue(indexFile.isFile)
+        }
+    }
+
+    @Test
+    fun interruptedMutationPendingMarkerForcesIndexRebuildOverStaleIndexOnRestart() {
+        withHistoryDirectory("msngr-history-pending-marker-recovery") { directory ->
+            val store = FileConversationHistoryStore(directory, pageSize = 2)
+            store.selectAccount(ACCOUNT)
+            store.merge(mapOf(CONTACT to listOf(message(1).copy(timestampMillis = 1_000L))))
+            val accountDir = File(directory, ACCOUNT.sha256Hex())
+            val indexFile = File(accountDir, "last-message-times.idx")
+            val pendingFile = File(accountDir, "last-message-times.pending")
+            assertTrue(indexFile.isFile)
+            assertFalse(pendingFile.exists())
+            val staleIndexBytes = indexFile.readBytes()
+
+            store.merge(mapOf(CONTACT to listOf(message(2).copy(timestampMillis = 5_000L))))
+            assertFalse(pendingFile.exists())
+
+            indexFile.writeBytes(staleIndexBytes)
+            pendingFile.writeBytes(ByteArray(0))
+
+            val restarted = FileConversationHistoryStore(directory, pageSize = 2)
+            restarted.selectAccount(ACCOUNT)
+            assertEquals(mapOf(CONTACT to 5_000L), restarted.lastMessageTimes.value)
+            assertFalse(pendingFile.exists())
+            assertTrue(indexFile.isFile)
+
+            val verified = FileConversationHistoryStore(directory, pageSize = 2)
+            verified.selectAccount(ACCOUNT)
+            assertEquals(mapOf(CONTACT to 5_000L), verified.lastMessageTimes.value)
         }
     }
 
