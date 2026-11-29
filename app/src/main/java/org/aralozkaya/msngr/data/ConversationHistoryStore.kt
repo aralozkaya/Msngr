@@ -161,6 +161,7 @@ internal class FileConversationHistoryStore(
     private val legacyFile: File? = null,
     private val pageSize: Int = DEFAULT_PAGE_SIZE,
     private val listFiles: (File) -> Array<File>? = File::listFiles,
+    private val deleteRecursively: (File) -> Boolean = File::deleteRecursively,
 ) : ConversationHistoryStore {
     private data class LoadedConversation(
         val messages: List<ChatMessage>,
@@ -682,14 +683,29 @@ internal class FileConversationHistoryStore(
         if (pendingWrites[account]?.isEmpty() == true) pendingWrites.remove(account)
         val contactDirectory = contactDirectoryPath(contactId)
         val parent = contactDirectory.parentFile
-        for (copy in listOf(
+        val copies = listOf(
             File(parent, "${contactDirectory.name}.offline-backup"),
             File(parent, "${contactDirectory.name}.offline-pending"),
             contactDirectory,
-        )) {
-            check(!copy.exists() || copy.deleteRecursively()) {
-                "Could not erase this contact's saved history. Please try again."
+        )
+        val anyCopyExists = copies.any(File::exists)
+        if (anyCopyExists) {
+            markLastMessageTimesMutationPending(account)
+        }
+        try {
+            for (copy in copies) {
+                check(!copy.exists() || deleteRecursively(copy)) {
+                    "Could not erase this contact's saved history. Please try again."
+                }
             }
+        } catch (error: Throwable) {
+            if (anyCopyExists) {
+                loaded.remove(contactId)
+                persistedIndices.remove(contactId)
+                markContactUnreconciled(account, contactId)
+                invalidateLastMessageTimesIndex(account)
+            }
+            throw error
         }
         loaded.remove(contactId)
         persistedIndices.remove(contactId)
@@ -707,6 +723,8 @@ internal class FileConversationHistoryStore(
                 times = persistedLastMessageTimes,
                 requireNoStaleContactId = contactId,
             )
+        } else if (anyCopyExists && !isTimestampMapIncomplete(account)) {
+            clearLastMessageTimesMutationPending(account)
         }
         publishLastMessageTimes(account)
         mutableMessages.value = mutableMessages.value - contactId
@@ -723,8 +741,48 @@ internal class FileConversationHistoryStore(
             }
         }
         val migration = File(directory.parentFile, "${directory.name}.migration")
-        check(!migration.exists() || migration.deleteRecursively()) { eraseError }
-        check(!directory.exists() || directory.deleteRecursively()) { eraseError }
+        check(!migration.exists() || deleteRecursively(migration)) { eraseError }
+        val accountDirs = if (directory.isDirectory) {
+            listFiles(directory)
+                ?.filter { it.isDirectory && SHA256_HEX_REGEX.matches(it.name) }
+                .orEmpty()
+        } else {
+            emptyList()
+        }
+        for (accountDir in accountDirs) {
+            markLastMessageTimesMutationPendingInDir(accountDir)
+            invalidateLastMessageTimesIndexInDir(accountDir)
+        }
+        val activeAccount = selectedAccount
+        if (activeAccount != null && directory.exists()) {
+            val activeAccountDir = File(directory, activeAccount.sha256Hex())
+            if (activeAccountDir.isDirectory && accountDirs.none { it == activeAccountDir }) {
+                markLastMessageTimesMutationPending(activeAccount)
+                invalidateLastMessageTimesIndex(activeAccount)
+            }
+        }
+        try {
+            check(!directory.exists() || deleteRecursively(directory)) { eraseError }
+        } catch (error: Throwable) {
+            loaded.clear()
+            persistedIndices.clear()
+            if (activeAccount != null) {
+                incompleteScanAccounts.add(activeAccount)
+                dirtyLastMessageTimesAccounts.remove(activeAccount)
+                val activeAccountDir = File(directory, activeAccount.sha256Hex())
+                if (activeAccountDir.isDirectory) {
+                    markLastMessageTimesMutationPendingInDir(activeAccountDir)
+                    invalidateLastMessageTimesIndexInDir(activeAccountDir)
+                }
+            }
+            for (accountDir in accountDirs) {
+                if (accountDir.isDirectory) {
+                    markLastMessageTimesMutationPendingInDir(accountDir)
+                    invalidateLastMessageTimesIndexInDir(accountDir)
+                }
+            }
+            throw error
+        }
         val openedContacts = mutablePageStates.value.keys
         loaded.clear()
         persistedIndices.clear()
@@ -747,14 +805,16 @@ internal class FileConversationHistoryStore(
     private fun lastMessageTimesPendingFile(account: String): File =
         File(File(directory, account.sha256Hex()), LAST_MESSAGE_TIMES_PENDING_FILE_NAME)
 
-    private fun markLastMessageTimesMutationPending(account: String) {
-        val pendingFile = lastMessageTimesPendingFile(account)
-        val marked = runCatching {
-            pendingFile.parentFile?.mkdirs()
-            FileOutputStream(pendingFile).use { output ->
+    private fun markLastMessageTimesMutationPendingInDir(accountDir: File): Boolean =
+        runCatching {
+            accountDir.mkdirs()
+            FileOutputStream(File(accountDir, LAST_MESSAGE_TIMES_PENDING_FILE_NAME)).use { output ->
                 output.fd.sync()
             }
         }.isSuccess
+
+    private fun markLastMessageTimesMutationPending(account: String) {
+        val marked = markLastMessageTimesMutationPendingInDir(File(directory, account.sha256Hex()))
         if (!marked) {
             dirtyLastMessageTimesAccounts.add(account)
             invalidateLastMessageTimesIndex(account)
@@ -793,10 +853,14 @@ internal class FileConversationHistoryStore(
         return removed
     }
 
-    private fun invalidateLastMessageTimesIndex(account: String) {
-        val file = lastMessageTimesFile(account)
+    private fun invalidateLastMessageTimesIndexInDir(accountDir: File) {
+        val file = File(accountDir, LAST_MESSAGE_TIMES_FILE_NAME)
         runCatching { file.delete() }
         runCatching { file.backupFile().delete() }
+    }
+
+    private fun invalidateLastMessageTimesIndex(account: String) {
+        invalidateLastMessageTimesIndexInDir(File(directory, account.sha256Hex()))
     }
 
     private fun ensureNoStaleContactEntry(
