@@ -234,6 +234,20 @@ class MessengerRepository(
     val drafts: StateFlow<Map<String, String>> = accountData(draftStore.drafts)
     val textStyles = accountData(styleStore.styles)
     val contacts: StateFlow<List<Contact>> = client.contacts
+    val lastMessageTimes: StateFlow<Map<String, Long>> =
+        combine(historyStore.lastMessageTimes, client.messages, mutableRequestAccount) { stored, live, owner ->
+            if (owner == null) return@combine emptyMap()
+            if (live.isEmpty()) return@combine stored
+            val merged = stored.toMutableMap()
+            live.forEach { (contactId, entries) ->
+                val liveTime = entries.latestExchangeTimestampMillis() ?: return@forEach
+                val existing = merged[contactId]
+                if (existing == null || liveTime > existing) {
+                    merged[contactId] = liveTime
+                }
+            }
+            merged.toMap()
+        }.stateIn(repositoryScope + Dispatchers.Unconfined, SharingStarted.Eagerly, emptyMap())
     val portalState: StateFlow<PortalState> = client.portalState
     internal val liveTransferMessages get() = client.messages
     val nudgeCooldowns: StateFlow<Map<String, Long>> = client.nudgeCooldowns

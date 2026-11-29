@@ -173,6 +173,29 @@ class ContactsSectionsInstrumentedTest {
         compose.onNodeWithText("Zoe").performScrollTo().assertIsDisplayed()
     }
 
+    @Test fun statusSortOrdersSameStatusByLastMessageExchangeAndNameSortIgnoresIt() {
+        val onlineContacts = listOf(
+            Contact("alice", "Alice", "alice@example.com", Presence.Online),
+            Contact("bob", "Bob", "bob@example.com", Presence.Online),
+            Contact("zoe", "Zoe", "zoe@example.com", Presence.Online),
+        )
+        showContacts(
+            contacts = onlineContacts,
+            lastMessageTimes = mapOf(
+                "bob" to 1_000L,
+                "zoe" to 5_000L,
+            ),
+        )
+        assertAbove("Zoe", "Bob")
+        assertAbove("Bob", "Alice")
+
+        compose.onNodeWithTag("contacts_sort_button").performScrollTo().performClick()
+        compose.onNodeWithText("Name").performClick()
+        compose.onNodeWithContentDescription("Close sheet").performClick()
+        assertAbove("Alice", "Bob")
+        assertAbove("Bob", "Zoe")
+    }
+
     @Test fun sectionHeightAnimatesThroughIntermediatePositionsInBothDirections() {
         showContacts()
         val expandedTop = otherContactsTop()
@@ -386,11 +409,15 @@ class ContactsSectionsInstrumentedTest {
         assertTrue("$first should precede $second", firstTop < secondTop)
     }
 
-    private fun showContacts(contacts: List<Contact> = this.contacts) {
+    private fun showContacts(
+        contacts: List<Contact> = this.contacts,
+        lastMessageTimes: Map<String, Long> = emptyMap(),
+    ) {
         compose.setContent {
             MsngrTheme {
                 ContactsPage(PaddingValues(), TopAppBarDefaults.exitUntilCollapsedScrollBehavior(), contacts,
-                    UserProfileSnapshot("Me", "me@example.com", Presence.Online), {}, {}, {}, {}, { _, _ -> })
+                    UserProfileSnapshot("Me", "me@example.com", Presence.Online), {}, {}, {}, {}, { _, _ -> },
+                    lastMessageTimes = lastMessageTimes)
             }
         }
     }

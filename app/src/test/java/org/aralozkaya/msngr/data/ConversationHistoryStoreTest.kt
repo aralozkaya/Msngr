@@ -1002,6 +1002,197 @@ class ConversationHistoryStoreTest {
         }
     }
 
+    @Test
+    fun lastMessageTimesPersistsAcrossRestartWithoutEagerlyLoadingMessages() {
+        withHistoryDirectory("msngr-history-last-message-times") { directory ->
+            val sent = message(1).copy(
+                contactId = "alice@example.com",
+                author = MessageAuthor.Me,
+                timestampMillis = 1_200L,
+            )
+            val received = message(2).copy(
+                contactId = "bob@example.com",
+                author = MessageAuthor.Contact,
+                timestampMillis = 2_400L,
+            )
+            val nudge = ChatMessage(
+                id = 3L,
+                contactId = "carol@example.com",
+                author = MessageAuthor.System,
+                text = "You sent a nudge.",
+                timestampMillis = 3_600L,
+                isNudge = true,
+            )
+            val store = FileConversationHistoryStore(directory, pageSize = 2)
+            store.selectAccount(ACCOUNT)
+            store.merge(
+                mapOf(
+                    sent.contactId to listOf(sent),
+                    received.contactId to listOf(received),
+                    nudge.contactId to listOf(nudge),
+                ),
+            )
+            assertEquals(
+                mapOf(
+                    "alice@example.com" to 1_200L,
+                    "bob@example.com" to 2_400L,
+                    "carol@example.com" to 3_600L,
+                ),
+                store.lastMessageTimes.value,
+            )
+
+            val restarted = FileConversationHistoryStore(directory, pageSize = 2)
+            restarted.selectAccount(ACCOUNT)
+            assertTrue(restarted.messages.value.isEmpty())
+            assertTrue(restarted.pageStates.value.isEmpty())
+            assertEquals(
+                mapOf(
+                    "alice@example.com" to 1_200L,
+                    "bob@example.com" to 2_400L,
+                    "carol@example.com" to 3_600L,
+                ),
+                restarted.lastMessageTimes.value,
+            )
+        }
+    }
+
+    @Test
+    fun lastMessageTimesScansExistingChunksWhenIndexFileIsMissing() {
+        withHistoryDirectory("msngr-history-last-message-scan") { directory ->
+            val alice1 = message(1).copy(contactId = "alice@example.com", timestampMillis = 1_000L)
+            val alice2 = message(2).copy(contactId = "alice@example.com", timestampMillis = 5_000L)
+            val bob = message(3).copy(contactId = "bob@example.com", timestampMillis = 2_000L)
+            FileConversationHistoryStore(directory, pageSize = 1).apply {
+                selectAccount(ACCOUNT)
+                merge(
+                    mapOf(
+                        "alice@example.com" to listOf(alice1, alice2),
+                        "bob@example.com" to listOf(bob),
+                    ),
+                )
+            }
+            val accountDir = File(directory, ACCOUNT.sha256Hex())
+            File(accountDir, "last-message-times.idx").delete()
+            File(accountDir, "last-message-times.idx.bak").delete()
+            val savedPages = File(accountDir, "saved-pages")
+            assertTrue(savedPages.mkdirs())
+            val aliceDir = File(accountDir, "alice@example.com".sha256Hex())
+            assertTrue(File(aliceDir, "chunk-00000000.bin").copyTo(File(savedPages, "chunk-00000000.bin")).exists())
+
+            val restarted = FileConversationHistoryStore(directory, pageSize = 1)
+            restarted.selectAccount(ACCOUNT)
+            assertTrue(restarted.messages.value.isEmpty())
+            assertTrue(restarted.pageStates.value.isEmpty())
+            assertEquals(
+                mapOf("alice@example.com" to 5_000L, "bob@example.com" to 2_000L),
+                restarted.lastMessageTimes.value,
+            )
+            assertTrue(File(accountDir, "last-message-times.idx").isFile)
+        }
+    }
+
+    @Test
+    fun lastMessageTimesIgnoresDeliveryFailuresAndUpdatesOnOfflineAndClear() {
+        withHistoryDirectory("msngr-history-last-message-edge") { directory ->
+            val store = FileConversationHistoryStore(directory, pageSize = 2)
+            store.selectAccount(ACCOUNT)
+            val failure = ChatMessage(
+                id = 1L,
+                contactId = CONTACT,
+                author = MessageAuthor.System,
+                text = "Nudge could not be sent.",
+                timestampMillis = 9_000L,
+            )
+            store.merge(mapOf(CONTACT to listOf(failure)))
+            assertTrue(store.lastMessageTimes.value.isEmpty())
+
+            val newerSent = message(2).copy(author = MessageAuthor.Me, timestampMillis = 5_000L)
+            store.merge(mapOf(CONTACT to listOf(newerSent)))
+            assertEquals(mapOf(CONTACT to 5_000L), store.lastMessageTimes.value)
+
+            val olderOffline = message(3).copy(author = MessageAuthor.Contact, timestampMillis = 1_000L)
+            assertTrue(store.persistOfflineMessage(olderOffline))
+            assertEquals(mapOf(CONTACT to 5_000L), store.lastMessageTimes.value)
+
+            val newerOffline = message(4).copy(author = MessageAuthor.Contact, timestampMillis = 7_500L)
+            assertTrue(store.persistOfflineMessage(newerOffline))
+            assertEquals(mapOf(CONTACT to 7_500L), store.lastMessageTimes.value)
+
+            val other = "other@example.com"
+            store.merge(mapOf(other to listOf(message(5).copy(contactId = other, timestampMillis = 3_000L))))
+            store.selectAccount("another@example.com")
+            assertTrue(store.lastMessageTimes.value.isEmpty())
+            store.selectAccount(ACCOUNT)
+            assertEquals(mapOf(CONTACT to 7_500L, other to 3_000L), store.lastMessageTimes.value)
+
+            store.clearContact(CONTACT)
+            assertEquals(mapOf(other to 3_000L), store.lastMessageTimes.value)
+
+            store.clearAll()
+            assertTrue(store.lastMessageTimes.value.isEmpty())
+            store.deselectAccount()
+            assertTrue(store.lastMessageTimes.value.isEmpty())
+        }
+    }
+
+    @Test
+    fun legacyMigrationPopulatesLastMessageTimesWithoutPublishingMessages() {
+        withHistoryDirectory("msngr-history-legacy-last-times") { directory ->
+            val legacyFile = File(directory.parentFile, "conversation_history.bin")
+            val m1 = message(1).copy(timestampMillis = 1_500L)
+            val m2 = message(2).copy(timestampMillis = 4_200L)
+            val failure = ChatMessage(
+                id = 3L,
+                contactId = CONTACT,
+                author = MessageAuthor.System,
+                text = "Nudge could not be sent.",
+                timestampMillis = 9_999L,
+            )
+            writeLegacyHistory(legacyFile, listOf(m1, m2, failure))
+
+            val store = FileConversationHistoryStore(directory, legacyFile, pageSize = 2)
+            store.selectAccount(ACCOUNT)
+            assertTrue(store.messages.value.isEmpty())
+            assertEquals(mapOf(CONTACT to 4_200L), store.lastMessageTimes.value)
+        }
+    }
+
+    @Test
+    fun inMemoryLastMessageTimesTracksAndClearsPerAccount() {
+        val store = InMemoryConversationHistoryStore()
+        store.selectAccount(ACCOUNT)
+        store.merge(
+            mapOf(
+                CONTACT to listOf(
+                    message(1).copy(author = MessageAuthor.Me, timestampMillis = 2_000L),
+                    ChatMessage(
+                        id = 2L,
+                        contactId = CONTACT,
+                        author = MessageAuthor.System,
+                        text = "Message could not be sent.",
+                        timestampMillis = 9_000L,
+                    ),
+                ),
+                "other@example.com" to listOf(
+                    message(3).copy(contactId = "other@example.com", author = MessageAuthor.Contact, timestampMillis = 3_500L),
+                ),
+            ),
+        )
+        assertEquals(mapOf(CONTACT to 2_000L, "other@example.com" to 3_500L), store.lastMessageTimes.value)
+
+        store.selectAccount("second@example.com")
+        assertTrue(store.lastMessageTimes.value.isEmpty())
+        store.selectAccount(ACCOUNT)
+        assertEquals(mapOf(CONTACT to 2_000L, "other@example.com" to 3_500L), store.lastMessageTimes.value)
+
+        store.clearContact(CONTACT)
+        assertEquals(mapOf("other@example.com" to 3_500L), store.lastMessageTimes.value)
+        store.clearAll()
+        assertTrue(store.lastMessageTimes.value.isEmpty())
+        store.deselectAccount()
+        assertTrue(store.lastMessageTimes.value.isEmpty())
+    }
+
     private fun message(id: Long) = ChatMessage(
         id = id,
         contactId = CONTACT,
