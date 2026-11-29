@@ -3,6 +3,7 @@ package org.aralozkaya.msngr
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
@@ -10,6 +11,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.aralozkaya.msngr.data.AddressBookSnapshot
 import org.aralozkaya.msngr.data.Contact
@@ -17,6 +19,7 @@ import org.aralozkaya.msngr.data.ContactRequest
 import org.aralozkaya.msngr.data.LiveMsnp18Client
 import org.aralozkaya.msngr.data.MessageRequest
 import org.aralozkaya.msngr.data.MessageRequestStore
+import org.aralozkaya.msngr.data.MessengerEvent
 import org.aralozkaya.msngr.data.MessengerRepository
 import org.aralozkaya.msngr.data.MockMsnp18Client
 import org.aralozkaya.msngr.data.SignInRequest
@@ -378,6 +381,55 @@ class MessageRequestsTest {
                 repository.messageRequests.first { it.none { req -> req.id == "selin@msngr.dev" } }
             }
         } finally {
+            repository.logout()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun mockReplyCreatedBeforeLogoutIsNotRecordedAfterAccountSwitch(): Unit = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val client = MockMsnp18Client(signInDelayMillis = 0L, deleteContactDelayMillis = 0L)
+        val repository = MessengerRepository(client, scope, useMockServer = true)
+        val reachedPublish = CompletableDeferred<Unit>()
+        val releasePublish = CompletableDeferred<Unit>()
+        val publishResumed = CompletableDeferred<Unit>()
+        try {
+            repository.signIn(SignInRequest("alice@example.test", "mock-only", config)).getOrThrow()
+            repository.deleteContact("selin", block = false).getOrThrow()
+
+            client.onBeforePublishSessionEvent = {
+                withContext(NonCancellable) {
+                    reachedPublish.complete(Unit)
+                    releasePublish.await()
+                    publishResumed.complete(Unit)
+                }
+            }
+            repository.sendMessageNow("selin", "Hello before switch").getOrThrow()
+            withTimeout(5_000) { reachedPublish.await() }
+
+            client.onBeforePublishSessionEvent = null
+            repository.logout()
+            repository.signIn(SignInRequest("bob@example.test", "mock-only", config)).getOrThrow()
+            repository.deleteContact("selin", block = false).getOrThrow()
+
+            releasePublish.complete(Unit)
+            withTimeout(2_000) { publishResumed.await() }
+            delay(50)
+            assertTrue(repository.messageRequests.value.isEmpty())
+
+            // Even if an event already emitted for Alice reaches the collector after Bob signs in, it is ignored.
+            client.publishEventForTest(
+                MessengerEvent.IncomingMessage(
+                    contactId = "selin",
+                    messageId = 999_999L,
+                    account = AccountIdentity.forServer("alice@example.test", config, useMockServer = true),
+                ),
+            )
+            delay(50)
+            assertTrue(repository.messageRequests.value.isEmpty())
+        } finally {
+            releasePublish.complete(Unit)
             repository.logout()
             scope.cancel()
         }

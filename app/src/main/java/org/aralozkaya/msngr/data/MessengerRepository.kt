@@ -168,9 +168,37 @@ data class ConversationState(
 )
 
 sealed interface MessengerEvent {
-    data class IncomingMessage(val contactId: String, val messageId: Long, val isOffline: Boolean = false) : MessengerEvent
+    data class IncomingMessage(
+        val contactId: String,
+        val messageId: Long,
+        val isOffline: Boolean = false,
+    ) : MessengerEvent {
+        internal var account: AccountIdentity? = null
+            private set
+
+        internal constructor(
+            contactId: String,
+            messageId: Long,
+            isOffline: Boolean = false,
+            account: AccountIdentity?,
+        ) : this(contactId, messageId, isOffline) {
+            this.account = account
+        }
+    }
     data object OfflineMessagesReceived : MessengerEvent
-    data class IncomingNudge(val contactId: String) : MessengerEvent
+    data class IncomingNudge(
+        val contactId: String,
+    ) : MessengerEvent {
+        internal var account: AccountIdentity? = null
+            private set
+
+        internal constructor(
+            contactId: String,
+            account: AccountIdentity?,
+        ) : this(contactId) {
+            this.account = account
+        }
+    }
     data class PresenceChanged(
         val contactId: String,
         val presence: Presence,
@@ -182,7 +210,19 @@ sealed interface MessengerEvent {
     data class OwnPersonalStatusChanged(val account: AccountIdentity, val statusMessage: String) : MessengerEvent
     data class OwnCurrentMediaChanged(val account: AccountIdentity, val currentMedia: CurrentMedia?) : MessengerEvent
     data class OwnPresenceChanged(val account: AccountIdentity, val presence: Presence) : MessengerEvent
-    data class ConversationRepliedElsewhere(val contactId: String) : MessengerEvent
+    data class ConversationRepliedElsewhere(
+        val contactId: String,
+    ) : MessengerEvent {
+        internal var account: AccountIdentity? = null
+            private set
+
+        internal constructor(
+            contactId: String,
+            account: AccountIdentity?,
+        ) : this(contactId) {
+            this.account = account
+        }
+    }
 }
 
 data class PortalState(
@@ -240,6 +280,7 @@ class MessengerRepository(
         ) : PendingMessageRequestEvent
     }
     private var pendingSignInGeneration: Long? = null
+    private var pendingSignInAccount: AccountIdentity? = null
     private val pendingMessageRequestEvents = mutableListOf<PendingMessageRequestEvent>()
     private val mutableConnectionIssue = MutableStateFlow<String?>(null)
     private val mutableSignOutReason = MutableStateFlow<String?>(null)
@@ -336,14 +377,21 @@ class MessengerRepository(
         return contact == null || (!contact.isGroup && !contact.isForwardListContact)
     }
 
+    private fun matchesSessionAccount(eventAccount: AccountIdentity?): Boolean {
+        if (eventAccount == null) return true
+        val expected = if (mutableRequestAccount.value != null) signedInAccountIdentity else pendingSignInAccount
+        return expected == eventAccount
+    }
+
     private fun recordOrBufferMessageRequest(
         generation: Long,
+        eventAccount: AccountIdentity? = null,
         contactId: String,
         preview: String,
         timestampMillis: Long,
     ) {
         synchronized(sessionLock) {
-            if (retired || generation != sessionGeneration) return
+            if (retired || generation != sessionGeneration || !matchesSessionAccount(eventAccount)) return
             val existing = client.contacts.value.firstOrNull {
                 it.id.equals(contactId, ignoreCase = true) || it.email.equals(contactId, ignoreCase = true)
             }
@@ -373,10 +421,11 @@ class MessengerRepository(
 
     private fun markMessageRequestReadOrBuffer(
         generation: Long,
+        eventAccount: AccountIdentity? = null,
         contactId: String,
     ) {
         synchronized(sessionLock) {
-            if (retired || generation != sessionGeneration) return
+            if (retired || generation != sessionGeneration || !matchesSessionAccount(eventAccount)) return
             if (mutableRequestAccount.value != null) {
                 messageRequestStore.markRead(contactId)
             } else {
@@ -396,18 +445,22 @@ class MessengerRepository(
             client.events.collect { event ->
                 if (event is MessengerEvent.IncomingMessage) {
                     val (message, generation) = synchronized(sessionLock) {
+                        if (retired || !matchesSessionAccount(event.account)) return@collect
                         messageSnapshot(event.contactId, event.messageId) to sessionGeneration
                     }
                     recordOrBufferMessageRequest(
                         generation = generation,
+                        eventAccount = event.account,
                         contactId = event.contactId,
                         preview = message?.text.orEmpty(),
                         timestampMillis = message?.timestampMillis ?: System.currentTimeMillis(),
                     )
                 } else if (event is MessengerEvent.IncomingNudge) {
                     synchronized(sessionLock) {
+                        if (retired || !matchesSessionAccount(event.account)) return@collect
                         recordOrBufferMessageRequest(
                             generation = sessionGeneration,
+                            eventAccount = event.account,
                             contactId = event.contactId,
                             preview = "You received a nudge!",
                             timestampMillis = System.currentTimeMillis(),
@@ -428,8 +481,10 @@ class MessengerRepository(
                     onOwnPresenceChanged(event.account, event.presence)
                 } else if (event is MessengerEvent.ConversationRepliedElsewhere) {
                     synchronized(sessionLock) {
+                        if (retired || !matchesSessionAccount(event.account)) return@collect
                         markMessageRequestReadOrBuffer(
                             generation = sessionGeneration,
+                            eventAccount = event.account,
                             contactId = event.contactId,
                         )
                     }
@@ -551,6 +606,7 @@ class MessengerRepository(
             synchronized(sessionLock) {
                 requireCurrentSession(generation)
                 pendingSignInGeneration = generation
+                pendingSignInAccount = account
                 pendingMessageRequestEvents.clear()
             }
             val profile = client.signIn(request).getOrThrow()
@@ -581,7 +637,10 @@ class MessengerRepository(
                     mutableConnectionIssue.value = null
                     val buffered = pendingMessageRequestEvents.filter { it.generation == generation }
                     pendingMessageRequestEvents.clear()
-                    if (pendingSignInGeneration == generation) pendingSignInGeneration = null
+                    if (pendingSignInGeneration == generation) {
+                        pendingSignInGeneration = null
+                        pendingSignInAccount = null
+                    }
                     buffered.forEach { pending ->
                         when (pending) {
                             is PendingMessageRequestEvent.Incoming -> {
@@ -609,7 +668,10 @@ class MessengerRepository(
             return Result.success(profile)
         } catch (error: Exception) {
             synchronized(sessionLock) {
-                if (pendingSignInGeneration == generation) pendingSignInGeneration = null
+                if (pendingSignInGeneration == generation) {
+                    pendingSignInGeneration = null
+                    pendingSignInAccount = null
+                }
                 pendingMessageRequestEvents.removeAll { it.generation == generation }
                 if (clientAccepted || error is CancellationException) client.close()
                 if (generation == sessionGeneration) {
@@ -1213,6 +1275,7 @@ class MessengerRepository(
     fun logout(): Unit = synchronized(sessionLock) {
         sessionGeneration++
         pendingSignInGeneration = null
+        pendingSignInAccount = null
         pendingMessageRequestEvents.clear()
         if (mutableRequestAccount.value != null) deselectStores()
         mutablePendingWinks.value = emptyMap()

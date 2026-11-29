@@ -118,6 +118,7 @@ internal class RealtimeNotificationBridge(
                     is MessengerEvent.OwnCurrentMediaChanged,
                     is MessengerEvent.OwnPresenceChanged -> return@collect
                     is MessengerEvent.ConversationRepliedElsewhere -> {
+                        if (event.account != null && event.account != repository.signedInAccountIdentity) return@collect
                         notificationManager.dismissConversation(event.contactId)
                         inAppNotifications?.dismissConversation(event.contactId)
                         return@collect
@@ -127,6 +128,7 @@ internal class RealtimeNotificationBridge(
                         return@collect
                     }
                     is MessengerEvent.IncomingMessage -> {
+                        if (event.account != null && event.account != repository.signedInAccountIdentity) return@collect
                         val contact = repository.contactSnapshot(event.contactId)
                         if (repository.isOutsideContactList(event.contactId, contact)) return@collect
                         val message = repository.messageSnapshot(event.contactId, event.messageId)
@@ -152,6 +154,7 @@ internal class RealtimeNotificationBridge(
                         )
                     }
                     is MessengerEvent.IncomingNudge -> {
+                        if (event.account != null && event.account != repository.signedInAccountIdentity) return@collect
                         val contact = repository.contactSnapshot(event.contactId)
                         if (repository.isOutsideContactList(event.contactId, contact)) return@collect
                         NotificationEvent(

@@ -101,10 +101,12 @@ class MockMsnp18Client(
     private fun newSessionScope() = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]))
     @Volatile private var sessionScope = newSessionScope()
     private var signedInEmail = ""
+    private var signedInIdentity: AccountIdentity? = null
     private var ownDisplayPicture: ByteArray? = null
     internal var currentMedia: CurrentMedia? = null
         private set
     @Volatile private var sessionGeneration = 0L
+    internal var onBeforePublishSessionEvent: (suspend (MessengerEvent) -> Unit)? = null
     private val contactAdditionMutex = Mutex()
 
     override val contacts = mutableContacts.asStateFlow()
@@ -143,7 +145,8 @@ class MockMsnp18Client(
         sessionGeneration++
         mutableTyping.value = emptyMap()
         mutableGameSessions.value = emptyMap()
-        nudgeLimiter.selectAccount(AccountIdentity.forServer(request.email, request.serverConfig, true).storageId)
+        val identity = AccountIdentity.forServer(request.email, request.serverConfig, true)
+        nudgeLimiter.selectAccount(identity.storageId)
         if (!signedInEmail.equals(request.email, true)) {
             mutableContactRequests.value = requestFixtures(request.email)
             mutableGroupInvitations.value = groupInvitationFixtures(request.email)
@@ -152,6 +155,7 @@ class MockMsnp18Client(
         }
         currentMedia = null
         signedInEmail = request.email
+        signedInIdentity = identity
         mutableContacts.value = MockServerData.contacts()
         mutableSessions.value = listOf(AccountSession("mock-current", "This device", isCurrent = true,
             presence = request.initialPresence))
@@ -455,15 +459,16 @@ class MockMsnp18Client(
                 )
                 appendMessage(incoming)
                 incrementUnread(contactId)
-                event = MessengerEvent.IncomingMessage(contactId, incoming.id)
+                event = MessengerEvent.IncomingMessage(contactId, incoming.id, account = signedInIdentity)
             }
-            event?.let(::publishSessionEvent)
+            event?.let { publishSessionEvent(generation, it) }
         }
     }
 
     internal fun deliverIncomingMessage(senderEmail: String, text: String) {
         val normalized = senderEmail.trim().lowercase()
         if (normalized.isEmpty()) return
+        val account = synchronized(sessionLock) { signedInIdentity }
         val incoming = ChatMessage(
             id = ids.incrementAndGet(),
             contactId = normalized,
@@ -477,14 +482,29 @@ class MockMsnp18Client(
         }
         appendMessage(incoming)
         incrementUnread(normalized)
-        publishSessionEvent(MessengerEvent.IncomingMessage(normalized, incoming.id))
+        publishSessionEvent(MessengerEvent.IncomingMessage(normalized, incoming.id, account = account))
     }
 
     internal fun deliverRepliedElsewhere(contactId: String) {
         val normalized = contactId.trim().lowercase()
         if (normalized.isEmpty()) return
+        val account = synchronized(sessionLock) { signedInIdentity }
         markRead(normalized)
-        publishSessionEvent(MessengerEvent.ConversationRepliedElsewhere(normalized))
+        publishSessionEvent(MessengerEvent.ConversationRepliedElsewhere(normalized, account = account))
+    }
+
+    internal fun publishEventForTest(event: MessengerEvent) {
+        mutableEvents.tryEmit(event)
+    }
+
+    private suspend fun publishSessionEvent(generation: Long, event: MessengerEvent) {
+        onBeforePublishSessionEvent?.invoke(event)
+        if (generation != sessionGeneration) return
+        if (!mutableEvents.tryEmit(event)) {
+            sessionScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                if (generation == sessionGeneration) mutableEvents.emit(event)
+            }
+        }
     }
 
     private fun publishSessionEvent(event: MessengerEvent) {
@@ -608,10 +628,10 @@ class MockMsnp18Client(
                 )
                 appendMessage(incoming)
                 if (nudgeLimiter.allowReceivedAlert(contactId, contactId)) {
-                    event = MessengerEvent.IncomingNudge(contactId)
+                    event = MessengerEvent.IncomingNudge(contactId, account = signedInIdentity)
                 }
             }
-            event?.let(::publishSessionEvent)
+            event?.let { publishSessionEvent(generation, it) }
         }
     }
 
@@ -1097,6 +1117,7 @@ class MockMsnp18Client(
         mutableGroupInvitations.value = emptyList()
         sessionGeneration++
         signedInEmail = ""
+        signedInIdentity = null
         currentMedia = null
         mutableSessions.value = emptyList()
         sessionScope.cancel()

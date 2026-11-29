@@ -2277,7 +2277,17 @@ internal class LiveMsnp18Client(
                                             mutableEvents.emit(MessengerEvent.OfflineMessagesReceived)
                                             announcedOfflineMessages = true
                                         }
-                                        mutableEvents.emit(MessengerEvent.IncomingMessage(entry.sender, message.id, isOffline = true))
+                                        val account = signedInIdentity
+                                        if (account != null) {
+                                            mutableEvents.emit(
+                                                MessengerEvent.IncomingMessage(
+                                                    entry.sender,
+                                                    message.id,
+                                                    isOffline = true,
+                                                    account = account,
+                                                ),
+                                            )
+                                        }
                                     }
                                 }
                                 stage = "acknowledgement"
@@ -2676,8 +2686,12 @@ internal class LiveMsnp18Client(
         } else {
             incrementUnread(id)
             if (!nudge || allowNudgeAlert) {
-                mutableEvents.tryEmit(if (nudge) MessengerEvent.IncomingNudge(id)
-                    else MessengerEvent.IncomingMessage(id, message.id))
+                signedInIdentity?.let { account ->
+                    mutableEvents.tryEmit(
+                        if (nudge) MessengerEvent.IncomingNudge(id, account = account)
+                        else MessengerEvent.IncomingMessage(id, message.id, account = account),
+                    )
+                }
             }
         }
     }
@@ -2698,7 +2712,9 @@ internal class LiveMsnp18Client(
             onRepliedFromOtherSession(group.id)
         } else {
             incrementUnread(group.id)
-            mutableEvents.tryEmit(MessengerEvent.IncomingMessage(group.id, id))
+            signedInIdentity?.let { account ->
+                mutableEvents.tryEmit(MessengerEvent.IncomingMessage(group.id, id, account = account))
+            }
         }
         mutableTyping.update { it + (group.id to false) }
         startWinkTimeout(key, group.id, pending)
@@ -3908,7 +3924,12 @@ internal class LiveMsnp18Client(
                         if (event.transfer.outgoing) MessageAuthor.Me else MessageAuthor.Contact,
                         "File: ${event.transfer.name}", System.currentTimeMillis(), fileTransfer = event.transfer)
                     appendMessage(message)
-                    if (!event.transfer.outgoing) { incrementUnread(contactId); mutableEvents.tryEmit(MessengerEvent.IncomingMessage(contactId, message.id)) }
+                    if (!event.transfer.outgoing) {
+                        incrementUnread(contactId)
+                        signedInIdentity?.let { account ->
+                            mutableEvents.tryEmit(MessengerEvent.IncomingMessage(contactId, message.id, account = account))
+                        }
+                    }
                 } else mutableMessages.update { all -> all + (contactId to all[contactId].orEmpty().map {
                     if (it.id == existing.id) it.copy(fileTransfer = event.transfer) else it
                 }) }
@@ -3925,7 +3946,9 @@ internal class LiveMsnp18Client(
                     onRepliedFromOtherSession(contactId)
                 } else {
                     incrementUnread(contactId)
-                    mutableEvents.tryEmit(MessengerEvent.IncomingMessage(contactId, id))
+                    signedInIdentity?.let { account ->
+                        mutableEvents.tryEmit(MessengerEvent.IncomingMessage(contactId, id, account = account))
+                    }
                 }
                 mutableTyping.update { it + (contactId to false) }
                 scope.launch {
@@ -3954,7 +3977,9 @@ internal class LiveMsnp18Client(
                 if (mine) onRepliedFromOtherSession(contactId)
                 else {
                     incrementUnread(contactId)
-                    mutableEvents.tryEmit(MessengerEvent.IncomingMessage(contactId, message.id))
+                    signedInIdentity?.let { account ->
+                        mutableEvents.tryEmit(MessengerEvent.IncomingMessage(contactId, message.id, account = account))
+                    }
                 }
             }
             is SwitchboardEvent.Text -> {
@@ -3974,7 +3999,9 @@ internal class LiveMsnp18Client(
                 if (mine) onRepliedFromOtherSession(contactId)
                 else {
                     incrementUnread(contactId)
-                    mutableEvents.tryEmit(MessengerEvent.IncomingMessage(contactId, message.id))
+                    signedInIdentity?.let { account ->
+                        mutableEvents.tryEmit(MessengerEvent.IncomingMessage(contactId, message.id, account = account))
+                    }
                 }
             }
             is SwitchboardEvent.Typing -> {
@@ -4004,7 +4031,9 @@ internal class LiveMsnp18Client(
                 } else {
                     incrementUnread(contactId)
                     if (allowAlert) {
-                        mutableEvents.tryEmit(MessengerEvent.IncomingNudge(contactId))
+                        signedInIdentity?.let { account ->
+                            mutableEvents.tryEmit(MessengerEvent.IncomingNudge(contactId, account = account))
+                        }
                     }
                 }
             }
@@ -4141,7 +4170,9 @@ internal class LiveMsnp18Client(
 
     private fun onRepliedFromOtherSession(contactId: String) {
         markRead(contactId)
-        mutableEvents.tryEmit(MessengerEvent.ConversationRepliedElsewhere(contactId))
+        signedInIdentity?.let { account ->
+            mutableEvents.tryEmit(MessengerEvent.ConversationRepliedElsewhere(contactId, account = account))
+        }
     }
 
     private fun incrementUnread(contactId: String) {
