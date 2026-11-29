@@ -16,18 +16,22 @@ enum class DisplayPictureSyncBehavior(val label: String, @param:StringRes val la
 /** A failed download is distinct from a successfully fetched profile with no picture. */
 data class IncomingDisplayPicture(val bytes: ByteArray? = null, val fetched: Boolean = false)
 
-internal enum class DisplayPictureSyncDecision { Incoming, Local, Ask, Unavailable }
+internal enum class DisplayPictureSyncDecision { Incoming, KeepLocal, Local, Ask, Unavailable }
 
 internal fun displayPictureSyncDecision(
     hasLocalSnapshot: Boolean,
     local: ByteArray?,
     incoming: IncomingDisplayPicture,
     behavior: DisplayPictureSyncBehavior,
+    syncedServerHash: String? = null,
 ): DisplayPictureSyncDecision = when {
     !incoming.fetched -> DisplayPictureSyncDecision.Unavailable
     !hasLocalSnapshot -> DisplayPictureSyncDecision.Incoming
     local == null && incoming.bytes == null || local != null && incoming.bytes?.contentEquals(local) == true ->
         DisplayPictureSyncDecision.Incoming
+    local != null && incoming.bytes != null && syncedServerHash != null &&
+        incoming.bytes.sha256Hex() == syncedServerHash ->
+        DisplayPictureSyncDecision.KeepLocal
     behavior == DisplayPictureSyncBehavior.AlwaysIncoming -> DisplayPictureSyncDecision.Incoming
     behavior == DisplayPictureSyncBehavior.AlwaysLocal -> DisplayPictureSyncDecision.Local
     else -> DisplayPictureSyncDecision.Ask

@@ -37,4 +37,38 @@ class DisplayPictureSyncPolicyTest {
                 displayPictureSyncDecision(initialized, old, IncomingDisplayPicture(), behavior))
         }
     }
+
+    @Test fun serverReencodedCopyOfOurUploadKeepsLocalUnderAllPolicies() {
+        val reencoded = byteArrayOf(7, 8, 9, 10)
+        val reencodedHash = reencoded.sha256Hex()
+        for (behavior in DisplayPictureSyncBehavior.entries) {
+            assertEquals(
+                DisplayPictureSyncDecision.KeepLocal,
+                displayPictureSyncDecision(true, old, IncomingDisplayPicture(reencoded, true), behavior, reencodedHash),
+            )
+        }
+    }
+
+    @Test fun genuineRemoteChangeOrRemovalStillFollowsPolicyWhenSyncedServerHashDiffers() {
+        val reencodedHash = byteArrayOf(7, 8, 9, 10).sha256Hex()
+        for ((incoming, expected) in listOf(
+            new to mapOf(
+                DisplayPictureSyncBehavior.AlwaysIncoming to DisplayPictureSyncDecision.Incoming,
+                DisplayPictureSyncBehavior.AlwaysLocal to DisplayPictureSyncDecision.Local,
+                DisplayPictureSyncBehavior.AskEveryTime to DisplayPictureSyncDecision.Ask,
+            ),
+            null to mapOf(
+                DisplayPictureSyncBehavior.AlwaysIncoming to DisplayPictureSyncDecision.Incoming,
+                DisplayPictureSyncBehavior.AlwaysLocal to DisplayPictureSyncDecision.Local,
+                DisplayPictureSyncBehavior.AskEveryTime to DisplayPictureSyncDecision.Ask,
+            ),
+        )) {
+            for ((behavior, decision) in expected) {
+                assertEquals(
+                    decision,
+                    displayPictureSyncDecision(true, old, IncomingDisplayPicture(incoming, true), behavior, reencodedHash),
+                )
+            }
+        }
+    }
 }

@@ -71,7 +71,16 @@ internal class DisplayPictureSync(private val context: Context, private val poll
                     val normalizedStatus = statusMessage.replace('\r', ' ').replace('\n', ' ').trim()
                     repository.updateProfile(username, avatarUri, pictureBytes, updateDisplayPicture = pictureChanged).getOrThrow()
                     check(currentAccount(repository) == account) { context.getString(R.string.display_picture_sync_account_changed) }
-                    val saved = if (pictureChanged) OwnDisplayPictureStore.write(context, account, pictureBytes) else null
+                    val saved = if (pictureChanged) {
+                        OwnDisplayPictureStore.write(
+                            context,
+                            account,
+                            pictureBytes,
+                            repository.syncedDisplayPictureStorageHash(pictureBytes),
+                        )
+                    } else {
+                        null
+                    }
                     if (saved != null) {
                         showLocal(repository, account, saved)
                         dismissedConflict = null
@@ -313,13 +322,21 @@ internal class DisplayPictureSync(private val context: Context, private val poll
         }
         dismissedConflict = null
         if (local.initialized) {
-            try { repository.useDisplayPicture(local.uri, local.bytes, publish = false, account = account) }
-            catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) { /* Retain the local picture while the connection recovers. */ }
-            showLocal(repository, account, local)
+            adoptLocalSnapshot(repository, account, local)
         } else {
             repository.showStoredDisplayPicture(null, account)
         }
+    }
+
+    private suspend fun adoptLocalSnapshot(
+        repository: MessengerRepository,
+        account: AccountIdentity,
+        local: SavedDisplayPicture,
+    ) {
+        try { repository.useDisplayPicture(local.uri, local.bytes, publish = false, account = account) }
+        catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { /* Retain the local preview while the connection recovers. */ }
+        if (currentAccount(repository) == account) showLocal(repository, account, local)
     }
 
     private suspend fun reconcile(repository: MessengerRepository, account: AccountIdentity, incoming: IncomingDisplayPicture) {
@@ -330,15 +347,25 @@ internal class DisplayPictureSync(private val context: Context, private val poll
             mutableState.value = DisplayPictureSyncState()
             stateAccount = account
         }
-        val decision = displayPictureSyncDecision(local.initialized, local.bytes, incoming, DisplayPictureSyncPrefs.behavior(context, account))
+        val decision = displayPictureSyncDecision(
+            local.initialized,
+            local.bytes,
+            incoming,
+            DisplayPictureSyncPrefs.behavior(context, account),
+            local.syncedServerHash,
+        )
         when (decision) {
             DisplayPictureSyncDecision.Unavailable -> if (local.initialized) {
                 // A saved original is still available to P2P peers during a roaming outage.
                 // Adopting it only announces this endpoint; it does not overwrite storage.
-                try { repository.useDisplayPicture(local.uri, local.bytes, publish = false, account = account) }
-                catch (cancelled: CancellationException) { throw cancelled }
-                catch (_: Exception) { /* Retain the local preview while the connection recovers. */ }
-                showLocal(repository, account, local)
+                adoptLocalSnapshot(repository, account, local)
+            }
+            DisplayPictureSyncDecision.KeepLocal -> {
+                adoptLocalSnapshot(repository, account, local)
+                if (currentAccount(repository) == account) {
+                    dismissedConflict = null
+                    mutableState.value = DisplayPictureSyncState()
+                }
             }
             DisplayPictureSyncDecision.Ask -> {
                 showLocal(repository, account, local)
@@ -371,7 +398,13 @@ internal class DisplayPictureSync(private val context: Context, private val poll
         repository.useDisplayPicture(bytes?.displayPictureDataUri(), bytes, publish, account)
         // Upload/announcement must succeed before replacing the durable baseline.
         if (currentAccount(repository) != account) return
-        val saved = OwnDisplayPictureStore.write(context, account, bytes)
+        val existing = OwnDisplayPictureStore.read(context, account)
+        val syncedServerHash = when {
+            publish -> repository.syncedDisplayPictureStorageHash(bytes)
+            existing.initialized && samePicture(existing.bytes, bytes) -> existing.syncedServerHash
+            else -> null
+        }
+        val saved = OwnDisplayPictureStore.write(context, account, bytes, syncedServerHash)
         showLocal(repository, account, saved)
     }
 

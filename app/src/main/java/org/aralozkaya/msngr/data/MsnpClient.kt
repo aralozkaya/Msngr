@@ -68,6 +68,8 @@ interface MsnpClient {
     suspend fun changePersonalMessage(statusMessage: String)
     suspend fun changeCurrentMedia(media: CurrentMedia?) = Unit
     suspend fun changeDisplayPicture(image: ByteArray?)
+    /** SHA-256 of the bytes roaming storage persisted for [localBytes] after our upload, if confirmed. */
+    fun syncedDisplayPictureStorageHash(localBytes: ByteArray?): String? = null
     suspend fun fetchOwnDisplayPicture(): org.aralozkaya.msngr.IncomingDisplayPicture =
         org.aralozkaya.msngr.IncomingDisplayPicture()
     /** Announce a downloaded server picture without writing it back to roaming storage. */

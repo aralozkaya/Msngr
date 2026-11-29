@@ -887,6 +887,9 @@ class MessengerRepository(
     suspend fun fetchOwnDisplayPicture(): org.aralozkaya.msngr.IncomingDisplayPicture =
         client.fetchOwnDisplayPicture()
 
+    fun syncedDisplayPictureStorageHash(localBytes: ByteArray?): String? =
+        client.syncedDisplayPictureStorageHash(localBytes)
+
     internal fun showStoredDisplayPicture(avatarUri: String?, account: AccountIdentity) {
         mutableProfile.update { current ->
             if (signedInAccountIdentity == account && current.email.trim().equals(account.email, ignoreCase = true))

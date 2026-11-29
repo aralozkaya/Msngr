@@ -64,6 +64,17 @@ therefore be masked by the older object's metadata. Msngr ignores an unchanged e
 publication after its own successful upload until a new remote picture is announced.
 It cannot make another client adopt a picture that the service has not advertised.
 
+Services whose roaming storage re-encodes or flattens `UserTileStatic` uploads (such as
+CrossTalk) return different image bytes—and flatten animated GIFs to a static frame—when
+read back from `GetProfile`. After uploading, Msngr reads back the stored `UserTileStatic`
+image, verifies it matches the uploaded picture (exact bytes or visual/first-frame match),
+and persists the confirmed server SHA-256 alongside the saved original in
+`OwnDisplayPictureStore` (leaving the hash unconfirmed if retries only observe an unrelated
+or stale image). Subsequent polls and sign-in restores that fetch bytes matching that
+server hash keep and advertise the local original (preserving full quality and GIF
+animation) without raising a conflict or re-uploading, while genuine remote changes or
+removals still reconcile normally.
+
 On October 24, 2026, native WLM 2009 and the Android emulator were checked with the
 same account. Roaming `GetProfile` returned HTTP 404 despite successful Messenger
 authentication. With that real failure present, Android fetched the desktop's
