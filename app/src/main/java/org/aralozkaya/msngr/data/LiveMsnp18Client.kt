@@ -143,6 +143,8 @@ internal class LiveMsnp18Client(
     private val offlineRetryDelayMillis: Long = 30_000L,
     private val endpointName: () -> String = { deviceEndpointName() },
     private val endpointId: () -> String = { UUID.randomUUID().toString() },
+    private val matchesUploadedDisplayPicture: (uploaded: ByteArray, stored: ByteArray) -> Boolean =
+        { uploaded, stored -> org.aralozkaya.msngr.matchesUploadedDisplayPicture(uploaded, stored) },
     private val addAddressBookContact: suspend (String, String, String, String, String) -> String =
         MsnpAddressBookService::addContact,
     private val removeAddressBookContact: suspend (String, String, String) -> Unit =
@@ -934,8 +936,8 @@ internal class LiveMsnp18Client(
                 storageDisplayPictureAttached = true
                 confirmedServerHash = confirmUploadedStorageHash(
                     endpoint = endpoint,
+                    uploaded = normalized,
                     uploadedHash = requireNotNull(normalizedHash),
-                    previousRemoteHash = previousRemoteHash,
                     ownPresenceBeforeUpload = ownPresenceBeforeUpload,
                 )
                 storageDisplayPictureHash = confirmedServerHash ?: normalizedHash
@@ -956,11 +958,10 @@ internal class LiveMsnp18Client(
 
     private suspend fun confirmUploadedStorageHash(
         endpoint: String,
+        uploaded: ByteArray,
         uploadedHash: String,
-        previousRemoteHash: String?,
         ownPresenceBeforeUpload: String?,
     ): String? {
-        var lastHash: String? = null
         for (attempt in 0 until 3) {
             if (attempt > 0) delay(300L * attempt)
             val refreshed = try {
@@ -981,12 +982,11 @@ internal class LiveMsnp18Client(
             } ?: continue
             if (endpoint != machineGuid || ownPresencePicture != ownPresenceBeforeUpload) return null
             val hash = storedBytes.sha256Hex()
-            lastHash = hash
-            if (hash == uploadedHash || previousRemoteHash == null || hash != previousRemoteHash) {
+            if (hash == uploadedHash || matchesUploadedDisplayPicture(uploaded, storedBytes)) {
                 return hash
             }
         }
-        return lastHash.takeIf { endpoint == machineGuid && ownPresencePicture == ownPresenceBeforeUpload }
+        return null
     }
 
     override suspend fun adoptIncomingDisplayPicture(image: ByteArray?) = ownDisplayPictureMutex.withLock {

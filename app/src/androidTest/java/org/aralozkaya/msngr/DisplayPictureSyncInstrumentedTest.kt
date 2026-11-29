@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.SharedPreferences
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.material3.TopAppBarDefaults
@@ -636,6 +637,32 @@ class DisplayPictureSyncInstrumentedTest {
         sync.refresh(repository)
         assertNull(sync.state.value.conflict)
         assertArrayEquals(old, OwnDisplayPictureStore.read(context, account).bytes)
+    }
+
+    @Test fun uploadedPictureMatcherAcceptsReencodedAndFlattenedCopiesAndRejectsDifferentPictures() {
+        val beachChairs = old
+        val chessPieces = context.assets.open("display_pictures/chess_pieces.png").use { it.readBytes() }
+        val fallGif = context.assets.open("display_pictures/fall.gif").use { it.readBytes() }
+
+        val decodedPng = requireNotNull(BitmapFactory.decodeByteArray(beachChairs, 0, beachChairs.size))
+        val scaledPng = Bitmap.createScaledBitmap(decodedPng, 64, 64, true)
+        val reencodedJpeg = java.io.ByteArrayOutputStream().apply {
+            scaledPng.compress(Bitmap.CompressFormat.JPEG, 75, this)
+        }.toByteArray()
+        decodedPng.recycle()
+        scaledPng.recycle()
+
+        val decodedGifFrame = requireNotNull(BitmapFactory.decodeByteArray(fallGif, 0, fallGif.size))
+        val flattenedGifPng = java.io.ByteArrayOutputStream().apply {
+            decodedGifFrame.compress(Bitmap.CompressFormat.PNG, 100, this)
+        }.toByteArray()
+        decodedGifFrame.recycle()
+
+        assertTrue(matchesUploadedDisplayPicture(beachChairs, reencodedJpeg))
+        assertTrue(matchesUploadedDisplayPicture(fallGif, flattenedGifPng))
+        assertFalse(matchesUploadedDisplayPicture(beachChairs, chessPieces))
+        assertFalse(matchesUploadedDisplayPicture(fallGif, beachChairs))
+        assertFalse(matchesUploadedDisplayPicture(beachChairs, byteArrayOf(1, 2, 3, 4)))
     }
 
     private fun login() = SessionPrefs.completeLogin(context, email, "password", true, ProviderOptions.ESCARGOT,
