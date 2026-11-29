@@ -1494,6 +1494,67 @@ class ConversationHistoryStoreTest {
         }
     }
 
+    @Test
+    fun preMutationMergeAcrossPagesFailurePreservesValidTimestampIndex() {
+        withHistoryDirectory("msngr-history-premutation-preserves-index") { directory ->
+            val older = message(1).copy(timestampMillis = 1_000L)
+            val newer = message(2).copy(timestampMillis = 9_000L)
+            val store = FileConversationHistoryStore(directory, pageSize = 1)
+            store.selectAccount(ACCOUNT)
+            store.merge(mapOf(CONTACT to listOf(older, newer)))
+            val accountDir = File(directory, ACCOUNT.sha256Hex())
+            val contactDir = File(accountDir, CONTACT.sha256Hex())
+            val indexFile = File(accountDir, "last-message-times.idx")
+            assertTrue(indexFile.isFile)
+
+            val chunk1 = File(contactDir, "chunk-00000001.bin")
+            chunk1.writeText("corrupted newer chunk")
+
+            val late = message(3).copy(timestampMillis = 500L)
+            store.merge(mapOf(CONTACT to listOf(late)))
+            assertTrue(indexFile.isFile)
+
+            val restarted = FileConversationHistoryStore(directory, pageSize = 1)
+            restarted.selectAccount(ACCOUNT)
+            assertEquals(mapOf(CONTACT to 9_000L), restarted.lastMessageTimes.value)
+        }
+    }
+
+    @Test
+    fun incompleteScanStaysInvalidAcrossEmptyMergeUntilReadableChunkRecovers() {
+        withHistoryDirectory("msngr-history-incomplete-scan-stays-invalid") { directory ->
+            val older = message(1).copy(timestampMillis = 1_000L)
+            val newer = message(2).copy(timestampMillis = 9_000L)
+            FileConversationHistoryStore(directory, pageSize = 1).apply {
+                selectAccount(ACCOUNT)
+                merge(mapOf(CONTACT to listOf(older, newer)))
+            }
+            val accountDir = File(directory, ACCOUNT.sha256Hex())
+            val contactDir = File(accountDir, CONTACT.sha256Hex())
+            val indexFile = File(accountDir, "last-message-times.idx")
+            assertTrue(indexFile.delete())
+            File(accountDir, "last-message-times.idx.bak").delete()
+            val chunk1 = File(contactDir, "chunk-00000001.bin")
+            val originalChunk1 = chunk1.readBytes()
+            chunk1.writeText("corrupted newer chunk")
+
+            val restarted = FileConversationHistoryStore(directory, pageSize = 1)
+            restarted.selectAccount(ACCOUNT)
+            assertEquals(mapOf(CONTACT to 1_000L), restarted.lastMessageTimes.value)
+            assertFalse(indexFile.exists())
+
+            restarted.merge(emptyMap())
+            restarted.loadLatest(CONTACT)
+            assertFalse(indexFile.exists())
+
+            chunk1.writeBytes(originalChunk1)
+            val recovered = FileConversationHistoryStore(directory, pageSize = 1)
+            recovered.selectAccount(ACCOUNT)
+            assertEquals(mapOf(CONTACT to 9_000L), recovered.lastMessageTimes.value)
+            assertTrue(indexFile.isFile)
+        }
+    }
+
     private fun message(id: Long) = ChatMessage(
         id = id,
         contactId = CONTACT,
