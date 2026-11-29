@@ -13,6 +13,8 @@ import org.aralozkaya.msngr.messengerPlusPlainText
 import org.aralozkaya.msngr.R
 import org.aralozkaya.msngr.localizeChatMessageText
 import org.aralozkaya.msngr.localizeEmotionSoundName
+import org.aralozkaya.msngr.localizeUserMessage
+import org.aralozkaya.msngr.protocol.MsnEmotionSound
 
 internal class RealtimeNotificationBridge(
     private val visibilityTracker: AppVisibilityTracker,
@@ -23,12 +25,14 @@ internal class RealtimeNotificationBridge(
     private var eventJob: Job? = null
     private var requestsJob: Job? = null
     private var groupInvitationsJob: Job? = null
+    private var messageRequestsJob: Job? = null
     private val appContext get() = notificationManager.context
 
     fun attach(repository: MessengerRepository) {
         eventJob?.cancel()
         requestsJob?.cancel()
         groupInvitationsJob?.cancel()
+        messageRequestsJob?.cancel()
         inAppNotifications?.dismiss()
         notificationManager.bindPresence { repository.profile.value.presence }
         groupInvitationsJob = scope.launch {
@@ -67,6 +71,42 @@ internal class RealtimeNotificationBridge(
                     notificationManager.syncContactRequests(inbox)
                 }
         }
+        messageRequestsJob = scope.launch {
+            var previousAccount: String? = null
+            var previousTimestamps = emptyMap<String, Long>()
+            combine(repository.messageRequestInbox, visibilityTracker.foreground) { inbox, _ -> inbox }
+                .collect { inbox ->
+                    val newRequests = inbox.requests.filter {
+                        previousAccount != inbox.accountId ||
+                            (previousTimestamps[it.id] ?: Long.MIN_VALUE) < it.timestampMillis
+                    }
+                    if (visibilityTracker.isForeground) {
+                        newRequests.lastOrNull { it.unreadCount > 0 }?.let { request ->
+                            val raw = request.lastMessagePreview
+                            val preview = (MsnEmotionSound.parse(raw)?.let { sound ->
+                                appContext.getString(
+                                    R.string.chat_emotion_sound_message,
+                                    appContext.localizeEmotionSoundName(sound.sound.name),
+                                )
+                            } ?: appContext.localizeUserMessage(raw).messengerPlusPlainText())
+                                .trim()
+                                .ifBlank { appContext.getString(R.string.in_app_notification_message_request_text_you_singular) }
+                            inAppNotifications?.show(
+                                InAppNotification(
+                                    type = InAppNotificationType.MessageRequest,
+                                    title = request.email,
+                                    text = preview,
+                                    contactId = request.id,
+                                    avatarUri = null,
+                                ),
+                            )
+                        }
+                    }
+                    previousAccount = inbox.accountId
+                    previousTimestamps = inbox.requests.associate { it.id to it.timestampMillis }
+                    notificationManager.syncMessageRequests(inbox)
+                }
+        }
         eventJob = scope.launch {
             repository.events.collect { event ->
                 val notificationEvent = when (event) {
@@ -84,9 +124,10 @@ internal class RealtimeNotificationBridge(
                         return@collect
                     }
                     is MessengerEvent.IncomingMessage -> {
+                        val contact = repository.contactSnapshot(event.contactId)
+                        if (repository.isOutsideContactList(event.contactId, contact)) return@collect
                         val message = repository.messageSnapshot(event.contactId, event.messageId)
                             ?: return@collect
-                        val contact = repository.contactSnapshot(event.contactId)
                         val senderContact = message.senderEmail
                             ?.takeIf { contact?.isGroup == true }
                             ?.let(repository::contactSnapshot)
@@ -109,6 +150,7 @@ internal class RealtimeNotificationBridge(
                     }
                     is MessengerEvent.IncomingNudge -> {
                         val contact = repository.contactSnapshot(event.contactId)
+                        if (repository.isOutsideContactList(event.contactId, contact)) return@collect
                         NotificationEvent(
                             type = NotificationEventType.Nudge,
                             contactId = event.contactId,

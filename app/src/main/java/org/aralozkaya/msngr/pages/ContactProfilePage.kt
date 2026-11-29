@@ -144,15 +144,23 @@ fun ContactProfilePage(
                                 modifier = Modifier.fillMaxWidth(),
                             )
                         }
-                        Surface(
-                            shape = MaterialTheme.shapes.extraLarge,
-                            color = MaterialTheme.colorScheme.secondaryContainer,
-                        ) {
-                            Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
-                                if (contact.isBlocked) {
-                                    Text(stringResource(R.string.common_blocked))
-                                } else {
-                                    PresenceLabel(contact.presence)
+                        val hideUnknownPresence = !contact.isForwardListContact &&
+                            !contact.isGroup &&
+                            !contact.isBlocked &&
+                            contact.nickname == null &&
+                            contact.presence == org.aralozkaya.msngr.enums.Presence.Offline &&
+                            contact.statusMessage.isBlank()
+                        if (!hideUnknownPresence) {
+                            Surface(
+                                shape = MaterialTheme.shapes.extraLarge,
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                            ) {
+                                Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+                                    if (contact.isBlocked) {
+                                        Text(stringResource(R.string.common_blocked))
+                                    } else {
+                                        PresenceLabel(contact.presence)
+                                    }
                                 }
                             }
                         }

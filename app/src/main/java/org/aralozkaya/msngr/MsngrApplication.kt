@@ -9,11 +9,13 @@ import org.aralozkaya.msngr.data.FileContactDisplayPictureCache
 import org.aralozkaya.msngr.data.FileConversationHistoryStore
 import org.aralozkaya.msngr.data.InMemoryConversationHistoryStore
 import org.aralozkaya.msngr.data.LiveMsnp18Client
+import org.aralozkaya.msngr.data.MessageRequestStore
 import org.aralozkaya.msngr.data.MessengerRepository
 import org.aralozkaya.msngr.data.MockMsnp18Client
 import org.aralozkaya.msngr.data.MsnpClient
 import org.aralozkaya.msngr.data.persistentConversationDraftStore
 import org.aralozkaya.msngr.data.persistentConversationStyleStore
+import org.aralozkaya.msngr.data.persistentMessageRequestStore
 import org.aralozkaya.msngr.notifications.AppVisibilityTracker
 import org.aralozkaya.msngr.notifications.BackgroundConnectionController
 import org.aralozkaya.msngr.notifications.InAppNotificationController
@@ -106,6 +108,7 @@ class MsngrApplication : Application() {
             messengerPlusEnabled = { MessengerPlusPrefs.isEnabled(this) },
             conversationDraftStore = persistentConversationDraftStore(this),
             conversationStyleStore = persistentConversationStyleStore(this),
+            messageRequestStore = persistentMessageRequestStore(this),
             onConversationRead = { contactId ->
                 notificationManager.dismissConversation(contactId)
                 inAppNotifications.dismissConversation(contactId)
@@ -155,6 +158,7 @@ class AppContainer(
     private val onRemoteSignOut: (AccountIdentity) -> Unit = {},
     private val signOutOtherSessionsOnSignIn: (AccountIdentity) -> Boolean = { false },
     private val conversationStyleStore: ConversationStyleStore = ConversationStyleStore(),
+    private val messageRequestStore: MessageRequestStore = MessageRequestStore(),
     private val onOwnPresenceChanged: (AccountIdentity, org.aralozkaya.msngr.enums.Presence) -> Unit = { _, _ -> },
 ) {
     private var repository: MessengerRepository? = null
@@ -172,6 +176,7 @@ class AppContainer(
             historyStore = conversationHistoryStore,
             draftStore = conversationDraftStore,
             styleStore = conversationStyleStore,
+            messageRequestStore = messageRequestStore,
             messengerPlusEnabled = messengerPlusEnabled,
             onConversationRead = onConversationRead,
             useMockServer = useMockServer,

@@ -53,6 +53,7 @@ internal fun mergeAddressBookUpdate(
             }
         }
         fresh.copy(
+            nickname = fresh.nickname ?: previous?.nickname,
             isBlocked = if (snapshot.failedBlockedLookup) previous?.isBlocked ?: fresh.isBlocked else fresh.isBlocked,
             presence = previous?.presence ?: fresh.presence,
             statusMessage = previous?.statusMessage ?: fresh.statusMessage,

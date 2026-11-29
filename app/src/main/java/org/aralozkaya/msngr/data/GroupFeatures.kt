@@ -199,6 +199,7 @@ internal fun Contact.recipientFeatures(ownEmail: String): RecipientFeatures {
             nudges = group.nudges,
         )
     }
+    if (!isForwardListContact) return RecipientFeatures()
     val base = clientCapabilities
     val extended = extendedCapabilities
     if (networkId != MSNP_WINDOWS_LIVE_NETWORK_ID || isIncompatibleClientCapabilities(base, extended)) {

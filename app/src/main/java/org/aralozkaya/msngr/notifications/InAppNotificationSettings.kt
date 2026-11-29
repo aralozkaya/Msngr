@@ -11,7 +11,8 @@ enum class InAppNotificationType(val label: String, @param:StringRes val labelRe
     GroupMessage("Group messages", R.string.in_app_notification_type_group_messages_plural),
     Nudge("Nudges", R.string.in_app_notification_type_nudges_plural),
     ContactRequest("Contact requests", R.string.in_app_notification_type_contact_requests_plural),
-    GroupInvitation("Group invitations", R.string.in_app_notification_type_group_invitations_plural);
+    GroupInvitation("Group invitations", R.string.in_app_notification_type_group_invitations_plural),
+    MessageRequest("Message requests", R.string.in_app_notification_type_message_requests_plural);
 
     @Composable
     fun displayLabel(): String = stringResource(labelRes)
@@ -73,7 +74,10 @@ internal fun otherUnreadCount(
     contacts: List<org.aralozkaya.msngr.data.Contact>, currentContactId: String,
 ): Int {
     return contacts.sumOf { contact ->
-        if (contact.id.notificationKey() != currentContactId.notificationKey() && !contact.isBlocked) {
+        if ((contact.isGroup || contact.isForwardListContact) &&
+            contact.id.notificationKey() != currentContactId.notificationKey() &&
+            !contact.isBlocked
+        ) {
             contact.unreadCount.coerceAtLeast(if (contact.isMarkedUnread) 1 else 0)
         } else 0
     }

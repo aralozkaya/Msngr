@@ -90,6 +90,8 @@
     <string name="in_app_notification_type_contact_requests_plural">Contact requests</string>
     <!-- Note: plural text variant (identical to singular in Turkish after a number) -->
     <string name="in_app_notification_type_group_invitations_plural">Group invitations</string>
+    <!-- Note: plural text variant (identical to singular in Turkish after a number) -->
+    <string name="in_app_notification_type_message_requests_plural">Message requests</string>
     <string name="group_role_owner">Owner</string>
     <string name="group_role_administrator">Administrator</string>
     <string name="group_role_user">User</string>
@@ -164,6 +166,10 @@
     <string name="contact_request_mock_hint">Mock request · No connection is made and no packets are sent.</string>
     <string name="request_optional_message">Message (optional)</string>
     <string name="requests_group_invitations_unavailable">Group invitations are unavailable.</string>
+    <!-- Note: plural text variant (identical to singular in Turkish after a number) -->
+    <string name="message_requests_title_plural">Message requests</string>
+    <!-- Note: "you/your" is singular (single person; polite "siz" in UI, "sen" in casual chat/games) -->
+    <string name="message_request_fallback_preview_you_singular">Sent you a message.</string>
 
     <!-- Notifications and connection service -->
     <!-- Note: plural text variant (identical to singular in Turkish after a number) -->
@@ -223,11 +229,25 @@
     <string name="notification_group_invitations_plural_you_singular_before_number">You have</string>
     <!-- Note: plural text variant (identical to singular in Turkish after a number) | "you/your" is singular (single person; polite "siz" in UI, "sen" in casual chat/games) -->
     <string name="notification_group_invitations_plural_you_singular_after_number">group invitations</string>
+    <!-- Note: plural text variant (identical to singular in Turkish after a number) -->
+    <string name="notification_channel_message_requests_plural">Message requests</string>
+    <!-- Note: "you/your" is singular (single person; polite "siz" in UI, "sen" in casual chat/games) -->
+    <string name="notification_channel_message_requests_description_you_singular">Messages received from people outside your contact list</string>
+    <!-- Note: singular text variant | "you/your" is singular (single person; polite "siz" in UI, "sen" in casual chat/games) -->
+    <string name="notification_message_requests_singular_you_singular_before_number">You have</string>
+    <!-- Note: singular text variant | "you/your" is singular (single person; polite "siz" in UI, "sen" in casual chat/games) -->
+    <string name="notification_message_requests_singular_you_singular_after_number">message request</string>
+    <!-- Note: plural text variant (identical to singular in Turkish after a number) | "you/your" is singular (single person; polite "siz" in UI, "sen" in casual chat/games) -->
+    <string name="notification_message_requests_plural_you_singular_before_number">You have</string>
+    <!-- Note: plural text variant (identical to singular in Turkish after a number) | "you/your" is singular (single person; polite "siz" in UI, "sen" in casual chat/games) -->
+    <string name="notification_message_requests_plural_you_singular_after_number">message requests</string>
     <string name="in_app_notification_dismiss">Dismiss notification</string>
     <!-- Note: "you/your" is singular (single person; polite "siz" in UI, "sen" in casual chat/games) -->
     <string name="in_app_notification_group_invite_text_you_singular">You have been invited to join this group.</string>
     <!-- Note: "you/your" is singular (single person; polite "siz" in UI, "sen" in casual chat/games) -->
     <string name="in_app_notification_contact_request_text_you_singular">Wants to add you as a contact.</string>
+    <!-- Note: "you/your" is singular (single person; polite "siz" in UI, "sen" in casual chat/games) -->
+    <string name="in_app_notification_message_request_text_you_singular">Sent you a message request.</string>
     <string name="in_app_notification_group_message_format">%1$s: %2$s</string>
     <!-- Note: "you/your" is singular (single person; polite "siz" in UI, "sen" in casual chat/games) -->
     <string name="in_app_notification_nudge_text_you_singular">Sent you a nudge.</string>
@@ -248,6 +268,9 @@
     <string name="chat_group_offline_you_singular">%1$s is currently offline. You can send a message when more group members are online.</string>
     <!-- Note: "you/your" is singular (single person; polite "siz" in UI, "sen" in casual chat/games) -->
     <string name="chat_group_removed_you_singular">%1$s is no longer available. You may have left or been removed from the group.</string>
+    <!-- Note: "you/your" is singular (single person; polite "siz" in UI, "sen" in casual chat/games) -->
+    <string name="chat_not_in_contact_list_you_singular">%1$s is not in your contact list.</string>
+    <string name="chat_add_to_contact_list">Add to contact list</string>
     <string name="chat_dismiss_status">Dismiss</string>
     <string name="chat_message_sending">Sending</string>
     <string name="chat_message_failed">Message not sent</string>

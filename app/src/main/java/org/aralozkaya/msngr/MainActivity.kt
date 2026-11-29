@@ -106,6 +106,7 @@ import kotlinx.coroutines.launch
 import org.aralozkaya.msngr.data.Contact
 import org.aralozkaya.msngr.data.ContactCategory
 import org.aralozkaya.msngr.data.ContactRequestInbox
+import org.aralozkaya.msngr.data.MessageRequestInbox
 import org.aralozkaya.msngr.data.MessengerRepository
 import org.aralozkaya.msngr.data.isFavorite
 import org.aralozkaya.msngr.notifications.BackgroundConnectionController
@@ -241,6 +242,8 @@ class MainActivity : MsngrActivity() {
             ContactRequestInbox(repository.contactRequestAccountId, repository.contactRequests.value))
         (application as MsngrApplication).notificationManager.syncGroupInvitations(
             org.aralozkaya.msngr.data.GroupInvitationInbox(repository.contactRequestAccountId, repository.groupInvitations.value))
+        (application as MsngrApplication).notificationManager.syncMessageRequests(
+            MessageRequestInbox(repository.contactRequestAccountId, repository.messageRequests.value))
     }
 
     companion object {
@@ -286,7 +289,8 @@ internal fun MsngrApp(
     val sessions by repository.sessions.collectAsState()
     val contactRequests by repository.contactRequests.collectAsState()
     val groupInvitations by repository.groupInvitations.collectAsState()
-    val requestCount = contactRequests.size + groupInvitations.size
+    val messageRequests by repository.messageRequests.collectAsState()
+    val requestCount = contactRequests.size + groupInvitations.size + messageRequests.size
     val pendingCount = requestCount + if (updateState.hasUpdate) 1 else 0
     var menuExpanded by rememberSaveable { mutableStateOf(false) }
     var showLogoutConfirmation by rememberSaveable { mutableStateOf(false) }

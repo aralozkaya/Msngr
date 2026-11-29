@@ -324,10 +324,14 @@ class MockMsnp18Client(
         // Pure local data: no transport, authentication, address-book, or picture requests.
         mutableContacts.update { contacts ->
             val old = contacts.firstOrNull { it.email.equals(normalized, true) }
+            val resolvedNickname = old?.nickname?.takeIf { it.isNotBlank() } ?: normalized.substringBefore('@')
+            val resolvedStatus = old?.statusMessage?.takeIf { it.isNotBlank() } ?: "Mock contact · Test data only"
             contacts.filterNot { it.email.equals(normalized, true) } +
-                (old ?: Contact(normalized, normalized.substringBefore('@'), normalized, Presence.Online,
-                    statusMessage = "Mock contact · Test data only"))
+                (old ?: Contact(normalized, resolvedNickname, normalized, Presence.Online,
+                    statusMessage = resolvedStatus))
                     .copy(
+                        nickname = resolvedNickname,
+                        statusMessage = resolvedStatus,
                         isForwardListContact = true,
                         presence = Presence.Online,
                         clientCapabilities = org.aralozkaya.msngr.protocol.Msnp18Protocol.CLIENT_ID,
@@ -453,6 +457,25 @@ class MockMsnp18Client(
                 publishSessionEvent(MessengerEvent.IncomingMessage(contactId, incoming.id))
             }
         }
+    }
+
+    internal fun deliverIncomingMessage(senderEmail: String, text: String) {
+        val normalized = senderEmail.trim().lowercase()
+        if (normalized.isEmpty()) return
+        val incoming = ChatMessage(
+            id = ids.incrementAndGet(),
+            contactId = normalized,
+            author = MessageAuthor.Contact,
+            text = text,
+            timestampMillis = System.currentTimeMillis(),
+        )
+        mutableContacts.update { contacts ->
+            if (contacts.any { it.id.equals(normalized, true) }) contacts
+            else contacts + Contact(normalized, null, senderEmail.trim(), Presence.Offline, isForwardListContact = false)
+        }
+        appendMessage(incoming)
+        incrementUnread(normalized)
+        publishSessionEvent(MessengerEvent.IncomingMessage(normalized, incoming.id))
     }
 
     private fun publishSessionEvent(event: MessengerEvent) {
@@ -582,10 +605,12 @@ class MockMsnp18Client(
     }
 
     override suspend fun blockContact(contactId: String) {
-        mutableTyping.update { it - contactId }
+        val normalized = contactId.trim().lowercase()
+        mutableTyping.update { it - normalized - contactId }
         mutableContacts.update { contacts ->
-            contacts.map { contact ->
-                if (contact.id == contactId) {
+            val exists = contacts.any { it.id.equals(contactId, true) }
+            val updated = contacts.map { contact ->
+                if (contact.id.equals(contactId, true)) {
                     contact.copy(
                         presence = Presence.Offline,
                         unreadCount = 0,
@@ -598,6 +623,14 @@ class MockMsnp18Client(
                     contact
                 }
             }
+            if (exists) updated else updated + Contact(
+                id = normalized,
+                nickname = null,
+                email = contactId.trim(),
+                presence = Presence.Offline,
+                isBlocked = true,
+                isForwardListContact = false,
+            )
         }
     }
 
@@ -1084,7 +1117,7 @@ class MockMsnp18Client(
             val cycle = listOf(Presence.Online, Presence.Busy, Presence.Away, Presence.Offline)
             while (isActive) {
                 delay(12_000)
-                val unblocked = mutableContacts.value.filterNot(Contact::isBlocked)
+                val unblocked = mutableContacts.value.filter { !it.isBlocked && (it.isGroup || it.isForwardListContact) }
                 if (unblocked.isEmpty()) continue
                 val contact = unblocked[cursor % unblocked.size]
                 val next = cycle[(cycle.indexOf(contact.presence) + 1) % cycle.size]

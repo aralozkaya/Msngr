@@ -1,0 +1,356 @@
+package org.aralozkaya.msngr
+
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.aralozkaya.msngr.data.AddressBookSnapshot
+import org.aralozkaya.msngr.data.Contact
+import org.aralozkaya.msngr.data.ContactRequest
+import org.aralozkaya.msngr.data.LiveMsnp18Client
+import org.aralozkaya.msngr.data.MessageRequest
+import org.aralozkaya.msngr.data.MessageRequestStore
+import org.aralozkaya.msngr.data.MessengerRepository
+import org.aralozkaya.msngr.data.MockMsnp18Client
+import org.aralozkaya.msngr.data.SignInRequest
+import org.aralozkaya.msngr.data.SsoToken
+import org.aralozkaya.msngr.data.StorageProfile
+import org.aralozkaya.msngr.enums.Presence
+import org.aralozkaya.msngr.notifications.otherUnreadCount
+import org.aralozkaya.msngr.protocol.MsnDisplayPicture
+import org.aralozkaya.msngr.protocol.Msnp18Protocol
+import org.aralozkaya.msngr.protocol.MsnpCommand
+import org.aralozkaya.msngr.protocol.MsnpTransport
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.util.concurrent.CopyOnWriteArrayList
+
+class MessageRequestsTest {
+    private val owner = "owner@example.test"
+    private val stranger = "stranger@example.test"
+    private val config = ServerPresets.resolveForProvider(ProviderOptions.ESCARGOT, ServerOverrides())
+
+    @Test
+    fun messageRequestStorePersistsMarksReadRemovesAndIsolatesAccounts() {
+        val persisted = mutableMapOf<String, MutableMap<String, MessageRequest>>()
+        fun newStore() = MessageRequestStore(
+            loadAccount = { account -> persisted[account]?.toMap().orEmpty() },
+            writeRequest = { account, key, request ->
+                val map = persisted.getOrPut(account) { mutableMapOf() }
+                if (request == null) map.remove(key) else map[key] = request
+            },
+            clearAccountStorage = { account -> persisted.remove(account) },
+        )
+
+        val store = newStore()
+        store.selectAccount("acc-1")
+        store.recordIncoming("Stranger@Example.Test", "Hello there", 100L)
+        store.recordIncoming("stranger@example.test", "Second line", 200L)
+        assertEquals(1, store.requests.value.size)
+        val stored = store.requests.value.getValue(stranger)
+        assertEquals("Stranger@Example.Test", stored.email)
+        assertEquals("Second line", stored.lastMessagePreview)
+        assertEquals(200L, stored.timestampMillis)
+        assertEquals(2, stored.unreadCount)
+
+        store.selectAccount("acc-2")
+        assertTrue(store.requests.value.isEmpty())
+
+        val reloaded = newStore()
+        reloaded.selectAccount("acc-1")
+        assertEquals(stored, reloaded.requests.value.getValue(stranger))
+
+        reloaded.markRead(stranger)
+        assertEquals(0, reloaded.requests.value.getValue(stranger).unreadCount)
+
+        reloaded.remove(stranger)
+        assertTrue(reloaded.requests.value.isEmpty())
+    }
+
+    @Test
+    fun repositoryTracksNonContactMessagesAndHydratesOnDirectAdd(): Unit = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val client = MockMsnp18Client(signInDelayMillis = 0L, addContactDelayMillis = 0L)
+        val repository = MessengerRepository(client, scope, useMockServer = true)
+        try {
+            repository.signIn(SignInRequest(owner, "mock-only", config)).getOrThrow()
+            client.deliverIncomingMessage(stranger, "Hi from outside your list")
+
+            withTimeout(2_000) {
+                repository.messageRequests.first { it.any { req -> req.id == stranger } }
+            }
+            val request = repository.messageRequests.value.single { it.id == stranger }
+            assertEquals(stranger, request.email)
+            assertEquals("Hi from outside your list", request.lastMessagePreview)
+            assertEquals(1, request.unreadCount)
+
+            // Non-contacts are excluded from regular contact unread counts.
+            assertEquals(
+                otherUnreadCount(client.contacts.value.filter { it.isForwardListContact }, "selin"),
+                otherUnreadCount(client.contacts.value, "selin"),
+            )
+
+            repository.markRead(stranger)
+            assertEquals(0, repository.messageRequests.value.single().unreadCount)
+
+            repository.addContactFromConversation(stranger).getOrThrow()
+            withTimeout(2_000) {
+                repository.messageRequests.first { it.isEmpty() }
+            }
+            val added = repository.contactSnapshot(stranger)!!
+            assertTrue(added.isForwardListContact)
+            assertEquals("stranger", added.nickname)
+            assertEquals(Presence.Online, added.presence)
+            assertEquals(Msnp18Protocol.CLIENT_ID, added.clientCapabilities)
+        } finally {
+            repository.logout()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun repositoryAcceptsPendingContactRequestWhenAddingFromConversation(): Unit = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val client = MockMsnp18Client(
+            signInDelayMillis = 0L,
+            contactRequestDelayMillis = 0L,
+            requestFixtures = { listOf(ContactRequest(stranger, "Pending/stranger", "Stranger Name")) },
+        )
+        val repository = MessengerRepository(client, scope, useMockServer = true)
+        try {
+            repository.signIn(SignInRequest(owner, "mock-only", config)).getOrThrow()
+            client.deliverIncomingMessage(stranger, "Accept me")
+            withTimeout(2_000) {
+                repository.messageRequests.first { it.any { req -> req.id == stranger } }
+            }
+            repository.addContactFromConversation(stranger).getOrThrow()
+            assertTrue(repository.contactRequests.value.isEmpty())
+            assertTrue(repository.messageRequests.value.isEmpty())
+            assertTrue(repository.contactSnapshot(stranger)!!.isForwardListContact)
+        } finally {
+            repository.logout()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun repositoryClearsMessageRequestOnBlockOrHistoryErase(): Unit = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val client = MockMsnp18Client(signInDelayMillis = 0L)
+        val repository = MessengerRepository(client, scope, useMockServer = true)
+        try {
+            repository.signIn(SignInRequest(owner, "mock-only", config)).getOrThrow()
+            client.deliverIncomingMessage(stranger, "Spam 1")
+            client.deliverIncomingMessage("other@example.test", "Spam 2")
+            withTimeout(2_000) {
+                repository.messageRequests.first { it.size == 2 }
+            }
+            repository.blockContact(stranger)
+            withTimeout(2_000) {
+                repository.messageRequests.first { list -> list.none { it.id == stranger } }
+            }
+            assertTrue(repository.contactSnapshot(stranger)!!.isBlocked)
+
+            repository.clearConversationHistory("other@example.test")
+            withTimeout(2_000) {
+                repository.messageRequests.first { it.isEmpty() }
+            }
+        } finally {
+            repository.logout()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun liveStrangerSwitchboardCreatesNonContactWithoutMetadataThenHydratesOnAdd(): Unit = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val samplePng = byteArrayOf(
+            0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        )
+        val encodedPicture = MsnDisplayPicture.create(stranger, samplePng)
+            .copy(url = "https://tiles.example.test/stranger.png")
+            .toEncodedValue()
+        val notification = StrangerNotificationTransport(owner, stranger, encodedPicture)
+        val switchboard = StrangerSwitchboardTransport(owner, stranger)
+        var pictureRequests = 0
+        var snapshot = AddressBookSnapshot(emptyList(), "Owner")
+        val client = LiveMsnp18Client(
+            scope = scope,
+            transport = notification,
+            switchboardTransportFactory = { switchboard },
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts-ticket", "storage") },
+            fetchAddressBook = { _, _, _ -> snapshot },
+            fetchStorageProfile = { _, _ -> StorageProfile(null, null, null, null, null, null) },
+            addAddressBookContact = { _, _, email, _, _ ->
+                snapshot = snapshot.copy(
+                    contacts = listOf(Contact(email, null, email, Presence.Offline)),
+                    contactStorageIds = mapOf(email to "cid-stranger"),
+                )
+                "11111111-2222-3333-4444-555555555555"
+            },
+            restoreAddressBookContact = { _, _, _ -> },
+            fetchDisplayPicture = { _, _ ->
+                pictureRequests++
+                samplePng
+            },
+            initialContactPictureRefreshDelayMillis = 60_000L,
+        )
+        val repository = MessengerRepository(client, scope, useMockServer = false)
+        try {
+            repository.signIn(SignInRequest(owner, "test", config)).getOrThrow()
+
+            // Incoming RNG from someone outside our contact list.
+            notification.deliver(
+                MsnpCommand(
+                    "RNG",
+                    parameters = listOf("4242", "mock-switchboard.example:1864", "CKI", "key", stranger, "Stranger Name"),
+                ),
+            )
+            withTimeout(2_000) {
+                while (switchboard.sent.none { it.verb == "ANS" }) delay(10)
+            }
+            val payload = Msnp18Protocol.textPayload("Hello from outside your list")
+            switchboard.deliver(MsnpCommand("MSG", parameters = listOf(stranger, "Stranger Name"), payload = payload))
+
+            withTimeout(2_000) {
+                repository.messageRequests.first { it.any { req -> req.id == stranger } }
+            }
+            val nonContact = client.contacts.value.single { it.id == stranger }
+            assertFalse(nonContact.isForwardListContact)
+            assertNull(nonContact.nickname)
+            assertEquals(Presence.Offline, nonContact.presence)
+            assertEquals(0L, nonContact.clientCapabilities)
+            assertNull(nonContact.avatarUri)
+            assertEquals(0, pictureRequests)
+
+            // Sending a reply over the open switchboard succeeds and does not send OIM UUM.
+            repository.sendMessageNow(stranger, "Reply before adding").getOrThrow()
+            assertTrue(switchboard.sent.any { it.verb == "MSG" })
+            assertTrue(notification.sent.none { it.verb == "UUM" })
+
+            // Adding the contact directly triggers ADL (allow + forward), receives NLN/UBX, and fetches display picture.
+            repository.addContactFromConversation(stranger).getOrThrow()
+            withTimeout(2_000) {
+                while (repository.contactSnapshot(stranger)?.avatarUri == null ||
+                    repository.contactSnapshot(stranger)?.statusMessage != "Real status"
+                ) {
+                    delay(20)
+                }
+            }
+            val hydrated = repository.contactSnapshot(stranger)!!
+            assertTrue(hydrated.isForwardListContact)
+            assertEquals("Real Stranger", hydrated.nickname)
+            assertEquals(Presence.Busy, hydrated.presence)
+            assertEquals("Real status", hydrated.statusMessage)
+            assertEquals(Msnp18Protocol.CLIENT_ID, hydrated.clientCapabilities)
+            assertTrue(pictureRequests > 0)
+            assertTrue(repository.messageRequests.value.isEmpty())
+        } finally {
+            repository.logout()
+            scope.cancel()
+        }
+    }
+}
+
+private class StrangerNotificationTransport(
+    private val owner: String,
+    private val stranger: String,
+    private val encodedPicture: String,
+) : MsnpTransport {
+    val sent = CopyOnWriteArrayList<MsnpCommand>()
+    private var incoming = Channel<MsnpCommand>(Channel.UNLIMITED)
+
+    override suspend fun connect(host: String, port: Int, timeoutMillis: Int) {
+        incoming = Channel(Channel.UNLIMITED)
+    }
+
+    override suspend fun send(command: MsnpCommand) {
+        sent += command
+        val parameters = when (command.verb) {
+            "VER" -> listOf("MSNP18", "CVR0")
+            "CVR" -> listOf("14.0.8117.0416")
+            "USR" -> if (command.parameters.getOrNull(1) == "I") {
+                listOf("SSO", "S", "MBI", "nonce")
+            } else {
+                listOf("OK", owner, "1", "0")
+            }
+            "ADL", "RML" -> listOf("OK")
+            else -> return
+        }
+        incoming.send(MsnpCommand(command.verb, command.transactionId, parameters))
+        if (command.verb == "ADL" && command.payload?.toString(Charsets.UTF_8)?.contains("l=\"2\"") == true) {
+            incoming.send(
+                MsnpCommand(
+                    "NLN",
+                    parameters = listOf(
+                        "BSY",
+                        "1:$stranger",
+                        "Real%20Stranger",
+                        "${Msnp18Protocol.CLIENT_ID}:${Msnp18Protocol.EXTENDED_CAPABILITIES}",
+                        encodedPicture,
+                    ),
+                ),
+            )
+            incoming.send(
+                MsnpCommand(
+                    "UBX",
+                    parameters = listOf("1:$stranger"),
+                    payload = "<Data><PSM>Real status</PSM></Data>".toByteArray(),
+                ),
+            )
+        }
+    }
+
+    fun deliver(command: MsnpCommand) {
+        incoming.trySend(command).getOrThrow()
+    }
+
+    override suspend fun receive() = incoming.receive()
+    override fun setReadTimeout(timeoutMillis: Int) = Unit
+    override fun close() {
+        incoming.close()
+    }
+}
+
+private class StrangerSwitchboardTransport(
+    private val owner: String,
+    private val stranger: String,
+) : MsnpTransport {
+    val sent = CopyOnWriteArrayList<MsnpCommand>()
+    private var incoming = Channel<MsnpCommand>(Channel.UNLIMITED)
+
+    override suspend fun connect(host: String, port: Int, timeoutMillis: Int) {
+        incoming = Channel(Channel.UNLIMITED)
+    }
+
+    override suspend fun send(command: MsnpCommand) {
+        sent += command
+        when (command.verb) {
+            "ANS" -> {
+                incoming.send(MsnpCommand("IRO", command.transactionId, listOf("1", "1", stranger, "Stranger")))
+                incoming.send(MsnpCommand("ANS", command.transactionId, listOf("OK")))
+            }
+            "MSG" -> incoming.send(MsnpCommand("ACK", command.transactionId))
+        }
+    }
+
+    fun deliver(command: MsnpCommand) {
+        incoming.trySend(command).getOrThrow()
+    }
+
+    override suspend fun receive() = incoming.receive()
+    override fun setReadTimeout(timeoutMillis: Int) = Unit
+    override fun close() {
+        incoming.close()
+    }
+}

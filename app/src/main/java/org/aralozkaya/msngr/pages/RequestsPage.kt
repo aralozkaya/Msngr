@@ -20,6 +20,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.GroupAdd
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material3.AlertDialogDefaults
@@ -47,6 +48,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -56,6 +58,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.CancellationException
@@ -66,9 +69,12 @@ import org.aralozkaya.msngr.MessengerPlusText
 import org.aralozkaya.msngr.R
 import org.aralozkaya.msngr.data.ContactRequest
 import org.aralozkaya.msngr.data.GroupInvitation
+import org.aralozkaya.msngr.data.MessageRequest
+import org.aralozkaya.msngr.localizeEmotionSoundName
 import org.aralozkaya.msngr.localizeUserMessage
 import org.aralozkaya.msngr.messengerPlusPlainText
 import org.aralozkaya.msngr.pages.components.LoadingButtonContent
+import org.aralozkaya.msngr.protocol.MsnEmotionSound
 
 @Composable
 internal fun RequestsPage(
@@ -85,6 +91,8 @@ internal fun RequestsPage(
         _, _ -> Result.failure(IllegalStateException("Group invitations are unavailable."))
     },
     onJoined: (String) -> Unit = {},
+    messageRequests: List<MessageRequest> = emptyList(),
+    onOpenMessageRequest: (String) -> Unit = {},
     invitationSettings: ContactInvitationSettings = ContactInvitationSettings(),
     onSaveDeclineDefaults: (Boolean) -> Unit = {},
 ) {
@@ -110,7 +118,7 @@ internal fun RequestsPage(
                 modifier = Modifier.align(Alignment.Center).testTag("requests-refresh-indicator")
                     .semantics { contentDescription = refreshingDescription },
             )
-        } else if (requests.isEmpty() && invitations.isEmpty()) {
+        } else if (requests.isEmpty() && invitations.isEmpty() && messageRequests.isEmpty()) {
             Box(Modifier.fillMaxSize()) {
                 Column(Modifier.align(Alignment.Center).padding(24.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -278,6 +286,16 @@ internal fun RequestsPage(
                         }
                     }
                 }
+                if (messageRequests.isNotEmpty()) item(key = "message-heading") {
+                    RequestSectionHeading(stringResource(R.string.message_requests_title_plural), messageRequests.size)
+                }
+                items(messageRequests, key = { "message:${it.id}" }) { request ->
+                    MessageRequestCard(
+                        request = request,
+                        onClick = { onOpenMessageRequest(request.id) },
+                        modifier = Modifier.animateItem().testTag("message-request-${request.id}"),
+                    )
+                }
             }
         }
     }
@@ -320,6 +338,60 @@ private fun RequestCard(modifier: Modifier, icon: ImageVector,
                 Column(Modifier.weight(1f), content = heading)
             }
             content()
+        }
+    }
+}
+
+@Composable
+private fun MessageRequestCard(
+    request: MessageRequest,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val resources = LocalResources.current
+    val preview = MsnEmotionSound.parse(request.lastMessagePreview)?.let { sound ->
+        stringResource(R.string.chat_emotion_sound_message, resources.localizeEmotionSoundName(sound.sound.name))
+    } ?: localizeUserMessage(request.lastMessagePreview)
+        .messengerPlusPlainText()
+        .trim()
+        .ifBlank { stringResource(R.string.message_request_fallback_preview_you_singular) }
+    Card(
+        onClick = onClick,
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier.padding(20.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            Surface(
+                shape = MaterialTheme.shapes.large,
+                color = MaterialTheme.colorScheme.secondaryContainer,
+            ) {
+                Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+                    Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = null)
+                }
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = request.email,
+                    style = MaterialTheme.typography.titleMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = preview,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (request.unreadCount > 0) {
+                Badge(modifier = Modifier.testTag("message-request-unread-${request.id}")) {
+                    Text(request.unreadCount.toString())
+                }
+            }
         }
     }
 }

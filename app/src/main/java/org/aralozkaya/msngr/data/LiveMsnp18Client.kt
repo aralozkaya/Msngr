@@ -286,6 +286,7 @@ internal class LiveMsnp18Client(
     private val mutablePictureStorageIssue = MutableStateFlow<String?>(null)
     private val mutablePortalState = MutableStateFlow(PortalState())
     private val contactStorageIds = ConcurrentHashMap<String, String>()
+    private val inFlightContactAdds = ConcurrentHashMap.newKeySet<String>()
     private val contactTileThumbnailHashes = ConcurrentHashMap<String, String>()
     private val contactTileHashes = ConcurrentHashMap<String, String>()
     private var receiverJob: Job? = null
@@ -1384,14 +1385,16 @@ internal class LiveMsnp18Client(
                     delay(NOTIFICATION_TRANSACTION_TIMEOUT_MILLIS)
                     circleDeliveries.remove(transaction)
                 }
-            } else if (mutableContacts.value.firstOrNull { it.id == email.lowercase() }?.presence == Presence.Offline) {
+            } else if (mutableContacts.value.firstOrNull { it.id == email.lowercase() }?.let { it.isForwardListContact && it.presence == Presence.Offline } == true) {
                 sendOfflineMessage(email, message)
             } else {
                 val board = try { switchboardForDelivery(email) } catch (error: SwitchboardException) {
                     // CAL 217 proves no message was submitted to the switchboard. A timeout
                     // or a failure after send must never trigger an automatic duplicate send.
                     if (error.protocolCode != 217) throw error
-                    setContactOffline(email)
+                    if (mutableContacts.value.firstOrNull { it.id == email.lowercase() }?.isForwardListContact == true) {
+                        setContactOffline(email)
+                    }
                     sendOfflineMessage(email, message)
                     null
                 }
@@ -1441,7 +1444,8 @@ internal class LiveMsnp18Client(
         if (signedInEmail.isEmpty()) return
         val email = contactEmail(contactId)
         val id = email.lowercase()
-        if (mutableContacts.value.firstOrNull { it.id == id }?.presence == Presence.Offline) return
+        val currentContact = mutableContacts.value.firstOrNull { it.id == id }
+        if (currentContact != null && currentContact.isForwardListContact && currentContact.presence == Presence.Offline) return
         val switchboard = switchboards[id]
         if (switchboard == null && !isGroup(id)) return
         if (isGroup(id) && mutableContacts.value.firstOrNull { it.id == id }?.presence?.isOnline != true) return
@@ -1537,6 +1541,7 @@ internal class LiveMsnp18Client(
         }
         val guid = addAddressBookContact(addressBookServer, addressBookTicket, normalized, currentDisplayName, message)
         checkSession()
+        inFlightContactAdds.add(normalized)
         try {
             // A removed entry may be absent from ABFindContactsPaged. Always restore its flag by the returned GUID.
             restoreAddressBookContact(addressBookServer, addressBookTicket, guid)
@@ -1563,8 +1568,14 @@ internal class LiveMsnp18Client(
         } catch (error: Exception) {
             throw LiveMsnpException("The contact was saved, but this session could not update it. Reconnect to refresh your contacts.", error)
         } finally {
+            inFlightContactAdds.remove(normalized)
             // Recover a persisted SOAP add even if the current socket could not subscribe.
-            if (machineGuid == endpoint && signedInEmail == owner) addressBookRefreshRequests?.trySend(Unit)
+            if (machineGuid == endpoint && signedInEmail == owner) {
+                addressBookRefreshRequests?.trySend(Unit)
+                if (mutableContacts.value.firstOrNull { it.id == normalized }?.isForwardListContact == true) {
+                    scope.launch { runCatching { refreshContactPicture(normalized) } }
+                }
+            }
         }
     }
 
@@ -2014,6 +2025,7 @@ internal class LiveMsnp18Client(
             if (response.verb != (if (remove) "RML" else "ADL") || response.parameters.firstOrNull() != "OK")
                 throw response.toProtocolError()
         }
+        if (accept) inFlightContactAdds.add(email)
         try {
             if (accept) {
                 val existing = mutableContacts.value.firstOrNull { it.id == email && it.isForwardListContact }
@@ -2052,7 +2064,13 @@ internal class LiveMsnp18Client(
             throw LiveMsnpException("The connection timed out while responding. Refresh requests before trying again.", error)
         } catch (error: CancellationException) { throw error }
         finally {
-            if (machineGuid == endpoint && signedInEmail == owner) addressBookRefreshRequests?.trySend(Unit)
+            inFlightContactAdds.remove(email)
+            if (machineGuid == endpoint && signedInEmail == owner) {
+                addressBookRefreshRequests?.trySend(Unit)
+                if (accept && mutableContacts.value.firstOrNull { it.id == email }?.isForwardListContact == true) {
+                    scope.launch { runCatching { refreshContactPicture(email) } }
+                }
+            }
         }
     }
 
@@ -2062,10 +2080,11 @@ internal class LiveMsnp18Client(
         val endpoint = machineGuid
         val email = contactEmail(contactId)
         val id = email.lowercase()
-        val current = mutableContacts.value.firstOrNull { it.id == id } ?: return
-        if (current.isBlocked == blocked) return
+        val current = mutableContacts.value.firstOrNull { it.id == id }
+        if (current == null && (!blocked || isGroup(id))) return
+        if (current?.isBlocked == blocked) return
 
-        if (current.isGroup) {
+        if (current?.isGroup == true) {
             check(circleAuthenticated) { "Sign in before changing group blocking." }
             val response = requestNotification(
                 MsnpCircles.changeBlocking(nextTransactionId(), current, blocked),
@@ -2131,13 +2150,13 @@ internal class LiveMsnp18Client(
             mutableTyping.value = mutableTyping.value - id
         }
         updateContact(email) { contact ->
-            contact?.copy(
-                presence = if (blocked) Presence.Offline else contact.presence,
-                unreadCount = if (blocked) 0 else contact.unreadCount,
-                isMarkedUnread = !blocked && contact.isMarkedUnread,
+            (contact ?: Contact(id, null, email, Presence.Offline, isForwardListContact = false)).copy(
+                presence = if (blocked) Presence.Offline else contact?.presence ?: Presence.Offline,
+                unreadCount = if (blocked) 0 else contact?.unreadCount ?: 0,
+                isMarkedUnread = !blocked && contact?.isMarkedUnread == true,
                 isBlocked = blocked,
-                clientCapabilities = if (blocked) 0L else contact.clientCapabilities,
-                extendedCapabilities = if (blocked) 0L else contact.extendedCapabilities,
+                clientCapabilities = if (blocked) 0L else contact?.clientCapabilities ?: 0L,
+                extendedCapabilities = if (blocked) 0L else contact?.extendedCapabilities ?: 0L,
             )
         }
     }
@@ -2246,7 +2265,7 @@ internal class LiveMsnp18Client(
                                 if (published.add(entry.id.lowercase(java.util.Locale.ROOT))) {
                                     appendMessage(message)
                                     updateContact(entry.sender) { contact -> contact ?: Contact(
-                                        entry.sender, entry.senderName, entry.sender, Presence.Offline,
+                                        entry.sender, null, entry.sender, Presence.Offline,
                                         isForwardListContact = false,
                                     ) }
                                     if (isNew && mutableContacts.value.firstOrNull { it.id == entry.sender }?.isBlocked != true) {
@@ -2931,6 +2950,9 @@ internal class LiveMsnp18Client(
         force: Boolean = false,
     ) {
         val id = email.lowercase()
+        val isContact = mutableContacts.value.firstOrNull { it.id == id }?.isForwardListContact == true ||
+            id in inFlightContactAdds
+        if (!isContact) return
         val picture = MsnDisplayPicture.parse(rawObject)
         if (picture == null) {
             if (rawObject?.trim() == NO_DISPLAY_PICTURE_OBJECT) {
@@ -3304,7 +3326,7 @@ internal class LiveMsnp18Client(
             while (isActive && signedInEmail.isNotEmpty()) {
                 val onlineContactIds = mutableContacts.value
                     .asSequence()
-                    .filter { it.presence.isOnline && !it.isBlocked }
+                    .filter { it.isForwardListContact && it.presence.isOnline && !it.isBlocked }
                     .map(Contact::id)
                     .filter(contactStorageIds::containsKey)
                     .toList()
@@ -3342,7 +3364,7 @@ internal class LiveMsnp18Client(
      */
     private suspend fun refreshOnlineContactPictures() = coroutineScope {
         mutableContacts.value
-            .filter { it.presence.isOnline && !it.isBlocked }
+            .filter { it.isForwardListContact && it.presence.isOnline && !it.isBlocked }
             .forEach { contact ->
                 launch {
                     displayPictureRequestSemaphore.withPermit {
@@ -3362,6 +3384,12 @@ internal class LiveMsnp18Client(
     }
 
     override suspend fun refreshContactPicture(contactId: String) {
+        val id = contactId.lowercase()
+        val isDirectContact = mutableContacts.value.any { it.id == id && (it.isForwardListContact || it.isGroup) }
+        val isGroupMember = mutableContacts.value.any {
+            it.isGroup && it.members.any { member -> member.email.equals(id, ignoreCase = true) }
+        }
+        if (!isDirectContact && !isGroupMember) return
         val contact = mutableContacts.value.resolveContact(contactId) ?: return
         // Public storage is available independently of a contact's MSNP presence.
         displayPictureRequestSemaphore.withPermit {
@@ -3679,16 +3707,16 @@ internal class LiveMsnp18Client(
     }
 
     private fun ensureSwitchboardContact(id: String) {
-        val resolved = mutableContacts.value.resolveContact(id)
         updateContact(id) { existing ->
             existing ?: Contact(
                 id = id,
-                nickname = resolved?.nickname,
+                nickname = null,
                 email = id,
-                presence = Presence.Online,
-                clientCapabilities = resolved?.clientCapabilities ?: 0L,
-                extendedCapabilities = resolved?.extendedCapabilities ?: 0L,
-                networkId = resolved?.networkId ?: MSNP_WINDOWS_LIVE_NETWORK_ID,
+                presence = Presence.Offline,
+                isForwardListContact = false,
+                clientCapabilities = 0L,
+                extendedCapabilities = 0L,
+                networkId = MSNP_WINDOWS_LIVE_NETWORK_ID,
             )
         }
     }
@@ -4229,6 +4257,7 @@ internal class LiveMsnp18Client(
         leftGroupIds.clear()
         handledGroupInvitations.clear()
         deletedContactIds.clear()
+        inFlightContactAdds.clear()
         if (!preserveRequests) {
             mutableCategories.value = emptyList()
             favoriteCategoryGuid = null
