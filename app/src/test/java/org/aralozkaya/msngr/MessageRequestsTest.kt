@@ -11,6 +11,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -25,6 +26,8 @@ import org.aralozkaya.msngr.data.MessageRequestStore
 import org.aralozkaya.msngr.data.MessengerEvent
 import org.aralozkaya.msngr.data.MessengerRepository
 import org.aralozkaya.msngr.data.MockMsnp18Client
+import org.aralozkaya.msngr.data.MockServerData
+import org.aralozkaya.msngr.data.MsnpClient
 import org.aralozkaya.msngr.data.SignInRequest
 import org.aralozkaya.msngr.data.SsoToken
 import org.aralozkaya.msngr.data.StorageProfile
@@ -557,6 +560,89 @@ class MessageRequestsTest {
         try {
             repository.signIn(SignInRequest(owner, "mock-only", config)).getOrThrow()
             client.deliverIncomingMessage(stranger, "Message before direct add")
+            withTimeout(2_000) {
+                repository.messageRequests.first { it.any { req -> req.id == stranger } }
+            }
+
+            client.addContact(stranger, "")
+            withTimeout(2_000) {
+                store.requests.first { it.isEmpty() }
+                repository.messageRequests.first { it.isEmpty() }
+            }
+        } finally {
+            repository.logout()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun concurrentSignInAndLogoutWithUnconfinedScopeDoesNotDeadlockOnContactsCollection(): Unit = runBlocking {
+        val lockScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val baseClient = MockMsnp18Client(signInDelayMillis = 0L)
+        val clientLock = Any()
+        val clientLockAcquired = CompletableDeferred<Unit>()
+        val closeEntered = CompletableDeferred<Unit>()
+        val lockHoldingClient = object : MsnpClient by baseClient {
+            override val contacts = MutableStateFlow<List<Contact>>(emptyList())
+
+            override fun close() {
+                closeEntered.complete(Unit)
+                synchronized(clientLock) {
+                    baseClient.close()
+                }
+            }
+        }
+        val lockRepo = MessengerRepository(
+            lockHoldingClient,
+            lockScope,
+            useMockServer = true,
+            messageRequestStore = MessageRequestStore(),
+        )
+        try {
+            lockRepo.signIn(SignInRequest(owner, "mock-only", config)).getOrThrow()
+            withTimeout(2_000) {
+                lockHoldingClient.contacts.subscriptionCount.first { it > 0 }
+            }
+            withTimeout(5_000) {
+                val emitJob = async(Dispatchers.IO) {
+                    synchronized(clientLock) {
+                        clientLockAcquired.complete(Unit)
+                        runBlocking { closeEntered.await() }
+                        lockHoldingClient.contacts.value = MockServerData.contacts()
+                    }
+                }
+                val logoutJob = async(Dispatchers.Default) {
+                    clientLockAcquired.await()
+                    lockRepo.logout()
+                }
+                emitJob.await()
+                logoutJob.await()
+            }
+        } finally {
+            lockRepo.logout()
+            lockScope.cancel()
+        }
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val store = MessageRequestStore()
+        val client = MockMsnp18Client(signInDelayMillis = 0L, addContactDelayMillis = 0L)
+        val repository = MessengerRepository(client, scope, useMockServer = true, messageRequestStore = store)
+        try {
+            withTimeout(5_000) {
+                repeat(20) {
+                    val signInJob = async(Dispatchers.IO) {
+                        repository.signIn(SignInRequest(owner, "mock-only", config))
+                    }
+                    val logoutJob = async(Dispatchers.Default) {
+                        repository.logout()
+                    }
+                    signInJob.await()
+                    logoutJob.await()
+                }
+            }
+
+            repository.signIn(SignInRequest(owner, "mock-only", config)).getOrThrow()
+            client.deliverIncomingMessage(stranger, "Message after unconfined stress")
             withTimeout(2_000) {
                 repository.messageRequests.first { it.any { req -> req.id == stranger } }
             }
