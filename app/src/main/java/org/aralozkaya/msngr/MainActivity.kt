@@ -280,6 +280,7 @@ internal fun MsngrApp(
     val categoryOrder by remember(context) { CategoryPrefs.orderState(context) }.collectAsState()
     val hiddenCategories by remember(context) { CategoryPrefs.hiddenState(context) }.collectAsState()
     val drafts by repository.drafts.collectAsState()
+    val lastMessageTimes by repository.lastMessageTimes.collectAsState()
     val profile by repository.profile.collectAsState()
     val portalState by repository.portalState.collectAsState()
     val sessions by repository.sessions.collectAsState()
@@ -582,6 +583,7 @@ internal fun MsngrApp(
                         modifier = pageModifier,
                         isCurrentPage = isCurrentPage,
                         drafts = drafts,
+                        lastMessageTimes = lastMessageTimes,
                         listState = contactsListState,
                         // Let the final contact scroll clear of the floating action button.
                         innerPadding = innerPadding.plus(PaddingValues(bottom = 56.dp)),

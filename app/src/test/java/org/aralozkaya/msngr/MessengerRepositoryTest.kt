@@ -1059,6 +1059,80 @@ class MessengerRepositoryTest {
         assertEquals(listOf("peer@example.com"), dismissed)
         repository.logout()
     }
+
+    @Test
+    fun lastMessageTimesReflectsSentReceivedAndClearedMessages(): Unit = runBlocking {
+        val client = RecordingMsnpClient()
+        val history = InMemoryConversationHistoryStore()
+        val repository = MessengerRepository(client = client, historyStore = history)
+        val serverConfig = ServerPresets.resolveForProvider(ProviderOptions.ESCARGOT, ServerOverrides())
+        repository.signIn(
+            SignInRequest(
+                MockServerData.ACCOUNT_EMAIL,
+                MockServerData.ACCOUNT_PASSWORD,
+                serverConfig,
+            ),
+        ).getOrThrow()
+
+        try {
+            val sent = ChatMessage(
+                id = 1L,
+                contactId = "alice@example.com",
+                author = MessageAuthor.Me,
+                text = "Hi Alice",
+                timestampMillis = 1_000L,
+            )
+            client.publish(sent)
+            withTimeout(1_000) {
+                repository.lastMessageTimes.first { it["alice@example.com"] == 1_000L }
+            }
+
+            val received = ChatMessage(
+                id = 2L,
+                contactId = "alice@example.com",
+                author = MessageAuthor.Contact,
+                text = "Hey!",
+                timestampMillis = 2_500L,
+            )
+            val bob = ChatMessage(
+                id = 3L,
+                contactId = "bob@example.com",
+                author = MessageAuthor.Contact,
+                text = "Hello",
+                timestampMillis = 4_000L,
+            )
+            client.publish(received)
+            client.publish(bob)
+            withTimeout(1_000) {
+                repository.lastMessageTimes.first {
+                    it["alice@example.com"] == 2_500L && it["bob@example.com"] == 4_000L
+                }
+            }
+
+            repository.clearConversationHistory("alice@example.com")
+            withTimeout(1_000) {
+                repository.lastMessageTimes.first {
+                    "alice@example.com" !in it && it["bob@example.com"] == 4_000L
+                }
+            }
+
+            repository.clearConversationHistory()
+            withTimeout(1_000) {
+                repository.lastMessageTimes.first { it.isEmpty() }
+            }
+
+            client.publish(bob)
+            withTimeout(1_000) {
+                repository.lastMessageTimes.first { it["bob@example.com"] == 4_000L }
+            }
+            repository.logout()
+            withTimeout(1_000) {
+                repository.lastMessageTimes.first { it.isEmpty() }
+            }
+        } finally {
+            repository.logout()
+        }
+    }
 }
 
 private class RecordingMsnpClient : MsnpClient {

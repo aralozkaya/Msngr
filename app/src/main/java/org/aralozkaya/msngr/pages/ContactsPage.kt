@@ -118,9 +118,36 @@ import org.aralozkaya.msngr.pages.components.ContactRow
 import org.aralozkaya.msngr.pages.components.LoggedInUserProfileCard
 import org.aralozkaya.msngr.pages.components.PageContentList
 import org.aralozkaya.msngr.withExpandedMsnMenuTokens
+import java.util.Locale
 
-private enum class ContactSort(@param:StringRes val labelRes: Int) {
+internal enum class ContactSort(@param:StringRes val labelRes: Int) {
     Status(R.string.contacts_sort_status), Name(R.string.contacts_sort_name),
+}
+
+internal fun contactComparator(
+    sort: ContactSort,
+    lastMessageTimes: Map<String, Long> = emptyMap(),
+): Comparator<Contact> = when (sort) {
+    ContactSort.Name -> compareBy<Contact, String>(String.CASE_INSENSITIVE_ORDER) {
+        it.displayName.messengerPlusPlainText()
+    }
+    ContactSort.Status -> {
+        val normalizedTimes: Map<String, Long> = if (lastMessageTimes.isEmpty()) {
+            emptyMap()
+        } else {
+            buildMap<String, Long>(lastMessageTimes.size) {
+                lastMessageTimes.forEach { (contactId, timestamp) ->
+                    val key = contactId.lowercase(Locale.ROOT)
+                    val existing = this[key]
+                    if (existing == null || timestamp > existing) put(key, timestamp)
+                }
+            }
+        }
+        compareBy<Contact> { it.presence.priority }
+            .thenBy { normalizedTimes[it.id.lowercase(Locale.ROOT)] == null }
+            .thenByDescending { normalizedTimes[it.id.lowercase(Locale.ROOT)] ?: Long.MIN_VALUE }
+            .thenBy(String.CASE_INSENSITIVE_ORDER) { it.displayName.messengerPlusPlainText() }
+    }
 }
 
 @Composable
@@ -138,6 +165,7 @@ fun ContactsPage(
     isCurrentPage: Boolean = true,
     listState: LazyListState = rememberLazyListState(),
     drafts: Map<String, String> = emptyMap(),
+    lastMessageTimes: Map<String, Long> = emptyMap(),
     onDeleteContact: ((Contact) -> Unit)? = null,
     categories: List<ContactCategory> = emptyList(),
     categoryOrder: List<String> = emptyList(),
@@ -184,12 +212,8 @@ fun ContactsPage(
             orderedCategoryIds.forEach { expandedSections[it] = true }
         }
     }
-    val comparator = when (sort) {
-        ContactSort.Name -> compareBy<Contact, String>(String.CASE_INSENSITIVE_ORDER) {
-            it.displayName.messengerPlusPlainText()
-        }
-        ContactSort.Status -> compareBy<Contact> { it.presence.priority }
-            .thenBy(String.CASE_INSENSITIVE_ORDER) { it.displayName.messengerPlusPlainText() }
+    val comparator = remember(sort, lastMessageTimes) {
+        contactComparator(sort, lastMessageTimes)
     }
     val sorted = contacts.filter { !it.isBlocked && (it.isGroup || it.isForwardListContact) }
         .filterNot { hideOffline && !it.presence.isOnline }
