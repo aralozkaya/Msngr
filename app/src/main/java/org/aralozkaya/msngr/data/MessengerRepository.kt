@@ -1,12 +1,10 @@
 package org.aralozkaya.msngr.data
 
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.MainCoroutineDispatcher
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -36,8 +34,6 @@ import org.aralozkaya.msngr.messengerPlusPlainText
 import org.aralozkaya.msngr.protocol.CurrentMedia
 import org.aralozkaya.msngr.protocol.InkDrawing
 import java.util.Locale
-import kotlin.coroutines.ContinuationInterceptor
-import kotlin.coroutines.EmptyCoroutineContext
 
 internal class CredentialsRejectedException(message: String, cause: Throwable? = null) : IllegalStateException(message, cause)
 internal class SessionUnavailableException(message: String) : IllegalStateException(message)
@@ -567,14 +563,7 @@ class MessengerRepository(
                 }
             }
         }
-        val contactsCollectorDispatcher = (repositoryScope.coroutineContext[ContinuationInterceptor] as? CoroutineDispatcher)
-            ?.takeIf { dispatcher ->
-                dispatcher !== Dispatchers.Unconfined &&
-                    dispatcher !is MainCoroutineDispatcher &&
-                    dispatcher.isDispatchNeeded(EmptyCoroutineContext)
-            }
-            ?: Dispatchers.Default
-        repositoryScope.launch(contactsCollectorDispatcher) {
+        repositoryScope.launch(Dispatchers.Default) {
             client.contacts.collect { currentContacts ->
                 synchronized(sessionLock) {
                     if (mutableRequestAccount.value != null && !retired && currentContacts === client.contacts.value) {

@@ -17,6 +17,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.EmptyCoroutineContext
 import org.aralozkaya.msngr.data.AddressBookSnapshot
 import org.aralozkaya.msngr.data.Contact
 import org.aralozkaya.msngr.data.ContactRequest
@@ -517,18 +518,21 @@ class MessageRequestsTest {
 
     @Test
     fun repositoryClearsMessageRequestDirectlyOnAddContactEvenBeforeRosterCollectorRuns(): Unit = runBlocking {
-        val dispatcher = PausableDispatcher().apply { paused = true }
-        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val store = MessageRequestStore()
-        val client = MockMsnp18Client(
+        val baseClient = MockMsnp18Client(
             signInDelayMillis = 0L,
             addContactDelayMillis = 0L,
             deleteContactDelayMillis = 0L,
         )
+        val heldContacts = MutableStateFlow<List<Contact>>(emptyList())
+        val client = object : MsnpClient by baseClient {
+            override val contacts = heldContacts
+        }
         val repository = MessengerRepository(client, scope, useMockServer = true, messageRequestStore = store)
         try {
             repository.signIn(SignInRequest(owner, "mock-only", config)).getOrThrow()
-            client.deliverIncomingMessage(stranger, "Message before add")
+            baseClient.deliverIncomingMessage(stranger, "Message before add")
             withTimeout(2_000) {
                 repository.messageRequests.first { it.any { req -> req.id == stranger } }
             }
@@ -541,7 +545,6 @@ class MessageRequestsTest {
             assertTrue(store.requests.value.isEmpty())
             assertTrue(repository.messageRequests.value.isEmpty())
         } finally {
-            dispatcher.resumeAndDrain()
             repository.logout()
             scope.cancel()
         }
@@ -577,50 +580,70 @@ class MessageRequestsTest {
 
     @Test
     fun concurrentSignInAndLogoutWithUnconfinedScopeDoesNotDeadlockOnContactsCollection(): Unit = runBlocking {
-        val lockScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
-        val baseClient = MockMsnp18Client(signInDelayMillis = 0L)
-        val clientLock = Any()
-        val clientLockAcquired = CompletableDeferred<Unit>()
-        val closeEntered = CompletableDeferred<Unit>()
-        val lockHoldingClient = object : MsnpClient by baseClient {
-            override val contacts = MutableStateFlow<List<Contact>>(emptyList())
+        suspend fun assertContactsEmissionDoesNotDeadlockWithLogout(
+            scopeDispatcher: CoroutineDispatcher,
+            aroundEmit: ((emit: () -> Unit) -> Unit) = { emit -> emit() },
+        ) {
+            val lockScope = CoroutineScope(SupervisorJob() + scopeDispatcher)
+            val baseClient = MockMsnp18Client(signInDelayMillis = 0L)
+            val clientLock = Any()
+            val clientLockAcquired = CompletableDeferred<Unit>()
+            val closeEntered = CompletableDeferred<Unit>()
+            val lockHoldingClient = object : MsnpClient by baseClient {
+                override val contacts = MutableStateFlow<List<Contact>>(emptyList())
 
-            override fun close() {
-                closeEntered.complete(Unit)
-                synchronized(clientLock) {
-                    baseClient.close()
-                }
-            }
-        }
-        val lockRepo = MessengerRepository(
-            lockHoldingClient,
-            lockScope,
-            useMockServer = true,
-            messageRequestStore = MessageRequestStore(),
-        )
-        try {
-            lockRepo.signIn(SignInRequest(owner, "mock-only", config)).getOrThrow()
-            withTimeout(2_000) {
-                lockHoldingClient.contacts.subscriptionCount.first { it > 0 }
-            }
-            withTimeout(5_000) {
-                val emitJob = async(Dispatchers.IO) {
+                override fun close() {
+                    closeEntered.complete(Unit)
                     synchronized(clientLock) {
-                        clientLockAcquired.complete(Unit)
-                        runBlocking { closeEntered.await() }
-                        lockHoldingClient.contacts.value = MockServerData.contacts()
+                        baseClient.close()
                     }
                 }
-                val logoutJob = async(Dispatchers.Default) {
-                    clientLockAcquired.await()
-                    lockRepo.logout()
-                }
-                emitJob.await()
-                logoutJob.await()
             }
-        } finally {
-            lockRepo.logout()
-            lockScope.cancel()
+            val lockRepo = MessengerRepository(
+                lockHoldingClient,
+                lockScope,
+                useMockServer = true,
+                messageRequestStore = MessageRequestStore(),
+            )
+            try {
+                lockRepo.signIn(SignInRequest(owner, "mock-only", config)).getOrThrow()
+                withTimeout(2_000) {
+                    lockHoldingClient.contacts.subscriptionCount.first { it > 0 }
+                }
+                withTimeout(5_000) {
+                    val emitJob = async(Dispatchers.IO) {
+                        aroundEmit {
+                            synchronized(clientLock) {
+                                clientLockAcquired.complete(Unit)
+                                runBlocking { closeEntered.await() }
+                                lockHoldingClient.contacts.value = MockServerData.contacts()
+                            }
+                        }
+                    }
+                    val logoutJob = async(Dispatchers.Default) {
+                        clientLockAcquired.await()
+                        lockRepo.logout()
+                    }
+                    emitJob.await()
+                    logoutJob.await()
+                }
+            } finally {
+                lockRepo.logout()
+                lockScope.cancel()
+            }
+        }
+
+        assertContactsEmissionDoesNotDeadlockWithLogout(Dispatchers.Unconfined)
+
+        val threadDependentDispatcher = ThreadDependentInlineDispatcher()
+        assertTrue(threadDependentDispatcher.isDispatchNeeded(EmptyCoroutineContext))
+        assertContactsEmissionDoesNotDeadlockWithLogout(threadDependentDispatcher) { emit ->
+            threadDependentDispatcher.inlineThread = Thread.currentThread()
+            try {
+                emit()
+            } finally {
+                threadDependentDispatcher.inlineThread = null
+            }
         }
 
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
@@ -659,34 +682,15 @@ class MessageRequestsTest {
     }
 }
 
-private class PausableDispatcher : CoroutineDispatcher() {
-    private val queue = ArrayDeque<Runnable>()
-
+private class ThreadDependentInlineDispatcher : CoroutineDispatcher() {
     @Volatile
-    var paused: Boolean = false
+    var inlineThread: Thread? = null
+
+    override fun isDispatchNeeded(context: CoroutineContext): Boolean =
+        Thread.currentThread() !== inlineThread
 
     override fun dispatch(context: CoroutineContext, block: Runnable) {
-        val runNow = synchronized(queue) {
-            if (paused) {
-                queue.addLast(block)
-                false
-            } else {
-                true
-            }
-        }
-        if (runNow) {
-            Dispatchers.Default.dispatch(context, block)
-        }
-    }
-
-    fun resumeAndDrain() {
-        while (true) {
-            val next = synchronized(queue) {
-                paused = false
-                queue.removeFirstOrNull()
-            } ?: break
-            next.run()
-        }
+        Dispatchers.Default.dispatch(context, block)
     }
 }
 
