@@ -98,7 +98,7 @@ internal class RealtimeNotificationBridge(
                                     type = InAppNotificationType.MessageRequest,
                                     title = request.email,
                                     text = preview,
-                                    contactId = request.id,
+                                    contactId = request.conversationId,
                                     avatarUri = null,
                                 ),
                             )

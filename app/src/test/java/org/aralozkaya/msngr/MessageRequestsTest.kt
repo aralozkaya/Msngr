@@ -346,6 +346,38 @@ class MessageRequestsTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun repositoryRetainsConversationIdWhenContactIdDiffersFromEmail(): Unit = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val client = MockMsnp18Client(signInDelayMillis = 0L, addContactDelayMillis = 0L)
+        val repository = MessengerRepository(client, scope, useMockServer = true)
+        try {
+            repository.signIn(SignInRequest(owner, "mock-only", config)).getOrThrow()
+            repository.deleteContact("selin", block = false).getOrThrow()
+            client.deliverIncomingMessage("selin", "Message after removal")
+
+            withTimeout(2_000) {
+                repository.messageRequests.first { it.any { req -> req.id == "selin@msngr.dev" } }
+            }
+            val request = repository.messageRequests.value.single { it.id == "selin@msngr.dev" }
+            assertEquals("selin@msngr.dev", request.email)
+            assertEquals("selin@msngr.dev", request.id)
+            assertEquals("selin", request.conversationId)
+            assertTrue(repository.conversation(request.conversationId).first().messages.any { it.text == "Message after removal" })
+
+            repository.markRead(request.conversationId)
+            assertEquals(0, repository.messageRequests.value.single { it.id == "selin@msngr.dev" }.unreadCount)
+
+            repository.addContactFromConversation(request.email).getOrThrow()
+            withTimeout(2_000) {
+                repository.messageRequests.first { it.none { req -> req.id == "selin@msngr.dev" } }
+            }
+        } finally {
+            repository.logout()
+            scope.cancel()
+        }
+    }
 }
 
 private class StrangerNotificationTransport(

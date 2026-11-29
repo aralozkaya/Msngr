@@ -41,6 +41,7 @@ class MessageRequestsUiInstrumentedTest {
             lastMessagePreview = "Hello from outside your contacts",
             timestampMillis = 1_000L,
             unreadCount = 2,
+            conversationId = "stranger-conv",
         )
         compose.setContent {
             MsngrTheme {
@@ -62,7 +63,7 @@ class MessageRequestsUiInstrumentedTest {
         compose.onNodeWithTag("message-request-unread-${messageRequest.id}", useUnmergedTree = true).assertIsDisplayed()
         compose.onNodeWithTag("message-request-${messageRequest.id}").performScrollTo().performClick()
         compose.runOnIdle {
-            assertEquals(listOf(messageRequest.id), opened)
+            assertEquals(listOf("stranger-conv"), opened)
         }
     }
 

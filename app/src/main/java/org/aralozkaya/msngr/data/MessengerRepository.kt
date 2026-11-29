@@ -293,9 +293,12 @@ class MessengerRepository(
     ) { stored, currentContacts, owner ->
         if (owner == null) return@combine emptyList()
         val byId = currentContacts.associateBy { it.id.lowercase(Locale.ROOT) }
+        val byEmail = currentContacts.associateBy { it.email.trim().lowercase(Locale.ROOT) }
         stored.values
             .filter { request ->
-                val contact = byId[request.id]
+                val contact = byId[request.conversationId.lowercase(Locale.ROOT)]
+                    ?: byId[request.id]
+                    ?: byEmail[request.id]
                 contact == null || (!contact.isGroup && !contact.isForwardListContact && !contact.isBlocked)
             }
             .sortedByDescending { it.timestampMillis }
@@ -341,13 +344,16 @@ class MessengerRepository(
     ) {
         synchronized(sessionLock) {
             if (retired || generation != sessionGeneration) return
-            val existing = client.contacts.value.firstOrNull { it.id.equals(contactId, ignoreCase = true) }
+            val existing = client.contacts.value.firstOrNull {
+                it.id.equals(contactId, ignoreCase = true) || it.email.equals(contactId, ignoreCase = true)
+            }
             if (mutableRequestAccount.value != null) {
                 if (isOutsideContactList(contactId, existing) && existing?.isBlocked != true) {
                     messageRequestStore.recordIncoming(
                         email = existing?.email ?: contactId,
                         preview = preview,
                         timestampMillis = timestampMillis,
+                        conversationId = contactId,
                     )
                 }
             } else {
@@ -481,6 +487,9 @@ class MessengerRepository(
                 currentContacts.forEach { contact ->
                     if (contact.isForwardListContact || contact.isBlocked || contact.isGroup) {
                         messageRequestStore.remove(contact.id)
+                        if (!contact.email.equals(contact.id, ignoreCase = true)) {
+                            messageRequestStore.remove(contact.email)
+                        }
                     }
                 }
             }
@@ -576,12 +585,16 @@ class MessengerRepository(
                     buffered.forEach { pending ->
                         when (pending) {
                             is PendingMessageRequestEvent.Incoming -> {
-                                val existing = client.contacts.value.firstOrNull { it.id.equals(pending.contactId, ignoreCase = true) }
+                                val existing = client.contacts.value.firstOrNull {
+                                    it.id.equals(pending.contactId, ignoreCase = true) ||
+                                        it.email.equals(pending.contactId, ignoreCase = true)
+                                }
                                 if (isOutsideContactList(pending.contactId, existing) && existing?.isBlocked != true) {
                                     messageRequestStore.recordIncoming(
                                         email = existing?.email ?: pending.email,
                                         preview = pending.preview,
                                         timestampMillis = pending.timestampMillis,
+                                        conversationId = pending.contactId,
                                     )
                                 }
                             }
@@ -1000,13 +1013,16 @@ class MessengerRepository(
     suspend fun addContactFromConversation(email: String): Result<Unit> {
         val normalized = email.trim().lowercase(Locale.ROOT)
         val pendingRequest = contactRequests.value.firstOrNull { it.id == normalized }
+        val generation = synchronized(sessionLock) { sessionGeneration }
         val result = if (pendingRequest != null) {
             respondToContactRequest(pendingRequest.id, accept = true, block = false)
         } else {
             addContact(email)
         }
         if (result.isSuccess) {
-            messageRequestStore.remove(email)
+            synchronized(sessionLock) {
+                if (generation == sessionGeneration) messageRequestStore.remove(email)
+            }
         }
         return result
     }
@@ -1144,9 +1160,11 @@ class MessengerRepository(
         contactId: String,
     ): Contact? {
         list.resolveContact(contactId, currentProfile)?.let { return it }
-        val request = pendingMessages.firstOrNull { it.id.equals(contactId, ignoreCase = true) } ?: return null
+        val request = pendingMessages.firstOrNull {
+            it.conversationId.equals(contactId, ignoreCase = true) || it.id.equals(contactId, ignoreCase = true)
+        } ?: return null
         return Contact(
-            id = request.id,
+            id = request.conversationId,
             nickname = null,
             email = request.email,
             presence = Presence.Offline,

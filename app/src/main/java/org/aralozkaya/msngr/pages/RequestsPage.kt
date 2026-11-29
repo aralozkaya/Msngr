@@ -292,7 +292,7 @@ internal fun RequestsPage(
                 items(messageRequests, key = { "message:${it.id}" }) { request ->
                     MessageRequestCard(
                         request = request,
-                        onClick = { onOpenMessageRequest(request.id) },
+                        onClick = { onOpenMessageRequest(request.conversationId) },
                         modifier = Modifier.animateItem().testTag("message-request-${request.id}"),
                     )
                 }

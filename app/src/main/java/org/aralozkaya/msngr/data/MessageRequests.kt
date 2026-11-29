@@ -9,6 +9,7 @@ data class MessageRequest(
     val lastMessagePreview: String = "",
     val timestampMillis: Long = 0L,
     val unreadCount: Int = 1,
+    val conversationId: String = email.trim().lowercase(Locale.ROOT),
 ) {
     val id: String get() = email.trim().lowercase(Locale.ROOT)
 }
@@ -40,18 +41,25 @@ class MessageRequestStore(
     }
 
     @Synchronized
-    fun recordIncoming(email: String, preview: String, timestampMillis: Long) {
+    fun recordIncoming(
+        email: String,
+        preview: String,
+        timestampMillis: Long,
+        conversationId: String = email.trim().lowercase(Locale.ROOT),
+    ) {
         val account = selectedAccount ?: return
         val normalizedEmail = email.trim()
         val key = normalizedEmail.lowercase(Locale.ROOT)
         if (key.isEmpty()) return
         val current = mutableRequests.value
         val previous = current[key]
+        val resolvedConversationId = conversationId.trim().ifEmpty { previous?.conversationId ?: key }
         val next = MessageRequest(
             email = previous?.email ?: normalizedEmail,
             lastMessagePreview = preview.ifBlank { previous?.lastMessagePreview.orEmpty() },
             timestampMillis = maxOf(previous?.timestampMillis ?: Long.MIN_VALUE, timestampMillis),
             unreadCount = (previous?.unreadCount ?: 0) + 1,
+            conversationId = resolvedConversationId,
         )
         writeRequest(account, key, next)
         val updated = current + (key to next)
@@ -59,10 +67,19 @@ class MessageRequestStore(
         mutableRequests.value = updated
     }
 
+    private fun findKey(current: Map<String, MessageRequest>, identifier: String): String? {
+        val normalized = identifier.trim().lowercase(Locale.ROOT)
+        if (normalized.isEmpty()) return null
+        if (normalized in current) return normalized
+        return current.entries.firstOrNull { (_, request) ->
+            request.conversationId.equals(normalized, ignoreCase = true)
+        }?.key
+    }
+
     @Synchronized
     fun markRead(contactId: String) {
         val account = selectedAccount ?: return
-        val key = contactId.trim().lowercase(Locale.ROOT)
+        val key = findKey(mutableRequests.value, contactId) ?: return
         val existing = mutableRequests.value[key] ?: return
         if (existing.unreadCount == 0) return
         val next = existing.copy(unreadCount = 0)
@@ -75,8 +92,7 @@ class MessageRequestStore(
     @Synchronized
     fun remove(contactId: String) {
         val account = selectedAccount ?: return
-        val key = contactId.trim().lowercase(Locale.ROOT)
-        if (key !in mutableRequests.value) return
+        val key = findKey(mutableRequests.value, contactId) ?: return
         writeRequest(account, key, null)
         val updated = mutableRequests.value - key
         accounts[account] = updated
