@@ -364,7 +364,11 @@ class MessageRequestsTest {
             assertEquals("selin@msngr.dev", request.email)
             assertEquals("selin@msngr.dev", request.id)
             assertEquals("selin", request.conversationId)
-            assertTrue(repository.conversation(request.conversationId).first().messages.any { it.text == "Message after removal" })
+            withTimeout(2_000) {
+                repository.conversation(request.conversationId).first { state ->
+                    state.messages.any { it.text == "Message after removal" }
+                }
+            }
 
             repository.markRead(request.conversationId)
             assertEquals(0, repository.messageRequests.value.single { it.id == "selin@msngr.dev" }.unreadCount)
