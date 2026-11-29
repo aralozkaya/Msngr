@@ -1,9 +1,11 @@
 package org.aralozkaya.msngr
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
@@ -13,6 +15,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlin.coroutines.CoroutineContext
 import org.aralozkaya.msngr.data.AddressBookSnapshot
 import org.aralozkaya.msngr.data.Contact
 import org.aralozkaya.msngr.data.ContactRequest
@@ -511,7 +514,8 @@ class MessageRequestsTest {
 
     @Test
     fun repositoryClearsMessageRequestDirectlyOnAddContactEvenBeforeRosterCollectorRuns(): Unit = runBlocking {
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val dispatcher = PausableDispatcher().apply { paused = true }
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
         val store = MessageRequestStore()
         val client = MockMsnp18Client(
             signInDelayMillis = 0L,
@@ -534,8 +538,68 @@ class MessageRequestsTest {
             assertTrue(store.requests.value.isEmpty())
             assertTrue(repository.messageRequests.value.isEmpty())
         } finally {
+            dispatcher.resumeAndDrain()
             repository.logout()
             scope.cancel()
+        }
+    }
+
+    @Test
+    fun repositoryPrunesMessageRequestViaRosterCollectorWhenClientAddsContactDirectly(): Unit = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val store = MessageRequestStore()
+        val client = MockMsnp18Client(
+            signInDelayMillis = 0L,
+            addContactDelayMillis = 0L,
+            deleteContactDelayMillis = 0L,
+        )
+        val repository = MessengerRepository(client, scope, useMockServer = true, messageRequestStore = store)
+        try {
+            repository.signIn(SignInRequest(owner, "mock-only", config)).getOrThrow()
+            client.deliverIncomingMessage(stranger, "Message before direct add")
+            withTimeout(2_000) {
+                repository.messageRequests.first { it.any { req -> req.id == stranger } }
+            }
+
+            client.addContact(stranger, "")
+            withTimeout(2_000) {
+                store.requests.first { it.isEmpty() }
+                repository.messageRequests.first { it.isEmpty() }
+            }
+        } finally {
+            repository.logout()
+            scope.cancel()
+        }
+    }
+}
+
+private class PausableDispatcher : CoroutineDispatcher() {
+    private val queue = ArrayDeque<Runnable>()
+
+    @Volatile
+    var paused: Boolean = false
+
+    override fun dispatch(context: CoroutineContext, block: Runnable) {
+        val runNow = synchronized(queue) {
+            if (paused) {
+                queue.addLast(block)
+                false
+            } else {
+                true
+            }
+        }
+        if (runNow) {
+            Dispatchers.Default.dispatch(context, block)
+        }
+    }
+
+    fun resumeAndDrain() {
+        while (true) {
+            val next = synchronized(queue) {
+                paused = false
+                queue.removeFirstOrNull()
+            } ?: break
+            next.run()
         }
     }
 }
