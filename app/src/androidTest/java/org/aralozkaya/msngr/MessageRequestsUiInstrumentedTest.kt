@@ -15,6 +15,7 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTouchInput
 import androidx.test.espresso.Espresso
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
 import org.aralozkaya.msngr.data.Contact
 import org.aralozkaya.msngr.data.MessageRequest
 import org.aralozkaya.msngr.enums.Presence
@@ -137,7 +138,9 @@ class MessageRequestsUiInstrumentedTest {
             assertEquals(listOf("stranger@example.test"), addCalls)
         }
         compose.onNodeWithText("Real Stranger").assertIsDisplayed()
-        compose.onNodeWithText("Online").assertIsDisplayed()
+        val onlineLabel = InstrumentationRegistry.getInstrumentation().targetContext
+            .getString(R.string.presence_online)
+        compose.onNodeWithText(onlineLabel).assertIsDisplayed()
         compose.onNodeWithTag("chat-non-contact-snackbar").assertDoesNotExist()
         compose.onNodeWithContentDescription("Record voice clip").assertIsEnabled()
         compose.onNodeWithContentDescription("Send nudge").assertIsEnabled()

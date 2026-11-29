@@ -4,6 +4,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -158,6 +159,11 @@ class MessageRequestsTest {
             withTimeout(2_000) {
                 repository.messageRequests.first { list -> list.none { it.id == stranger } }
             }
+            withTimeout(2_000) {
+                repository.contacts.first { list ->
+                    list.any { it.id.equals(stranger, ignoreCase = true) && it.isBlocked }
+                }
+            }
             assertTrue(repository.contactSnapshot(stranger)!!.isBlocked)
 
             repository.clearConversationHistory("other@example.test")
@@ -254,6 +260,45 @@ class MessageRequestsTest {
             assertEquals("Real status", hydrated.statusMessage)
             assertEquals(Msnp18Protocol.CLIENT_ID, hydrated.clientCapabilities)
             assertTrue(pictureRequests > 0)
+            assertTrue(repository.messageRequests.value.isEmpty())
+        } finally {
+            repository.logout()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun repositoryBuffersNonContactMessagesDuringSignInAndDiscardsOnFailure(): Unit = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val client = MockMsnp18Client(signInDelayMillis = 150L)
+        val repository = MessengerRepository(client, scope, useMockServer = true)
+        try {
+            val signInJob = async {
+                repository.signIn(SignInRequest(owner, "mock-only", config))
+            }
+            delay(50)
+            client.deliverIncomingMessage(stranger, "Arrived mid-login")
+            signInJob.await().getOrThrow()
+
+            withTimeout(2_000) {
+                repository.messageRequests.first { it.any { req -> req.id == stranger } }
+            }
+            assertEquals("Arrived mid-login", repository.messageRequests.value.single { it.id == stranger }.lastMessagePreview)
+            repository.logout()
+
+            val failedSignIn = async {
+                repository.signIn(
+                    request = SignInRequest("second@example.test", "mock-only", config),
+                    isRememberedCurrent = { true },
+                    activateRemembered = { false },
+                )
+            }
+            delay(50)
+            client.deliverIncomingMessage("late@example.test", "Should be discarded")
+            assertTrue(failedSignIn.await().isFailure)
+
+            repository.signIn(SignInRequest("second@example.test", "mock-only", config)).getOrThrow()
+            delay(50)
             assertTrue(repository.messageRequests.value.isEmpty())
         } finally {
             repository.logout()

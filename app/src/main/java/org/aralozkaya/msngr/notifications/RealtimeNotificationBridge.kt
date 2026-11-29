@@ -74,14 +74,16 @@ internal class RealtimeNotificationBridge(
         messageRequestsJob = scope.launch {
             var previousAccount: String? = null
             var previousTimestamps = emptyMap<String, Long>()
+            var previousUnreadCounts = emptyMap<String, Int>()
             combine(repository.messageRequestInbox, visibilityTracker.foreground) { inbox, _ -> inbox }
                 .collect { inbox ->
                     val newRequests = inbox.requests.filter {
                         previousAccount != inbox.accountId ||
-                            (previousTimestamps[it.id] ?: Long.MIN_VALUE) < it.timestampMillis
+                            (previousTimestamps[it.id] ?: Long.MIN_VALUE) < it.timestampMillis ||
+                            (previousUnreadCounts[it.id] ?: 0) < it.unreadCount
                     }
                     if (visibilityTracker.isForeground) {
-                        newRequests.lastOrNull { it.unreadCount > 0 }?.let { request ->
+                        newRequests.firstOrNull { it.unreadCount > 0 }?.let { request ->
                             val raw = request.lastMessagePreview
                             val preview = (MsnEmotionSound.parse(raw)?.let { sound ->
                                 appContext.getString(
@@ -104,6 +106,7 @@ internal class RealtimeNotificationBridge(
                     }
                     previousAccount = inbox.accountId
                     previousTimestamps = inbox.requests.associate { it.id to it.timestampMillis }
+                    previousUnreadCounts = inbox.requests.associate { it.id to it.unreadCount }
                     notificationManager.syncMessageRequests(inbox)
                 }
         }
