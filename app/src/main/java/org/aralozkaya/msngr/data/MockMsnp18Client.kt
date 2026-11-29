@@ -438,6 +438,7 @@ class MockMsnp18Client(
             inSession(generation) { mutableTyping.update { it + (contactId to true) } }
             delay(1_000)
             inSession(generation) { mutableTyping.update { it + (contactId to false) } }
+            var event: MessengerEvent? = null
             inSession(generation) {
                 val group = mutableContacts.value.firstOrNull { it.id == contactId && it.isGroup }
                 val groupSender = group?.joinedMembers?.firstOrNull { !it.email.equals(signedInEmail, ignoreCase = true) }
@@ -454,8 +455,9 @@ class MockMsnp18Client(
                 )
                 appendMessage(incoming)
                 incrementUnread(contactId)
-                publishSessionEvent(MessengerEvent.IncomingMessage(contactId, incoming.id))
+                event = MessengerEvent.IncomingMessage(contactId, incoming.id)
             }
+            event?.let(::publishSessionEvent)
         }
     }
 
@@ -476,6 +478,13 @@ class MockMsnp18Client(
         appendMessage(incoming)
         incrementUnread(normalized)
         publishSessionEvent(MessengerEvent.IncomingMessage(normalized, incoming.id))
+    }
+
+    internal fun deliverRepliedElsewhere(contactId: String) {
+        val normalized = contactId.trim().lowercase()
+        if (normalized.isEmpty()) return
+        markRead(normalized)
+        publishSessionEvent(MessengerEvent.ConversationRepliedElsewhere(normalized))
     }
 
     private fun publishSessionEvent(event: MessengerEvent) {
@@ -587,6 +596,7 @@ class MockMsnp18Client(
         val generation = sessionGeneration
         sessionScope.launch {
             delay(900)
+            var event: MessengerEvent? = null
             inSession(generation) {
                 val incoming = ChatMessage(
                     id = ids.incrementAndGet(),
@@ -598,9 +608,10 @@ class MockMsnp18Client(
                 )
                 appendMessage(incoming)
                 if (nudgeLimiter.allowReceivedAlert(contactId, contactId)) {
-                    publishSessionEvent(MessengerEvent.IncomingNudge(contactId))
+                    event = MessengerEvent.IncomingNudge(contactId)
                 }
             }
+            event?.let(::publishSessionEvent)
         }
     }
 

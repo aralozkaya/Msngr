@@ -223,13 +223,22 @@ class MessengerRepository(
     @Volatile private var lastSignInRequest: SignInRequest? = null
     @Volatile private var appInForeground = true
     @Volatile private var persistentBackgroundConnection = false
-    private data class PendingMessageRequestEvent(
-        val generation: Long,
-        val contactId: String,
-        val email: String,
-        val preview: String,
-        val timestampMillis: Long,
-    )
+    private sealed interface PendingMessageRequestEvent {
+        val generation: Long
+
+        data class Incoming(
+            override val generation: Long,
+            val contactId: String,
+            val email: String,
+            val preview: String,
+            val timestampMillis: Long,
+        ) : PendingMessageRequestEvent
+
+        data class ReadCheckpoint(
+            override val generation: Long,
+            val contactId: String,
+        ) : PendingMessageRequestEvent
+    }
     private var pendingSignInGeneration: Long? = null
     private val pendingMessageRequestEvents = mutableListOf<PendingMessageRequestEvent>()
     private val mutableConnectionIssue = MutableStateFlow<String?>(null)
@@ -325,12 +334,13 @@ class MessengerRepository(
     }
 
     private fun recordOrBufferMessageRequest(
+        generation: Long,
         contactId: String,
         preview: String,
         timestampMillis: Long,
     ) {
         synchronized(sessionLock) {
-            if (retired) return
+            if (retired || generation != sessionGeneration) return
             val existing = client.contacts.value.firstOrNull { it.id.equals(contactId, ignoreCase = true) }
             if (mutableRequestAccount.value != null) {
                 if (isOutsideContactList(contactId, existing) && existing?.isBlocked != true) {
@@ -343,7 +353,7 @@ class MessengerRepository(
             } else {
                 val activeSignIn = pendingSignInGeneration ?: return
                 if (activeSignIn == sessionGeneration) {
-                    pendingMessageRequestEvents += PendingMessageRequestEvent(
+                    pendingMessageRequestEvents += PendingMessageRequestEvent.Incoming(
                         generation = activeSignIn,
                         contactId = contactId,
                         email = existing?.email ?: contactId,
@@ -355,22 +365,48 @@ class MessengerRepository(
         }
     }
 
+    private fun markMessageRequestReadOrBuffer(
+        generation: Long,
+        contactId: String,
+    ) {
+        synchronized(sessionLock) {
+            if (retired || generation != sessionGeneration) return
+            if (mutableRequestAccount.value != null) {
+                messageRequestStore.markRead(contactId)
+            } else {
+                val activeSignIn = pendingSignInGeneration ?: return
+                if (activeSignIn == sessionGeneration) {
+                    pendingMessageRequestEvents += PendingMessageRequestEvent.ReadCheckpoint(
+                        generation = activeSignIn,
+                        contactId = contactId,
+                    )
+                }
+            }
+        }
+    }
+
     init {
         repositoryScope.launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
             client.events.collect { event ->
                 if (event is MessengerEvent.IncomingMessage) {
-                    val message = messageSnapshot(event.contactId, event.messageId)
+                    val (message, generation) = synchronized(sessionLock) {
+                        messageSnapshot(event.contactId, event.messageId) to sessionGeneration
+                    }
                     recordOrBufferMessageRequest(
+                        generation = generation,
                         contactId = event.contactId,
                         preview = message?.text.orEmpty(),
                         timestampMillis = message?.timestampMillis ?: System.currentTimeMillis(),
                     )
                 } else if (event is MessengerEvent.IncomingNudge) {
-                    recordOrBufferMessageRequest(
-                        contactId = event.contactId,
-                        preview = "You received a nudge!",
-                        timestampMillis = System.currentTimeMillis(),
-                    )
+                    synchronized(sessionLock) {
+                        recordOrBufferMessageRequest(
+                            generation = sessionGeneration,
+                            contactId = event.contactId,
+                            preview = "You received a nudge!",
+                            timestampMillis = System.currentTimeMillis(),
+                        )
+                    }
                     val key = normalizeNudgeShakeKey(event.contactId)
                     if (key.isNotEmpty()) {
                         mutablePendingNudgeShakes.update { it + key }
@@ -385,7 +421,12 @@ class MessengerRepository(
                     mutableProfile.update { it.copy(presence = event.presence) }
                     onOwnPresenceChanged(event.account, event.presence)
                 } else if (event is MessengerEvent.ConversationRepliedElsewhere) {
-                    messageRequestStore.markRead(event.contactId)
+                    synchronized(sessionLock) {
+                        markMessageRequestReadOrBuffer(
+                            generation = sessionGeneration,
+                            contactId = event.contactId,
+                        )
+                    }
                     clearPendingNudgeShake(event.contactId)
                     mutablePendingWinks.update { it - event.contactId }
                     mutablePendingEmotionSounds.update { it - event.contactId }
@@ -533,13 +574,20 @@ class MessengerRepository(
                     pendingMessageRequestEvents.clear()
                     if (pendingSignInGeneration == generation) pendingSignInGeneration = null
                     buffered.forEach { pending ->
-                        val existing = client.contacts.value.firstOrNull { it.id.equals(pending.contactId, ignoreCase = true) }
-                        if (isOutsideContactList(pending.contactId, existing) && existing?.isBlocked != true) {
-                            messageRequestStore.recordIncoming(
-                                email = existing?.email ?: pending.email,
-                                preview = pending.preview,
-                                timestampMillis = pending.timestampMillis,
-                            )
+                        when (pending) {
+                            is PendingMessageRequestEvent.Incoming -> {
+                                val existing = client.contacts.value.firstOrNull { it.id.equals(pending.contactId, ignoreCase = true) }
+                                if (isOutsideContactList(pending.contactId, existing) && existing?.isBlocked != true) {
+                                    messageRequestStore.recordIncoming(
+                                        email = existing?.email ?: pending.email,
+                                        preview = pending.preview,
+                                        timestampMillis = pending.timestampMillis,
+                                    )
+                                }
+                            }
+                            is PendingMessageRequestEvent.ReadCheckpoint -> {
+                                messageRequestStore.markRead(pending.contactId)
+                            }
                         }
                     }
                     startOfflineMessageDelivery(account)

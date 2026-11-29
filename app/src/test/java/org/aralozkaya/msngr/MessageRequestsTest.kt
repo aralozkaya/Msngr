@@ -305,6 +305,47 @@ class MessageRequestsTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun repositoryPreservesReadCheckpointsWhenReplayingBufferedMessageRequests(): Unit = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val client = MockMsnp18Client(signInDelayMillis = 150L)
+        val repository = MessengerRepository(client, scope, useMockServer = true)
+        try {
+            val firstSignIn = async {
+                repository.signIn(SignInRequest(owner, "mock-only", config))
+            }
+            delay(40)
+            client.deliverIncomingMessage(stranger, "Before read")
+            client.deliverRepliedElsewhere(stranger)
+            firstSignIn.await().getOrThrow()
+
+            withTimeout(2_000) {
+                repository.messageRequests.first { it.any { req -> req.id == stranger } }
+            }
+            assertEquals(0, repository.messageRequests.value.single { it.id == stranger }.unreadCount)
+            repository.logout()
+
+            val secondSignIn = async {
+                repository.signIn(SignInRequest("third@example.test", "mock-only", config))
+            }
+            delay(40)
+            client.deliverIncomingMessage(stranger, "First")
+            client.deliverRepliedElsewhere(stranger)
+            client.deliverIncomingMessage(stranger, "After read")
+            secondSignIn.await().getOrThrow()
+
+            withTimeout(2_000) {
+                repository.messageRequests.first { it.any { req -> req.id == stranger } }
+            }
+            val replayed = repository.messageRequests.value.single { it.id == stranger }
+            assertEquals(1, replayed.unreadCount)
+            assertEquals("After read", replayed.lastMessagePreview)
+        } finally {
+            repository.logout()
+            scope.cancel()
+        }
+    }
 }
 
 private class StrangerNotificationTransport(
