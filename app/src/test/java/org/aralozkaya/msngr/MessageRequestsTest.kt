@@ -508,6 +508,36 @@ class MessageRequestsTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun repositoryClearsMessageRequestDirectlyOnAddContactEvenBeforeRosterCollectorRuns(): Unit = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val store = MessageRequestStore()
+        val client = MockMsnp18Client(
+            signInDelayMillis = 0L,
+            addContactDelayMillis = 0L,
+            deleteContactDelayMillis = 0L,
+        )
+        val repository = MessengerRepository(client, scope, useMockServer = true, messageRequestStore = store)
+        try {
+            repository.signIn(SignInRequest(owner, "mock-only", config)).getOrThrow()
+            client.deliverIncomingMessage(stranger, "Message before add")
+            withTimeout(2_000) {
+                repository.messageRequests.first { it.any { req -> req.id == stranger } }
+            }
+
+            repository.addContact(stranger).getOrThrow()
+            assertTrue(store.requests.value.isEmpty())
+            assertTrue(repository.messageRequests.value.isEmpty())
+
+            repository.deleteContact(stranger, block = false).getOrThrow()
+            assertTrue(store.requests.value.isEmpty())
+            assertTrue(repository.messageRequests.value.isEmpty())
+        } finally {
+            repository.logout()
+            scope.cancel()
+        }
+    }
 }
 
 private class StrangerNotificationTransport(

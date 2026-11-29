@@ -1107,24 +1107,29 @@ class MessengerRepository(
         repositoryScope.launch { runCatching { client.unblockContact(contactId) } }
     }
 
-    suspend fun addContact(email: String, message: String = ""): Result<Unit> =
-        signedInOperation("Sign in before adding a contact.") { client.addContact(email, message) }
+    private fun removeMessageRequestIfCurrent(generation: Long, identifier: String) {
+        synchronized(sessionLock) {
+            if (generation == sessionGeneration) messageRequestStore.remove(identifier)
+        }
+    }
+
+    suspend fun addContact(email: String, message: String = ""): Result<Unit> {
+        val generation = synchronized(sessionLock) { sessionGeneration }
+        return signedInOperation("Sign in before adding a contact.") {
+            client.addContact(email, message)
+        }.also { result ->
+            if (result.isSuccess) removeMessageRequestIfCurrent(generation, email)
+        }
+    }
 
     suspend fun addContactFromConversation(email: String): Result<Unit> {
         val normalized = email.trim().lowercase(Locale.ROOT)
         val pendingRequest = contactRequests.value.firstOrNull { it.id == normalized }
-        val generation = synchronized(sessionLock) { sessionGeneration }
-        val result = if (pendingRequest != null) {
+        return if (pendingRequest != null) {
             respondToContactRequest(pendingRequest.id, accept = true, block = false)
         } else {
             addContact(email)
         }
-        if (result.isSuccess) {
-            synchronized(sessionLock) {
-                if (generation == sessionGeneration) messageRequestStore.remove(email)
-            }
-        }
-        return result
     }
 
     suspend fun createCategory(name: String, memberIds: List<String> = emptyList()): Result<String> =
@@ -1194,10 +1199,14 @@ class MessengerRepository(
     suspend fun refreshBlockedContacts(): Result<Unit> =
         signedInOperation("Sign in to load blocked contacts.") { client.refreshBlockedContacts() }
 
-    suspend fun respondToContactRequest(requestId: String, accept: Boolean, block: Boolean = false): Result<Unit> =
-        signedInOperation("Sign in before responding to a contact request.") {
+    suspend fun respondToContactRequest(requestId: String, accept: Boolean, block: Boolean = false): Result<Unit> {
+        val generation = synchronized(sessionLock) { sessionGeneration }
+        return signedInOperation("Sign in before responding to a contact request.") {
             client.respondToContactRequest(requestId, accept, block)
+        }.also { result ->
+            if (result.isSuccess && (accept || block)) removeMessageRequestIfCurrent(generation, requestId)
         }
+    }
 
     fun markRead(contactId: String, dismissNotification: Boolean = true) {
         messageRequestStore.markRead(contactId)
