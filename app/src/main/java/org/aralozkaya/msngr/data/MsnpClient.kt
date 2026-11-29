@@ -32,6 +32,7 @@ interface MsnpClient {
     val messages: StateFlow<Map<String, List<ChatMessage>>>
     val typing: StateFlow<Map<String, Boolean>>
     val events: SharedFlow<MessengerEvent>
+    val activeSessionToken: Any? get() = null
     val sessions: StateFlow<List<AccountSession>> get() = emptyAccountSessions
     val contactRequests: StateFlow<List<ContactRequest>> get() = emptyContactRequests
     val groupInvitations: StateFlow<List<GroupInvitation>> get() = emptyGroupInvitations

@@ -34,8 +34,10 @@ class ContactProfileActivity : MsngrActivity() {
         val repository = appContainer.messengerRepository
         val contactFlow = repository.contact(contactId)
         setContent {
-            LaunchedEffect(contactId) { repository.refreshContactPicture(contactId) }
             val contact by contactFlow.collectAsState(initial = repository.contactSnapshot(contactId))
+            LaunchedEffect(contactId, contact?.isForwardListContact) {
+                if (contact?.isForwardListContact == true) repository.refreshContactPicture(contactId)
+            }
             val categories by repository.categories.collectAsState()
             var addContactEmail by rememberSaveable { mutableStateOf<String?>(null) }
             var showManageCategories by rememberSaveable { mutableStateOf(false) }

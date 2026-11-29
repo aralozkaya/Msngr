@@ -285,7 +285,8 @@ private fun ChatRoute(
     val owner = repository.signedInAccountIdentity
     val profile by repository.profile.collectAsState()
     val contacts by repository.contacts.collectAsState()
-    val contact = remember(contacts, profile, contactId) { contacts.resolveContact(contactId, profile) }
+    val contact by remember(repository, contactId) { repository.contact(contactId) }
+        .collectAsState(initial = repository.contactSnapshot(contactId))
     var lastKnownContact by remember(contactId) { mutableStateOf<Contact?>(null) }
     LaunchedEffect(contact) { if (contact != null) lastKnownContact = contact }
     val conversation by remember(repository, contactId) { repository.conversation(contactId) }
@@ -310,9 +311,9 @@ private fun ChatRoute(
     LaunchedEffect(contactId) {
         repository.loadConversation(contactId)
     }
-    LaunchedEffect(owner, contact?.id, contact?.displayName, contact?.avatarUri) {
-        if (owner == null || contact != repository.contacts.value.resolveContact(contactId, repository.profile.value)) return@LaunchedEffect
-        contact?.let { resolvedContact ->
+    LaunchedEffect(owner, contact?.id, contact?.displayName, contact?.avatarUri, contact?.isForwardListContact, contact?.isGroup) {
+        if (owner == null || contact != repository.contactSnapshot(contactId)) return@LaunchedEffect
+        contact?.takeIf { it.isGroup || it.isForwardListContact }?.let { resolvedContact ->
             AppShortcuts.recordRecentChat(
                 context = context,
                 owner = owner,
@@ -405,6 +406,7 @@ private fun ChatRoute(
         onSendInk = { repository.sendInk(contactId, it) },
         onSendVoiceClip = { repository.sendVoiceClip(contactId, it) },
         onLoadOlderMessages = { repository.loadOlderMessages(contactId) },
+        onAddToContactList = { email -> repository.addContactFromConversation(email) },
     )
 }
 
@@ -443,9 +445,15 @@ internal fun ChatScreen(
     openPhotoShareRequest: Int = 0,
     gameSession: org.aralozkaya.msngr.data.GameSession? = null,
     listState: LazyListState = rememberLazyListState(),
+    onAddToContactList: (suspend (String) -> Result<Unit>)? = null,
 ) {
-    val recipientFeatures = contact?.recipientFeatures(ownEmail) ?: RecipientFeatures()
-    val sharingBaseEnabled = isConversationAvailable && contact != null && !contact.isGroup &&
+    val isNonContact = contact != null && !contact.isGroup && !contact.isForwardListContact
+    val recipientFeatures = if (isNonContact) {
+        RecipientFeatures()
+    } else {
+        contact?.recipientFeatures(ownEmail) ?: RecipientFeatures()
+    }
+    val sharingBaseEnabled = !isNonContact && isConversationAvailable && contact != null && !contact.isGroup &&
         !contact.isBlocked && contact.presence.isOnline && ownPresence.isOnline
     val nudgeShakeState = rememberNudgeShakeState()
     var handledNudgeShakeCount by rememberSaveable(contact?.id) { mutableIntStateOf(0) }
@@ -513,7 +521,7 @@ internal fun ChatScreen(
             .offset { nudgeShakeState.offsetDp.toIntOffset(this) }
             .testTag(CHAT_SCREEN_SHAKE_CONTAINER_TAG),
         containerColor = MaterialTheme.colorScheme.surfaceContainer,
-        snackbarHost = { ContactPresenceSnackbar(contact, isConversationAvailable, ownPresence) },
+        snackbarHost = { ContactPresenceSnackbar(contact, isConversationAvailable, ownPresence, onAddToContactList) },
         topBar = {
             Column {
                 SceneBackdrop(scene) {
@@ -597,46 +605,60 @@ internal fun ChatScreen(
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
                                 Avatar(
-                                    name = contact?.displayName?.messengerPlusPlainText() ?: stringResource(R.string.common_contact_singular),
-                                    avatarUri = contact?.avatarUri,
-                                    presence = contact?.presence ?: Presence.Offline,
+                                    name = if (isNonContact) contact.email else contact?.displayName?.messengerPlusPlainText() ?: stringResource(R.string.common_contact_singular),
+                                    avatarUri = if (isNonContact) null else contact?.avatarUri,
+                                    presence = if (isNonContact) Presence.Offline else contact?.presence ?: Presence.Offline,
                                     modifier = Modifier.size(42.dp),
                                     showPresenceIndicator = false,
                                 )
                                 Column {
-                                    MessengerPlusText(
-                                        text = contact?.displayName ?: stringResource(R.string.chat_conversation_fallback),
-                                        sceneGlow = scene != null,
-                                        color = if (scene != null) sceneInk else Color.Unspecified,
-                                        style = MaterialTheme.typography.titleMedium.copy(
-                                            fontWeight = FontWeight.SemiBold,
-                                        ),
-                                    )
-                                    Row(
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        PresenceDot(
-                                            presence = contact?.presence ?: Presence.Offline,
-                                            modifier = Modifier.size(7.dp),
-                                        )
+                                    if (isNonContact) {
                                         SceneText(
-                                            text = if (isTyping) {
-                                                stringResource(R.string.chat_typing_status)
-                                            } else if (contact?.isGroup == true) {
-                                                quantityNumberSentenceResource(
-                                                    count = contact.joinedMembers.size,
-                                                    oneBeforeRes = R.string.group_members_count_singular_before_number,
-                                                    oneAfterRes = R.string.group_members_count_singular_after_number,
-                                                    otherBeforeRes = R.string.group_members_count_plural_before_number,
-                                                    otherAfterRes = R.string.group_members_count_plural_after_number,
-                                                )
-                                            } else {
-                                                contact?.presence?.displayLabel() ?: stringResource(R.string.presence_offline)
-                                            },
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = if (scene != null) sceneInk else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            text = contact.email,
+                                            color = if (scene != null) sceneInk else Color.Unspecified,
+                                            style = MaterialTheme.typography.titleMedium.copy(
+                                                fontWeight = FontWeight.SemiBold,
+                                            ),
                                         )
+                                    } else {
+                                        MessengerPlusText(
+                                            text = contact?.displayName ?: stringResource(R.string.chat_conversation_fallback),
+                                            sceneGlow = scene != null,
+                                            color = if (scene != null) sceneInk else Color.Unspecified,
+                                            style = MaterialTheme.typography.titleMedium.copy(
+                                                fontWeight = FontWeight.SemiBold,
+                                            ),
+                                        )
+                                    }
+                                    if (!isNonContact || isTyping) {
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            if (!isNonContact) {
+                                                PresenceDot(
+                                                    presence = contact?.presence ?: Presence.Offline,
+                                                    modifier = Modifier.size(7.dp),
+                                                )
+                                            }
+                                            SceneText(
+                                                text = if (isTyping) {
+                                                    stringResource(R.string.chat_typing_status)
+                                                } else if (contact?.isGroup == true) {
+                                                    quantityNumberSentenceResource(
+                                                        count = contact.joinedMembers.size,
+                                                        oneBeforeRes = R.string.group_members_count_singular_before_number,
+                                                        oneAfterRes = R.string.group_members_count_singular_after_number,
+                                                        otherBeforeRes = R.string.group_members_count_plural_before_number,
+                                                        otherAfterRes = R.string.group_members_count_plural_after_number,
+                                                    )
+                                                } else {
+                                                    contact?.presence?.displayLabel() ?: stringResource(R.string.presence_offline)
+                                                },
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = if (scene != null) sceneInk else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -678,24 +700,26 @@ internal fun ChatScreen(
                 nativeStyle = nativeStyle,
                 onNativeStyleChange = onNativeStyleChange,
                 onSizeNoticeRequested = onSizeNoticeRequested,
-                enabled = isConversationAvailable && (contact?.isGroup != true || contact.presence.isOnline),
-                handwritingEnabled = isConversationAvailable && contact?.isBlocked != true &&
+                enabled = isConversationAvailable && contact?.isBlocked != true && (contact?.isGroup != true || contact.presence.isOnline),
+                handwritingEnabled = !isNonContact && isConversationAvailable && contact?.isBlocked != true &&
                     contact?.presence?.isOnline == true && recipientFeatures.inkFormat != null,
                 voiceClipsVisible = contact?.isGroup != true,
-                voiceClipsEnabled = isConversationAvailable && contact?.isBlocked != true &&
+                voiceClipsEnabled = !isNonContact && isConversationAvailable && contact?.isBlocked != true &&
                     contact?.presence?.isOnline == true && recipientFeatures.voiceClips,
                 onSendVoiceClip = onSendVoiceClip,
-                winksMenuEnabled = if (contact?.isGroup == true || contact?.presence?.isOnline == true) {
+                winksMenuEnabled = if (isNonContact) {
+                    false
+                } else if (contact?.isGroup == true || contact?.presence?.isOnline == true) {
                     recipientFeatures.winks
                 } else {
                     true
                 },
-                winksEnabled = isConversationAvailable && contact?.isBlocked != true &&
+                winksEnabled = !isNonContact && isConversationAvailable && contact?.isBlocked != true &&
                     contact?.presence?.isOnline == true && recipientFeatures.winks,
                 onSendEmotionSound = onSendEmotionSound,
                 emotionSoundsEnabled = isConversationAvailable && contact?.isBlocked != true,
                 onSendWink = onSendWink,
-                nudgeEnabled = isConversationAvailable && contact?.isBlocked != true &&
+                nudgeEnabled = !isNonContact && isConversationAvailable && contact?.isBlocked != true &&
                     contact?.presence?.isOnline == true && recipientFeatures.nudges && nudgeCooldownMillis == 0L,
                 nudgeCooldownMillis = nudgeCooldownMillis,
                 draft = draft,

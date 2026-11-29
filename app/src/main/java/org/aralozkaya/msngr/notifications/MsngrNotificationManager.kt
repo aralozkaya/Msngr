@@ -35,6 +35,7 @@ import org.aralozkaya.msngr.cachedAvatarBitmap
 import org.aralozkaya.msngr.enums.Presence
 import org.aralozkaya.msngr.loadAvatarBitmap
 import org.aralozkaya.msngr.messengerPlusPlainText
+import org.aralozkaya.msngr.sha256Hex
 import org.aralozkaya.msngr.shortcutAvatarBitmap
 import java.util.UUID
 
@@ -50,6 +51,8 @@ internal class MsngrNotificationManager(
     private var requestKeys = emptySet<String>()
     private var groupInvitationAccount: String? = null
     private var groupInvitationKeys = emptySet<String>()
+    private var messageRequestAccount: String? = null
+    private var messageRequestVersions = emptyMap<String, Pair<Long, Int>>()
 
     internal fun bindPresence(presenceProvider: (() -> Presence)?) {
         attachedPresence = presenceProvider
@@ -145,6 +148,79 @@ internal class MsngrNotificationManager(
                 .setOngoing(true).setAutoCancel(false).build())
         requestAccount = inbox.accountId
         requestKeys = keys
+    }
+
+    @Synchronized
+    fun syncMessageRequests(inbox: org.aralozkaya.msngr.data.MessageRequestInbox) {
+        val versions = inbox.requests.associate { it.id to (it.timestampMillis to it.unreadCount) }
+        val accountKey = inbox.accountId?.sha256Hex()
+        if (accountKey != null && context.notificationAccountKey() != accountKey) return
+        if (isForeground()) {
+            dismiss(MESSAGE_REQUESTS_NOTIFICATION_ID)
+            messageRequestAccount = inbox.accountId
+            messageRequestVersions = versions
+            return
+        }
+        if (inbox.accountId == null || accountKey == null || inbox.requests.isEmpty()) {
+            dismiss(MESSAGE_REQUESTS_NOTIFICATION_ID)
+            messageRequestAccount = inbox.accountId
+            messageRequestVersions = emptyMap()
+            return
+        }
+        if (!canPostNotifications()) return
+        val isNew = messageRequestAccount != inbox.accountId ||
+            inbox.requests.any { request ->
+                val previous = messageRequestVersions[request.id]
+                previous == null ||
+                    previous.first < request.timestampMillis ||
+                    previous.second < request.unreadCount
+            }
+        if (messageRequestAccount != inbox.accountId) dismiss(MESSAGE_REQUESTS_NOTIFICATION_ID)
+        val count = inbox.requests.size
+        val title = context.getString(R.string.message_requests_title_plural)
+        val text = context.getQuantityNumberSentence(
+            count = count,
+            oneBeforeRes = R.string.notification_message_requests_singular_you_singular_before_number,
+            oneAfterRes = R.string.notification_message_requests_singular_you_singular_after_number,
+            otherBeforeRes = R.string.notification_message_requests_plural_you_singular_before_number,
+            otherAfterRes = R.string.notification_message_requests_plural_you_singular_after_number,
+        )
+        val openRequests = PendingIntent.getActivity(
+            context,
+            MESSAGE_REQUESTS_NOTIFICATION_ID,
+            LoginActivity.createMessageRequestsNotificationIntent(context, inbox.accountId),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val posted = notify(
+            MESSAGE_REQUESTS_NOTIFICATION_ID,
+            NotificationCompat.Builder(context, NotificationChannels.MESSAGE_REQUESTS)
+                .setSilent(isSilentForGeneralNonChat())
+                .setSmallIcon(R.drawable.ic_notification_msngr)
+                .setColor(ContextCompat.getColor(context, R.color.msngr_brand_primary))
+                .setContentTitle(title)
+                .setContentText(text)
+                .setStyle(
+                    NotificationCompat.InboxStyle().also { style ->
+                        inbox.requests.take(5).forEach { style.addLine(it.email) }
+                    },
+                )
+                .setContentIntent(openRequests)
+                .addExtras(Bundle().apply {
+                    putString(NOTIFICATION_ACCOUNT, accountKey)
+                })
+                .setCategory(NotificationCompat.CATEGORY_SOCIAL)
+                .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                .setNumber(count)
+                .setBadgeIconType(NotificationCompat.BADGE_ICON_SMALL)
+                .setOnlyAlertOnce(!isNew)
+                .setOngoing(true)
+                .setAutoCancel(false)
+                .build(),
+        )
+        if (posted) {
+            messageRequestAccount = inbox.accountId
+            messageRequestVersions = versions
+        }
     }
 
     fun showOfflineMessagesReceived() {
@@ -964,6 +1040,7 @@ internal class MsngrNotificationManager(
         const val OFFLINE_MESSAGES_NOTIFICATION_ID = 400_000
         const val CONTACT_REQUESTS_NOTIFICATION_ID = 500_000
         const val GROUP_INVITATIONS_NOTIFICATION_ID = 600_000
+        const val MESSAGE_REQUESTS_NOTIFICATION_ID = 700_000
         private const val CONTACT_SIGNED_IN_ID_BASE = 300_000
         private const val EVENT_NOTIFICATION_ID_COUNT = 90_000
         private const val NUDGE_REQUEST_CODE_OFFSET = 400_000

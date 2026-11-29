@@ -305,5 +305,18 @@ class GroupFeaturesTest {
             RecipientFeatures(inkFormat = GroupInkFormat.Isf, winks = true, nudges = true),
             group(fullMember).recipientFeatures(me),
         )
+        // People outside the forward list never use capability flags and keep only the basic feature set.
+        assertEquals(
+            RecipientFeatures(),
+            Contact(
+                "stranger",
+                "Stranger",
+                "stranger@example.com",
+                Presence.Online,
+                isForwardListContact = false,
+                clientCapabilities = Msnp18Protocol.CLIENT_ID,
+                extendedCapabilities = Msnp18Protocol.EXTENDED_CAPABILITIES.toLong(),
+            ).recipientFeatures(me),
+        )
     }
 }

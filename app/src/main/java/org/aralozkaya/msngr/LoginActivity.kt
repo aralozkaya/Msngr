@@ -141,7 +141,8 @@ class LoginActivity : MsngrActivity() {
                 ?.let { contactId -> startActivity(ChatActivity.createIntent(this, contactId)) }
         }
         if ((intent.getBooleanExtra(EXTRA_OPEN_CONTACT_REQUESTS, false) ||
-                intent.getBooleanExtra(EXTRA_OPEN_GROUP_INVITATIONS, false)) &&
+                intent.getBooleanExtra(EXTRA_OPEN_GROUP_INVITATIONS, false) ||
+                intent.getBooleanExtra(EXTRA_OPEN_MESSAGE_REQUESTS, false)) &&
             intent.getStringExtra(EXTRA_REQUEST_ACCOUNT) == appContainer.messengerRepository.contactRequestAccountId) {
             startActivity(RequestsActivity.createIntent(this))
         }
@@ -157,6 +158,7 @@ class LoginActivity : MsngrActivity() {
         private const val EXTRA_SHORTCUT_ACCOUNT = "shortcut_account"
         private const val EXTRA_OPEN_CONTACT_REQUESTS = "open_contact_requests"
         private const val EXTRA_OPEN_GROUP_INVITATIONS = "open_group_invitations"
+        private const val EXTRA_OPEN_MESSAGE_REQUESTS = "open_message_requests"
         private const val EXTRA_REQUEST_ACCOUNT = "request_account"
 
         internal fun createContactRequestsNotificationIntent(context: Context, accountId: String): Intent =
@@ -169,6 +171,13 @@ class LoginActivity : MsngrActivity() {
         internal fun createGroupInvitationsNotificationIntent(context: Context, accountId: String): Intent =
             createIntent(context).apply {
                 putExtra(EXTRA_OPEN_GROUP_INVITATIONS, true)
+                putExtra(EXTRA_REQUEST_ACCOUNT, accountId)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+            }
+
+        internal fun createMessageRequestsNotificationIntent(context: Context, accountId: String): Intent =
+            createIntent(context).apply {
+                putExtra(EXTRA_OPEN_MESSAGE_REQUESTS, true)
                 putExtra(EXTRA_REQUEST_ACCOUNT, accountId)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
             }

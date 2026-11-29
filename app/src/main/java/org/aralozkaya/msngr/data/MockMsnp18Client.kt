@@ -101,10 +101,14 @@ class MockMsnp18Client(
     private fun newSessionScope() = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]))
     @Volatile private var sessionScope = newSessionScope()
     private var signedInEmail = ""
+    private var signedInIdentity: AccountIdentity? = null
+    @Volatile private var currentSessionToken: Any? = null
     private var ownDisplayPicture: ByteArray? = null
     internal var currentMedia: CurrentMedia? = null
         private set
     @Volatile private var sessionGeneration = 0L
+    internal var onBeforePublishSessionEvent: (suspend (MessengerEvent) -> Unit)? = null
+    internal var onAfterGenerationCheck: (suspend (MessengerEvent) -> Unit)? = null
     private val contactAdditionMutex = Mutex()
 
     override val contacts = mutableContacts.asStateFlow()
@@ -114,6 +118,7 @@ class MockMsnp18Client(
     override val messages = mutableMessages.asStateFlow()
     override val typing = mutableTyping.asStateFlow()
     override val events = mutableEvents.asSharedFlow()
+    override val activeSessionToken: Any? get() = currentSessionToken
     override val sessions = mutableSessions.asStateFlow()
     private val mutableGameSessions = MutableStateFlow<Map<String, GameSession>>(emptyMap())
     override val gameSessions = mutableGameSessions.asStateFlow()
@@ -143,7 +148,8 @@ class MockMsnp18Client(
         sessionGeneration++
         mutableTyping.value = emptyMap()
         mutableGameSessions.value = emptyMap()
-        nudgeLimiter.selectAccount(AccountIdentity.forServer(request.email, request.serverConfig, true).storageId)
+        val identity = AccountIdentity.forServer(request.email, request.serverConfig, true)
+        nudgeLimiter.selectAccount(identity.storageId)
         if (!signedInEmail.equals(request.email, true)) {
             mutableContactRequests.value = requestFixtures(request.email)
             mutableGroupInvitations.value = groupInvitationFixtures(request.email)
@@ -152,6 +158,8 @@ class MockMsnp18Client(
         }
         currentMedia = null
         signedInEmail = request.email
+        signedInIdentity = identity
+        currentSessionToken = Any()
         mutableContacts.value = MockServerData.contacts()
         mutableSessions.value = listOf(AccountSession("mock-current", "This device", isCurrent = true,
             presence = request.initialPresence))
@@ -324,10 +332,14 @@ class MockMsnp18Client(
         // Pure local data: no transport, authentication, address-book, or picture requests.
         mutableContacts.update { contacts ->
             val old = contacts.firstOrNull { it.email.equals(normalized, true) }
+            val resolvedNickname = old?.nickname?.takeIf { it.isNotBlank() } ?: normalized.substringBefore('@')
+            val resolvedStatus = old?.statusMessage?.takeIf { it.isNotBlank() } ?: "Mock contact · Test data only"
             contacts.filterNot { it.email.equals(normalized, true) } +
-                (old ?: Contact(normalized, normalized.substringBefore('@'), normalized, Presence.Online,
-                    statusMessage = "Mock contact · Test data only"))
+                (old ?: Contact(normalized, resolvedNickname, normalized, Presence.Online,
+                    statusMessage = resolvedStatus))
                     .copy(
+                        nickname = resolvedNickname,
+                        statusMessage = resolvedStatus,
                         isForwardListContact = true,
                         presence = Presence.Online,
                         clientCapabilities = org.aralozkaya.msngr.protocol.Msnp18Protocol.CLIENT_ID,
@@ -434,6 +446,7 @@ class MockMsnp18Client(
             inSession(generation) { mutableTyping.update { it + (contactId to true) } }
             delay(1_000)
             inSession(generation) { mutableTyping.update { it + (contactId to false) } }
+            var event: MessengerEvent? = null
             inSession(generation) {
                 val group = mutableContacts.value.firstOrNull { it.id == contactId && it.isGroup }
                 val groupSender = group?.joinedMembers?.firstOrNull { !it.email.equals(signedInEmail, ignoreCase = true) }
@@ -450,7 +463,60 @@ class MockMsnp18Client(
                 )
                 appendMessage(incoming)
                 incrementUnread(contactId)
-                publishSessionEvent(MessengerEvent.IncomingMessage(contactId, incoming.id))
+                event = MessengerEvent.IncomingMessage(
+                    contactId,
+                    incoming.id,
+                    account = signedInIdentity,
+                    sessionToken = currentSessionToken,
+                )
+            }
+            event?.let { publishSessionEvent(generation, it) }
+        }
+    }
+
+    internal fun deliverIncomingMessage(senderEmail: String, text: String) {
+        val normalized = senderEmail.trim().lowercase()
+        if (normalized.isEmpty()) return
+        val (account, token) = synchronized(sessionLock) { signedInIdentity to currentSessionToken }
+        val incoming = ChatMessage(
+            id = ids.incrementAndGet(),
+            contactId = normalized,
+            author = MessageAuthor.Contact,
+            text = text,
+            timestampMillis = System.currentTimeMillis(),
+        )
+        mutableContacts.update { contacts ->
+            if (contacts.any { it.id.equals(normalized, true) }) contacts
+            else contacts + Contact(normalized, null, senderEmail.trim(), Presence.Offline, isForwardListContact = false)
+        }
+        appendMessage(incoming)
+        incrementUnread(normalized)
+        publishSessionEvent(
+            MessengerEvent.IncomingMessage(normalized, incoming.id, account = account, sessionToken = token),
+        )
+    }
+
+    internal fun deliverRepliedElsewhere(contactId: String) {
+        val normalized = contactId.trim().lowercase()
+        if (normalized.isEmpty()) return
+        val (account, token) = synchronized(sessionLock) { signedInIdentity to currentSessionToken }
+        markRead(normalized)
+        publishSessionEvent(
+            MessengerEvent.ConversationRepliedElsewhere(normalized, account = account, sessionToken = token),
+        )
+    }
+
+    internal fun publishEventForTest(event: MessengerEvent) {
+        mutableEvents.tryEmit(event)
+    }
+
+    private suspend fun publishSessionEvent(generation: Long, event: MessengerEvent) {
+        onBeforePublishSessionEvent?.invoke(event)
+        if (generation != sessionGeneration) return
+        onAfterGenerationCheck?.invoke(event)
+        if (!mutableEvents.tryEmit(event)) {
+            sessionScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                if (generation == sessionGeneration) mutableEvents.emit(event)
             }
         }
     }
@@ -564,6 +630,7 @@ class MockMsnp18Client(
         val generation = sessionGeneration
         sessionScope.launch {
             delay(900)
+            var event: MessengerEvent? = null
             inSession(generation) {
                 val incoming = ChatMessage(
                     id = ids.incrementAndGet(),
@@ -575,17 +642,24 @@ class MockMsnp18Client(
                 )
                 appendMessage(incoming)
                 if (nudgeLimiter.allowReceivedAlert(contactId, contactId)) {
-                    publishSessionEvent(MessengerEvent.IncomingNudge(contactId))
+                    event = MessengerEvent.IncomingNudge(
+                        contactId,
+                        account = signedInIdentity,
+                        sessionToken = currentSessionToken,
+                    )
                 }
             }
+            event?.let { publishSessionEvent(generation, it) }
         }
     }
 
     override suspend fun blockContact(contactId: String) {
-        mutableTyping.update { it - contactId }
+        val normalized = contactId.trim().lowercase()
+        mutableTyping.update { it - normalized - contactId }
         mutableContacts.update { contacts ->
-            contacts.map { contact ->
-                if (contact.id == contactId) {
+            val exists = contacts.any { it.id.equals(contactId, true) }
+            val updated = contacts.map { contact ->
+                if (contact.id.equals(contactId, true)) {
                     contact.copy(
                         presence = Presence.Offline,
                         unreadCount = 0,
@@ -598,6 +672,14 @@ class MockMsnp18Client(
                     contact
                 }
             }
+            if (exists) updated else updated + Contact(
+                id = normalized,
+                nickname = null,
+                email = contactId.trim(),
+                presence = Presence.Offline,
+                isBlocked = true,
+                isForwardListContact = false,
+            )
         }
     }
 
@@ -1053,6 +1135,8 @@ class MockMsnp18Client(
         mutableGroupInvitations.value = emptyList()
         sessionGeneration++
         signedInEmail = ""
+        signedInIdentity = null
+        currentSessionToken = null
         currentMedia = null
         mutableSessions.value = emptyList()
         sessionScope.cancel()
@@ -1084,7 +1168,7 @@ class MockMsnp18Client(
             val cycle = listOf(Presence.Online, Presence.Busy, Presence.Away, Presence.Offline)
             while (isActive) {
                 delay(12_000)
-                val unblocked = mutableContacts.value.filterNot(Contact::isBlocked)
+                val unblocked = mutableContacts.value.filter { !it.isBlocked && (it.isGroup || it.isForwardListContact) }
                 if (unblocked.isEmpty()) continue
                 val contact = unblocked[cursor % unblocked.size]
                 val next = cycle[(cycle.indexOf(contact.presence) + 1) % cycle.size]

@@ -80,7 +80,9 @@ internal fun InAppNotificationHost() {
             onOpen = {
                 controller.dismiss(current.id)
                 val intent = when (current.type) {
-                    InAppNotificationType.ContactRequest, InAppNotificationType.GroupInvitation -> RequestsActivity.createIntent(context)
+                    InAppNotificationType.ContactRequest,
+                    InAppNotificationType.GroupInvitation,
+                    InAppNotificationType.MessageRequest -> RequestsActivity.createIntent(context)
                     else -> current.contactId?.let { ChatActivity.createIntent(context, it) }
                 }
                 intent?.let { context.startActivity(it) }

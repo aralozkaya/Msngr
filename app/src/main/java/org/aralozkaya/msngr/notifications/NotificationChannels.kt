@@ -13,11 +13,12 @@ object NotificationChannels {
     const val OFFLINE_MESSAGES = "offline_messages"
     const val CONTACT_REQUESTS = "contact_requests"
     const val GROUP_INVITATIONS = "group_invitations"
+    const val MESSAGE_REQUESTS = "message_requests"
     const val BACKGROUND_CONNECTION = "background_connection"
     const val SHARING = "file_photo_sharing"
     const val APP_UPDATES = "app_updates"
 
-    val userConfigurable = listOf(MESSAGES, NUDGES, CONTACT_SIGNED_IN, OFFLINE_MESSAGES, CONTACT_REQUESTS, GROUP_INVITATIONS, APP_UPDATES)
+    val userConfigurable = listOf(MESSAGES, NUDGES, CONTACT_SIGNED_IN, OFFLINE_MESSAGES, CONTACT_REQUESTS, GROUP_INVITATIONS, MESSAGE_REQUESTS, APP_UPDATES)
 
     internal fun nudgeChannel(id: String?): String = when (id) {
         NUDGES, CONTACT_SIGNED_IN -> id
@@ -89,6 +90,14 @@ object NotificationChannels {
                     NotificationManager.IMPORTANCE_DEFAULT,
                 ).apply {
                     description = context.getString(R.string.notification_channel_group_invitations_description)
+                    setShowBadge(true)
+                },
+                NotificationChannel(
+                    MESSAGE_REQUESTS,
+                    context.getString(R.string.notification_channel_message_requests_plural),
+                    NotificationManager.IMPORTANCE_DEFAULT,
+                ).apply {
+                    description = context.getString(R.string.notification_channel_message_requests_description_you_singular)
                     setShowBadge(true)
                 },
                 NotificationChannel(

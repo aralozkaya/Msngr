@@ -36,7 +36,8 @@ class RequestsActivity : MsngrActivity() {
             MsngrTheme {
                 RequestsRoute(appContainer.messengerRepository, ::finish,
                     refreshing, refreshError, ::refreshRequests,
-                    onJoined = { startActivity(GroupDetailsActivity.createIntent(this, it)) })
+                    onJoined = { startActivity(GroupDetailsActivity.createIntent(this, it)) },
+                    onOpenMessageRequest = { startActivity(ChatActivity.createIntent(this, it)) })
             }
         }
     }
@@ -71,9 +72,11 @@ class RequestsActivity : MsngrActivity() {
 @Composable
 internal fun RequestsRoute(repository: MessengerRepository, onBack: () -> Unit,
                           refreshing: Boolean, refreshError: String?, onRefresh: () -> Unit,
-                          onJoined: (String) -> Unit) {
+                          onJoined: (String) -> Unit,
+                          onOpenMessageRequest: (String) -> Unit = {}) {
     val requests by repository.contactRequests.collectAsState()
     val invitations by repository.groupInvitations.collectAsState()
+    val messageRequests by repository.messageRequests.collectAsState()
     val context = LocalContext.current
     val invitationSettings by remember(context) { ContactInvitationPrefs.state(context) }.collectAsState()
     SecondaryPageScaffold(
@@ -88,6 +91,8 @@ internal fun RequestsRoute(repository: MessengerRepository, onBack: () -> Unit,
         RequestsPage(padding, scrollBehavior, requests, repository::respondToContactRequest,
             refreshing, refreshError, onRefresh, SessionPrefs.isMockServerActive(),
             invitations, repository::respondToGroupInvitation, onJoined,
+            messageRequests = messageRequests,
+            onOpenMessageRequest = onOpenMessageRequest,
             invitationSettings = invitationSettings,
             onSaveDeclineDefaults = { ContactInvitationPrefs.saveDeclineDefaults(context, it) })
     }

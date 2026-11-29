@@ -42,7 +42,7 @@ class NotificationConfigurationInstrumentedTest {
                 NotificationChannels.BACKGROUND_CONNECTION +
                 NotificationChannels.SHARING
 
-            assertEquals(9, channelIds.toSet().size)
+            assertEquals(10, channelIds.toSet().size)
             channelIds.forEach { channelId ->
                 assertNotNull(
                     "Missing notification channel $channelId",
@@ -86,24 +86,42 @@ class NotificationConfigurationInstrumentedTest {
         NotificationChannels.createAll(context)
         val systemManager = context.getSystemService(NotificationManager::class.java)
         systemManager.cancelAll()
+        val testAccountId = org.aralozkaya.msngr.AccountIdentity.forLogin(
+            "test@example.test",
+            org.aralozkaya.msngr.ProviderOptions.ESCARGOT,
+            org.aralozkaya.msngr.ServerOverrides(),
+            useMockServer = true,
+        ).storageId
+        org.aralozkaya.msngr.SessionPrefs.completeLogin(
+            context = context,
+            email = "test@example.test",
+            password = "mock-only",
+            savePassword = false,
+            provider = org.aralozkaya.msngr.ProviderOptions.ESCARGOT,
+            customServers = org.aralozkaya.msngr.ServerOverrides(),
+            useMockServer = true,
+        )
         val renderer = MsngrNotificationManager(context)
 
-        runBlocking {
-            renderer.show(
-                event(
-                    NotificationEventType.Message,
-                    "message-event",
-                    "\u0002\u000304Message body\u0003\u0002",
-                ),
-            )
-            renderer.show(event(NotificationEventType.Nudge, "nudge-event"))
-            renderer.show(event(NotificationEventType.ContactSignedIn, "signed-in-event"))
-            renderer.showOfflineMessagesReceived()
-            renderer.syncContactRequests(org.aralozkaya.msngr.data.ContactRequestInbox("test-account",
-                listOf(org.aralozkaya.msngr.data.ContactRequest("peer@example.test", "Pending/test"))))
-            renderer.syncGroupInvitations(org.aralozkaya.msngr.data.GroupInvitationInbox("test-account",
-                listOf(org.aralozkaya.msngr.data.GroupInvitation("00000000-0000-0000-0009-000000000001@live.com", "Test invitation"))))
-        }
+        try {
+            runBlocking {
+                renderer.show(
+                    event(
+                        NotificationEventType.Message,
+                        "message-event",
+                        "\u0002\u000304Message body\u0003\u0002",
+                    ),
+                )
+                renderer.show(event(NotificationEventType.Nudge, "nudge-event"))
+                renderer.show(event(NotificationEventType.ContactSignedIn, "signed-in-event"))
+                renderer.showOfflineMessagesReceived()
+                renderer.syncContactRequests(org.aralozkaya.msngr.data.ContactRequestInbox(testAccountId,
+                    listOf(org.aralozkaya.msngr.data.ContactRequest("peer@example.test", "Pending/test"))))
+                renderer.syncGroupInvitations(org.aralozkaya.msngr.data.GroupInvitationInbox(testAccountId,
+                    listOf(org.aralozkaya.msngr.data.GroupInvitation("00000000-0000-0000-0009-000000000001@live.com", "Test invitation"))))
+                renderer.syncMessageRequests(org.aralozkaya.msngr.data.MessageRequestInbox(testAccountId,
+                    listOf(org.aralozkaya.msngr.data.MessageRequest("stranger@example.test", "Hello", 1L, 1))))
+            }
 
         var notificationsByChannel = emptyMap<String, android.service.notification.StatusBarNotification>()
         val eventChannels = NotificationChannels.userConfigurable - NotificationChannels.APP_UPDATES
@@ -221,7 +239,10 @@ class NotificationConfigurationInstrumentedTest {
         assertTrue(systemManager.activeNotifications.any {
             NotificationCompat.getChannelId(it.notification) == NotificationChannels.NUDGES
         })
-        systemManager.cancelAll()
+        } finally {
+            systemManager.cancelAll()
+            org.aralozkaya.msngr.SessionPrefs.logout()
+        }
     }
 
     @Test
