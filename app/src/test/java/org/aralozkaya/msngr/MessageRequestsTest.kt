@@ -599,16 +599,28 @@ class MessageRequestsTest {
                     }
                 }
             }
+            val lockStore = MessageRequestStore()
             val lockRepo = MessengerRepository(
                 lockHoldingClient,
                 lockScope,
                 useMockServer = true,
-                messageRequestStore = MessageRequestStore(),
+                messageRequestStore = lockStore,
             )
             try {
                 lockRepo.signIn(SignInRequest(owner, "mock-only", config)).getOrThrow()
                 withTimeout(2_000) {
-                    lockHoldingClient.contacts.subscriptionCount.first { it > 0 }
+                    lockHoldingClient.contacts.subscriptionCount.first { it >= 2 }
+                }
+                val probeEmail = "probe@example.test"
+                baseClient.deliverIncomingMessage(probeEmail, "probe")
+                withTimeout(2_000) {
+                    lockStore.requests.first { probeEmail in it }
+                }
+                lockHoldingClient.contacts.value = listOf(
+                    Contact(probeEmail, "Probe", probeEmail, Presence.Online, isForwardListContact = true),
+                )
+                withTimeout(2_000) {
+                    lockStore.requests.first { it.isEmpty() }
                 }
                 withTimeout(5_000) {
                     val emitJob = async(Dispatchers.IO) {
