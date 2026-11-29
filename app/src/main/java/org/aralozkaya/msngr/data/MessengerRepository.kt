@@ -563,10 +563,10 @@ class MessengerRepository(
                 }
             }
         }
-        repositoryScope.launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+        repositoryScope.launch {
             client.contacts.collect { currentContacts ->
                 synchronized(sessionLock) {
-                    if (mutableRequestAccount.value != null && !retired) {
+                    if (mutableRequestAccount.value != null && !retired && currentContacts === client.contacts.value) {
                         pruneResolvedMessageRequests(currentContacts)
                     }
                 }
