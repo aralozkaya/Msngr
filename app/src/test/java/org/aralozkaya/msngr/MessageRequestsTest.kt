@@ -578,7 +578,7 @@ class MessageRequestsTest {
         }
     }
 
-    @Test
+    @Test(timeout = 15_000L)
     fun concurrentSignInAndLogoutWithUnconfinedScopeDoesNotDeadlockOnContactsCollection(): Unit = runBlocking {
         suspend fun assertContactsEmissionDoesNotDeadlockWithLogout(
             scopeDispatcher: CoroutineDispatcher,
