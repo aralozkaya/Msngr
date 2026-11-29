@@ -743,24 +743,18 @@ internal class FileConversationHistoryStore(
         val migration = File(directory.parentFile, "${directory.name}.migration")
         check(!migration.exists() || deleteRecursively(migration)) { eraseError }
         val accountDirs = if (directory.isDirectory) {
-            listFiles(directory)
-                ?.filter { it.isDirectory && SHA256_HEX_REGEX.matches(it.name) }
-                .orEmpty()
+            checkNotNull(listFiles(directory)) { eraseError }
+                .filter { it.isDirectory && SHA256_HEX_REGEX.matches(it.name) }
         } else {
             emptyList()
         }
         for (accountDir in accountDirs) {
-            markLastMessageTimesMutationPendingInDir(accountDir)
+            val marked = markLastMessageTimesMutationPendingInDir(accountDir)
             invalidateLastMessageTimesIndexInDir(accountDir)
+            val indexFile = File(accountDir, LAST_MESSAGE_TIMES_FILE_NAME)
+            check(marked || (!indexFile.exists() && !indexFile.backupFile().exists())) { eraseError }
         }
         val activeAccount = selectedAccount
-        if (activeAccount != null && directory.exists()) {
-            val activeAccountDir = File(directory, activeAccount.sha256Hex())
-            if (activeAccountDir.isDirectory && accountDirs.none { it == activeAccountDir }) {
-                markLastMessageTimesMutationPending(activeAccount)
-                invalidateLastMessageTimesIndex(activeAccount)
-            }
-        }
         try {
             check(!directory.exists() || deleteRecursively(directory)) { eraseError }
         } catch (error: Throwable) {
@@ -769,11 +763,6 @@ internal class FileConversationHistoryStore(
             if (activeAccount != null) {
                 incompleteScanAccounts.add(activeAccount)
                 dirtyLastMessageTimesAccounts.remove(activeAccount)
-                val activeAccountDir = File(directory, activeAccount.sha256Hex())
-                if (activeAccountDir.isDirectory) {
-                    markLastMessageTimesMutationPendingInDir(activeAccountDir)
-                    invalidateLastMessageTimesIndexInDir(activeAccountDir)
-                }
             }
             for (accountDir in accountDirs) {
                 if (accountDir.isDirectory) {

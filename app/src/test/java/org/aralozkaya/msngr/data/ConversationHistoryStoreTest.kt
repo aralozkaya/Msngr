@@ -1752,6 +1752,40 @@ class ConversationHistoryStoreTest {
         }
     }
 
+    @Test
+    fun clearAllFailsBeforeDeletingHistoryWhenAccountDirectoryListingFails() {
+        withHistoryDirectory("msngr-history-clear-all-list-failure") { directory ->
+            val inactiveAccount = "inactive@example.com"
+            var failRootListing = false
+            var deleteCalled = false
+            val store = FileConversationHistoryStore(
+                directory = directory,
+                pageSize = 1,
+                listFiles = { dir ->
+                    if (failRootListing && dir == directory) null else dir.listFiles()
+                },
+                deleteRecursively = { target ->
+                    if (target == directory) deleteCalled = true
+                    target.deleteRecursively()
+                },
+            )
+            store.selectAccount(inactiveAccount)
+            store.merge(mapOf(CONTACT to listOf(message(1).copy(timestampMillis = 9_000L))))
+            store.selectAccount(ACCOUNT)
+            store.merge(mapOf(CONTACT to listOf(message(2).copy(timestampMillis = 4_000L))))
+
+            failRootListing = true
+            assertThrows(IllegalStateException::class.java) { store.clearAll() }
+            assertFalse(deleteCalled)
+
+            val restarted = FileConversationHistoryStore(directory, pageSize = 1)
+            restarted.selectAccount(ACCOUNT)
+            assertEquals(mapOf(CONTACT to 4_000L), restarted.lastMessageTimes.value)
+            restarted.selectAccount(inactiveAccount)
+            assertEquals(mapOf(CONTACT to 9_000L), restarted.lastMessageTimes.value)
+        }
+    }
+
     private fun message(id: Long) = ChatMessage(
         id = id,
         contactId = CONTACT,
