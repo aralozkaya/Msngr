@@ -160,6 +160,7 @@ internal class FileConversationHistoryStore(
     private val directory: File,
     private val legacyFile: File? = null,
     private val pageSize: Int = DEFAULT_PAGE_SIZE,
+    private val listFiles: (File) -> Array<File>? = File::listFiles,
 ) : ConversationHistoryStore {
     private data class LoadedConversation(
         val messages: List<ChatMessage>,
@@ -800,7 +801,8 @@ internal class FileConversationHistoryStore(
         return sequenceOf(File(accountDir, hash), File(accountDir, "$hash.offline-backup"))
             .filter(File::isDirectory)
             .any { dir ->
-                dir.listFiles().orEmpty().any { file ->
+                val entries = listFiles(dir) ?: return@any true
+                entries.any { file ->
                     file.isFile && CHUNK_FILE_REGEX.matches(file.name.removeSuffix(".bak"))
                 }
             }
@@ -848,7 +850,9 @@ internal class FileConversationHistoryStore(
     }
 
     private fun scanContactDirectory(dir: File, baseDirName: String): DirectoryTimestampScan {
-        val indices = dir.listFiles().orEmpty()
+        val entries = listFiles(dir)
+            ?: return DirectoryTimestampScan(null, null, hadUnreadableChunk = true)
+        val indices = entries
             .mapNotNull { file ->
                 CHUNK_FILE_REGEX.matchEntire(file.name.removeSuffix(".bak"))?.groupValues?.get(1)?.toIntOrNull()
             }
@@ -884,7 +888,14 @@ internal class FileConversationHistoryStore(
             unreconciledContactsByAccount.remove(account)
             return emptyMap()
         }
-        val dirs = accountDir.listFiles()?.filter(File::isDirectory).orEmpty()
+        val listedEntries = listFiles(accountDir)
+        if (listedEntries == null) {
+            incompleteScanAccounts.add(account)
+            dirtyLastMessageTimesAccounts.remove(account)
+            invalidateLastMessageTimesIndex(account)
+            return emptyMap()
+        }
+        val dirs = listedEntries.filter(File::isDirectory)
         val liveDirNames = dirs.filter {
             !it.name.endsWith(".offline-pending") && !it.name.endsWith(".offline-backup")
         }.mapTo(mutableSetOf()) { it.name }

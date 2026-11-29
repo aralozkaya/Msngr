@@ -1555,6 +1555,53 @@ class ConversationHistoryStoreTest {
         }
     }
 
+    @Test
+    fun failedDirectoryListingDuringRebuildKeepsIndexInvalidUntilListingRecovers() {
+        withHistoryDirectory("msngr-history-failed-dir-listing-scan") { directory ->
+            val alice = "alice@example.com"
+            val bob = "bob@example.com"
+            FileConversationHistoryStore(directory, pageSize = 1).apply {
+                selectAccount(ACCOUNT)
+                merge(
+                    mapOf(
+                        alice to listOf(message(1).copy(contactId = alice, timestampMillis = 5_000L)),
+                        bob to listOf(message(2).copy(contactId = bob, timestampMillis = 2_000L)),
+                    ),
+                )
+            }
+            val accountDir = File(directory, ACCOUNT.sha256Hex())
+            val aliceDir = File(accountDir, alice.sha256Hex())
+            val indexFile = File(accountDir, "last-message-times.idx")
+            assertTrue(indexFile.delete())
+            File(accountDir, "last-message-times.idx.bak").delete()
+
+            val contactListingFailed = FileConversationHistoryStore(
+                directory = directory,
+                listFiles = { dir -> if (dir == aliceDir) null else dir.listFiles() },
+            )
+            contactListingFailed.selectAccount(ACCOUNT)
+            assertEquals(mapOf(bob to 2_000L), contactListingFailed.lastMessageTimes.value)
+            assertFalse(indexFile.exists())
+            contactListingFailed.merge(emptyMap())
+            assertFalse(indexFile.exists())
+
+            val accountListingFailed = FileConversationHistoryStore(
+                directory = directory,
+                listFiles = { dir -> if (dir == accountDir) null else dir.listFiles() },
+            )
+            accountListingFailed.selectAccount(ACCOUNT)
+            assertTrue(accountListingFailed.lastMessageTimes.value.isEmpty())
+            assertFalse(indexFile.exists())
+            accountListingFailed.merge(emptyMap())
+            assertFalse(indexFile.exists())
+
+            val recovered = FileConversationHistoryStore(directory)
+            recovered.selectAccount(ACCOUNT)
+            assertEquals(mapOf(alice to 5_000L, bob to 2_000L), recovered.lastMessageTimes.value)
+            assertTrue(indexFile.isFile)
+        }
+    }
+
     private fun message(id: Long) = ChatMessage(
         id = id,
         contactId = CONTACT,
