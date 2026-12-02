@@ -267,9 +267,9 @@ internal class MsngrNotificationManager(
             messageText = event.messageText?.messengerPlusPlainText(),
             senderName = event.senderName?.messengerPlusPlainText(),
         )
-        val contactAvatar = context.loadAvatarBitmap(displayEvent.contactAvatarUri)
-            ?: context.shortcutAvatarBitmap(displayEvent.contactName, null)
+        val loadedAvatar = context.loadAvatarBitmap(displayEvent.contactAvatarUri)
         if (context.notificationAccountKey() != displayEvent.accountKey) return
+        val contactAvatar = context.shortcutAvatarBitmap(displayEvent.contactName, loadedAvatar)
         val contactIcon = IconCompat.createWithAdaptiveBitmap(contactAvatar)
         val contact = contactPerson(displayEvent, contactIcon)
         val posted = when (displayEvent.type) {
@@ -586,8 +586,8 @@ internal class MsngrNotificationManager(
         val senderLabel = (event.senderName ?: event.senderEmail ?: memberFallback)
             .messengerPlusPlainText()
             .ifBlank { memberFallback }
-        val senderBitmap = context.loadAvatarBitmap(event.senderAvatarUri)
-            ?: context.shortcutAvatarBitmap(senderLabel, null)
+        val senderPhoto = context.loadAvatarBitmap(event.senderAvatarUri)
+        val senderBitmap = context.shortcutAvatarBitmap(senderLabel, senderPhoto)
         return Person.Builder()
             .setName(senderLabel)
             .setKey(event.senderEmail ?: event.contactId)
@@ -804,7 +804,9 @@ internal class MsngrNotificationManager(
                 ?.let { return it }
         }
         context.appContainer.currentRepository?.contactSnapshot(contactId)?.avatarUri?.let { uri ->
-            cachedAvatarBitmap(uri)?.let { return IconCompat.createWithAdaptiveBitmap(it) }
+            cachedAvatarBitmap(uri)?.let {
+                return IconCompat.createWithAdaptiveBitmap(context.shortcutAvatarBitmap(contactName, it))
+            }
         }
         previousNotification?.getLargeIcon()?.let {
             return IconCompat.createFromIcon(context, it)
