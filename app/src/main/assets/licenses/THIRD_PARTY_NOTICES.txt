@@ -659,7 +659,7 @@ License: Apache-2.0
 Source: https://repo.maven.apache.org/maven2/
 Notices: b30df9a48463d1c99c6a66cdee623b1b0832c3811d58a80b338268d71cea190e
 
-com.materialkolor:material-color-utilities-android:6.0.0
+com.materialkolor:material-color-utilities-android:6.1.0
 License: MIT AND Apache-2.0
 Source: https://repo.maven.apache.org/maven2/
 Notices: 2e6ae1237222754cc121c664dda5d63156199db7aea428d37437cc7f5d5eec22, 3a67e69687ccd8cfdb7f184d2f8e9f9b7cb91b399496863b8be79a0e45d324b7, b30df9a48463d1c99c6a66cdee623b1b0832c3811d58a80b338268d71cea190e

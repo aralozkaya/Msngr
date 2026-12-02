@@ -1772,7 +1772,7 @@
       "artifactSha256": "e4ad7607e5c0477c6f890ef26a49cb8d1bb4dffb650bab4502afee64644e3069"
     },
     {
-      "name": "com.materialkolor:material-color-utilities-android:6.0.0",
+      "name": "com.materialkolor:material-color-utilities-android:6.1.0",
       "license": "MIT AND Apache-2.0",
       "source": "https://repo.maven.apache.org/maven2/",
       "notices": [
@@ -1785,7 +1785,7 @@
         "debug",
         "release"
       ],
-      "artifactSha256": "821c4d315838499557aca47326cfd0848c201b25535ac52ff149ca81c52a12a3"
+      "artifactSha256": "5513acb63dd714c8fe55258ac61d1d4a66511b8b5731626b01e0fa7d606b95ff"
     },
     {
       "name": "com.mikepenz:multiplatform-markdown-renderer-android:0.46.0",
@@ -5659,8 +5659,8 @@
     }
   ],
   "files": {
-    "index.html": "80527e12d402d9fedd1022f265fe85149f4a5e964f935f6ade1a646ee285b96d",
+    "index.html": "1a2f549022faa27a6f6898ff7dc3241e7219d17d5fa9a962897f54cee0c2a959",
     "library-sources.zip": "d2129bf5bde3bcdfd99b59c6f9c24bf239fe020004ae91426d6a2157ea08f9d1",
-    "THIRD_PARTY_NOTICES.txt": "befc3c60eb533ba3ccda8e4fac45d0d44a1fa64222059cb7b38c22e3ba17567a"
+    "THIRD_PARTY_NOTICES.txt": "8a20ab14120e064a848eb12d8ddd79e68a864b569649b19e92c162a2c0eac739"
   }
 }
