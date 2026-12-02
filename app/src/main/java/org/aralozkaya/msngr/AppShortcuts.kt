@@ -43,6 +43,12 @@ internal fun updatedRecentChats(
     }
 }.take(AppShortcuts.MAX_RECENT_CHATS)
 
+internal fun pruneLegacyShortcutIcons(root: File, activeVersion: String = AppShortcuts.ICON_FORMAT_VERSION) {
+    root.listFiles()?.forEach { entry ->
+        if (entry.name != activeVersion) entry.deleteRecursively()
+    }
+}
+
 internal object AppShortcuts {
     private const val ACTION_OPEN_RECENT_CHAT =
         "org.aralozkaya.msngr.action.OPEN_RECENT_CHAT"
@@ -50,8 +56,9 @@ internal object AppShortcuts {
     private const val KEY_ACCOUNT = "account_storage_key"
     private const val KEY_RECENT_ID_PREFIX = "recent_id_"
     private const val KEY_RECENT_LABEL_PREFIX = "recent_label_"
-    private const val ICON_DIRECTORY = "shortcut_icons_v3"
-    private val LEGACY_ICON_DIRECTORIES = listOf("shortcut_icons", "shortcut_icons_v2")
+    private const val ICON_DIRECTORY = "shortcut_icons_v2"
+    internal const val ICON_FORMAT_VERSION = "v3"
+    private const val LEGACY_ICON_DIRECTORY = "shortcut_icons"
     private const val STATIC_SHORTCUT_COUNT = 1
     private const val STATUS_SHORTCUT_ID = "change_status"
     const val MAX_RECENT_CHATS = 3
@@ -60,7 +67,8 @@ internal object AppShortcuts {
     @Synchronized
     fun refresh(context: Context) {
         val appContext = context.applicationContext
-        LEGACY_ICON_DIRECTORIES.forEach { File(appContext.filesDir, it).deleteRecursively() }
+        File(appContext.filesDir, LEGACY_ICON_DIRECTORY).deleteRecursively()
+        pruneLegacyShortcutIcons(iconDirectory(appContext))
         publish(appContext, readState(appContext))
     }
 
@@ -126,7 +134,7 @@ internal object AppShortcuts {
         preferences(appContext).edit { clear() }
         publish(appContext, ShortcutState("", emptyList()))
         iconDirectory(appContext).deleteRecursively()
-        LEGACY_ICON_DIRECTORIES.forEach { File(appContext.filesDir, it).deleteRecursively() }
+        File(appContext.filesDir, LEGACY_ICON_DIRECTORY).deleteRecursively()
     }
 
     fun reportStatusUsed(context: Context) {
@@ -269,9 +277,11 @@ internal object AppShortcuts {
 
     private fun iconDirectory(context: Context) = File(context.filesDir, ICON_DIRECTORY)
 
+    private fun versionedIconDirectory(context: Context) = File(iconDirectory(context), ICON_FORMAT_VERSION)
+
     private fun iconFile(context: Context, account: String, contactId: String): File {
         val digest = "$account:$contactId".sha256Hex()
-        return File(iconDirectory(context), "$digest.png")
+        return File(versionedIconDirectory(context), "$digest.png")
     }
 
     private fun writeIcon(file: File, icon: Bitmap?) {
