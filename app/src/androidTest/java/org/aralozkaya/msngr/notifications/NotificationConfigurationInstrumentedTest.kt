@@ -6,7 +6,9 @@ import android.content.ComponentName
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.os.Build
 import android.os.SystemClock
 import android.util.Base64
@@ -526,6 +528,84 @@ class NotificationConfigurationInstrumentedTest {
         }
     }
 
+    @Test
+    fun profilePictureFitsWithinAdaptiveNotificationIconBordersWithoutCropping() = runBlocking {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            instrumentation.uiAutomation.grantRuntimePermission(
+                context.packageName,
+                Manifest.permission.POST_NOTIFICATIONS,
+            )
+        }
+        NotificationChannels.createAll(context)
+        val systemManager = context.getSystemService(NotificationManager::class.java)
+        val renderer = MsngrNotificationManager(context) { false }
+        val squareUri = encodePngDataUri(120, 120) { canvas ->
+            val paint = Paint()
+            canvas.drawColor(Color.GREEN)
+            paint.color = Color.BLUE
+            canvas.drawRect(10f, 10f, 110f, 110f, paint)
+        }
+        val landscapeUri = encodePngDataUri(200, 100) { canvas ->
+            val paint = Paint()
+            canvas.drawColor(Color.BLUE)
+            paint.color = Color.RED
+            canvas.drawRect(0f, 0f, 12f, 100f, paint)
+            canvas.drawRect(188f, 0f, 200f, 100f, paint)
+        }
+        val portraitUri = encodePngDataUri(100, 200) { canvas ->
+            val paint = Paint()
+            canvas.drawColor(Color.BLUE)
+            paint.color = Color.RED
+            canvas.drawRect(0f, 0f, 100f, 12f, paint)
+            canvas.drawRect(0f, 188f, 100f, 200f, paint)
+        }
+        val contacts = mapOf(
+            "fit-square@example.test" to squareUri,
+            "fit-landscape@example.test" to landscapeUri,
+            "fit-portrait@example.test" to portraitUri,
+        )
+        systemManager.cancelAll()
+        try {
+            val bitmaps = contacts.mapValues { (contactId, uri) ->
+                val event = NotificationEvent(
+                    type = NotificationEventType.Message,
+                    contactId = contactId,
+                    contactName = "Framed contact",
+                    contactAvatarUri = uri,
+                    messageText = "Fit check",
+                )
+                renderer.show(event)
+                val notificationId = MsngrNotificationManager.notificationId(NotificationEventType.Message, contactId)
+                val posted = awaitNotification(notificationId) { it.`when` == event.sentAtMillis }
+                val icon = NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(posted)
+                    ?.messages?.single()?.person?.icon
+                requireNotNull(icon?.loadDrawable(context)).toBitmap(128, 128)
+            }
+
+            val square = bitmaps.getValue("fit-square@example.test")
+            assertEquals(Color.BLUE, square.getPixel(64, 64))
+            assertEquals(Color.GREEN, square.getPixel(64, 3))
+            assertEquals(Color.GREEN, square.getPixel(64, 124))
+            assertEquals(Color.GREEN, square.getPixel(3, 64))
+            assertEquals(Color.GREEN, square.getPixel(124, 64))
+
+            val landscape = bitmaps.getValue("fit-landscape@example.test")
+            assertEquals(Color.BLUE, landscape.getPixel(64, 64))
+            assertEquals(Color.RED, landscape.getPixel(3, 64))
+            assertEquals(Color.RED, landscape.getPixel(124, 64))
+
+            val portrait = bitmaps.getValue("fit-portrait@example.test")
+            assertEquals(Color.BLUE, portrait.getPixel(64, 64))
+            assertEquals(Color.RED, portrait.getPixel(64, 3))
+            assertEquals(Color.RED, portrait.getPixel(64, 124))
+        } finally {
+            ShortcutManagerCompat.removeDynamicShortcuts(context, contacts.keys.map(::shortcutId))
+            systemManager.cancelAll()
+        }
+    }
+
     private fun awaitNotification(
         id: Int,
         matches: (android.app.Notification) -> Boolean,
@@ -777,11 +857,14 @@ class NotificationConfigurationInstrumentedTest {
         messageText = messageText,
     )
 
-    private fun profilePictureDataUri(): String {
+    private fun profilePictureDataUri(): String =
+        encodePngDataUri(8, 8) { canvas -> canvas.drawColor(Color.MAGENTA) }
+
+    private fun encodePngDataUri(width: Int, height: Int, draw: (Canvas) -> Unit): String {
         val bytes = ByteArrayOutputStream().use { output ->
-            val bitmap = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888)
+            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
             try {
-                bitmap.eraseColor(Color.MAGENTA)
+                draw(Canvas(bitmap))
                 assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output))
                 output.toByteArray()
             } finally {
