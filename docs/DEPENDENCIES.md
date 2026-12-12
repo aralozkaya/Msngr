@@ -46,7 +46,8 @@ submodule; build with Android NDK 28.2.13676358 to rebuild or replace the shared
 Normal Android builds use the committed self-hosted JS/WASM runtime and need neither
 Rust nor Node.js. The 0.8.0 build applies `third_party/patches/ruffle-security.patch`
 in a separate production checkout. It pins the URL crate to 2.5.9 and tests origin
-handling for nested blob URLs.
+handling for nested blob URLs. The patched lockfile selects `serde_json` 1.0.157
+to address RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659.
 
 `third_party/ruffle-runtime.json` records every bundled file's SHA-256, the source
 commit, and hashes of the dependency inventory and source-build manifest. The latter
