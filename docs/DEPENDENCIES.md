@@ -152,8 +152,11 @@ results from GitHub Actions on the PR's current commit. Missing, pending, failed
 results do not qualify. GitHub enforces the same two checks in the live branch ruleset,
 alongside the existing CodeQL, review, conversation-resolution, and up-to-date-branch rules.
 
-The automation runs trusted default-branch code and reads PR metadata through GitHub's API;
-it never executes PR code with its merge token. File allowlists restrict it to dependency
+After either CI workflow succeeds, `workflow_run` starts the merge job only for bot runs
+on dependency branches in this repository. The job checks both results again for the
+PR's current commit. GitHub's default restriction on `pull_request_target` can stay enabled.
+The job runs only trusted default-branch code and reads PR metadata through GitHub's API.
+It never executes PR code or downloads PR artifacts. File allowlists restrict it to dependency
 declarations, Gradle wrapper/lockfiles, Actions versions, the libsiren gitlink, and Ruffle's
 source/runtime files. Forks, drafts, contributor-authored PRs, application code changes,
 and submodule URL changes require manual handling. The final merge request is bound to the
