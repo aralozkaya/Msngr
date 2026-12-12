@@ -8,6 +8,7 @@ import android.os.SystemClock
 import android.text.Editable
 import android.text.InputFilter
 import android.text.InputType
+import android.text.NoCopySpan
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.TextPaint
@@ -20,6 +21,7 @@ import android.text.style.ReplacementSpan
 import android.text.style.StrikethroughSpan
 import android.text.style.StyleSpan
 import android.text.style.UnderlineSpan
+import android.text.style.UpdateAppearance
 import android.util.TypedValue
 import android.view.GestureDetector
 import android.view.Gravity
@@ -991,8 +993,15 @@ internal class MsnEditText(context: Context) : EditText(context) {
         onValueChanged(editable.toString())
     }
 
+    private val animationRedraw = object : UpdateAppearance, NoCopySpan {}
     private val animationTicker = Runnable {
-        invalidate()
+        // invalidate() alone reuses EditText's cached text display list. Reapply an
+        // appearance-only span to redraw the frames without remeasuring the text.
+        text?.let { editable ->
+            if (editable.isNotEmpty()) {
+                editable.setSpan(animationRedraw, 0, editable.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+        }
         scheduleAnimationTick()
     }
 
@@ -1008,6 +1017,7 @@ internal class MsnEditText(context: Context) : EditText(context) {
 
     private fun renderEmoticons() {
         val editable = text ?: return
+        editable.removeSpan(animationRedraw)
         editable.getSpans(0, editable.length, MsnGlyphSpan::class.java).forEach(editable::removeSpan)
         messengerPlusSpans.forEach(editable::removeSpan)
         messengerPlusSpans.clear()
