@@ -46,7 +46,10 @@ submodule; build with Android NDK 28.2.13676358 to rebuild or replace the shared
 Normal Android builds use the committed self-hosted JS/WASM runtime and need neither
 Rust nor Node.js. The 0.8.0 build applies `third_party/patches/ruffle-security.patch`
 in a separate production checkout. It pins the URL crate to 2.5.9 and tests origin
-handling for nested blob URLs.
+handling for nested blob URLs. The patched lockfile selects `serde_json` 1.0.157
+to address RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659.
+The patch also removes the legacy YouTube fallback that copied a movie parameter
+into an HTML object's `data` attribute. Msngr disables polyfills and loads winks directly.
 
 `third_party/ruffle-runtime.json` records every bundled file's SHA-256, the source
 commit, and hashes of the dependency inventory and source-build manifest. The latter
@@ -151,8 +154,11 @@ results from GitHub Actions on the PR's current commit. Missing, pending, failed
 results do not qualify. GitHub enforces the same two checks in the live branch ruleset,
 alongside the existing CodeQL, review, conversation-resolution, and up-to-date-branch rules.
 
-The automation runs trusted default-branch code and reads PR metadata through GitHub's API;
-it never executes PR code with its merge token. File allowlists restrict it to dependency
+After either CI workflow succeeds, `workflow_run` starts the merge job only for bot runs
+on dependency branches in this repository. The job checks both results again for the
+PR's current commit. GitHub's default restriction on `pull_request_target` can stay enabled.
+The job runs only trusted default-branch code and reads PR metadata through GitHub's API.
+It never executes PR code or downloads PR artifacts. File allowlists restrict it to dependency
 declarations, Gradle wrapper/lockfiles, Actions versions, the libsiren gitlink, and Ruffle's
 source/runtime files. Forks, drafts, contributor-authored PRs, application code changes,
 and submodule URL changes require manual handling. The final merge request is bound to the

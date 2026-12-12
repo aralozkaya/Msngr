@@ -12,8 +12,8 @@
     "jpegxr"
   ],
   "inputs": {
-    "third_party/patches/ruffle-security.patch": "1b8d0d510e4e94975eef12203483a4ef2b300185ff442590903a0af3f2f58c0a",
-    "third_party/ruffle-build/Cargo.lock": "d719a83b8e63e249c965920a76bc46bb8226e2e1a26dc1db51611f1181bbe466",
+    "third_party/patches/ruffle-security.patch": "a303a5e0a4669d96762b2ecde8ae742e0173606512dec7f53e561f68015599ec",
+    "third_party/ruffle-build/Cargo.lock": "765e7eece96497a413c7aef0f8a2aacbf5ce06a83bebca006be982cbc38f5419",
     "third_party/ruffle-build/version-seal.json": "35f582af67d794f68a4c3e72d820357b88a50f74eb9050393c1cd7f7b8c2d386"
   }
 }

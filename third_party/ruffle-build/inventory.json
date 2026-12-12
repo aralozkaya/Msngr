@@ -1469,7 +1469,7 @@
         {
           "package": {
             "name": "serde_json",
-            "version": "1.0.154",
+            "version": "1.0.157",
             "ecosystem": "crates.io"
           }
         },

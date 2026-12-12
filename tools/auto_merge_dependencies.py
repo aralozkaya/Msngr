@@ -1,4 +1,4 @@
-"""Queue trusted dependency PRs for squash merge after their exact-head checks pass.
+"""Queue trusted dependency PRs for squash merge after checks pass on the current commit.
 
 Runs from the default branch in a privileged workflow. Never checks out or executes
 pull-request code. GitHub continues to enforce reviews, CodeQL, and branch rules.
@@ -114,14 +114,10 @@ def process_pr(client, number, *, expected_head=None, dry_run=False):
 
 
 def candidates(client, event):
-    if "pull_request" in event:
-        if (event.get("sender", {}).get("login") not in BOTS or
-                event["sender"]["login"] != event["pull_request"]["user"]["login"]):
-            return []
-        return [(event["pull_request"]["number"], event["pull_request"]["head"]["sha"])]
     run = event.get("workflow_run", {})
     if (run.get("conclusion") != "success" or run.get("actor", {}).get("login") not in BOTS or
-            (run.get("head_repository") or {}).get("full_name") != client.repository):
+            (run.get("head_repository") or {}).get("full_name") != client.repository or
+            not run.get("head_sha")):
         return []
     branch = run.get("head_branch", "")
     if branch != "codex/update-ruffle" and not branch.startswith("dependabot/"):

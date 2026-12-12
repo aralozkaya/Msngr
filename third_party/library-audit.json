@@ -1,6 +1,6 @@
 {
   "ruffleSourceCommit": "cd4cb8f45f144d5a9209f496ee09b60ad136b5b3",
-  "ruffleInventorySha256": "18710f5f63920293478f6399e1c8ac9acaa233c7a0329c2dfca5c6f0cbfc5b0d",
+  "ruffleInventorySha256": "4d0f04ce1e92ebc0f86f0fa2fc185f3b5cdfaaa83eab06905f8ba03c746703f4",
   "libsirenCommit": "c7724c03d4a6daf4d6dff9e917c14ce5071dce66",
   "libsirenPatchSha256": "6fef2668cc0d8f7f3ad56d8c7f6c6c23f0d7c8dfe97f7ce27d7bed9475c4632c",
   "inputs": {
@@ -4559,7 +4559,7 @@
       ]
     },
     {
-      "name": "serde_json 1.0.154",
+      "name": "serde_json 1.0.157",
       "license": "MIT OR Apache-2.0",
       "source": "https://github.com/serde-rs/json",
       "notices": [
@@ -5659,8 +5659,8 @@
     }
   ],
   "files": {
-    "index.html": "1a2f549022faa27a6f6898ff7dc3241e7219d17d5fa9a962897f54cee0c2a959",
+    "index.html": "5c0b392e2c182c09f723bb060f7999492c780589b7d26320626f909b3fbda3f1",
     "library-sources.zip": "d2129bf5bde3bcdfd99b59c6f9c24bf239fe020004ae91426d6a2157ea08f9d1",
-    "THIRD_PARTY_NOTICES.txt": "8a20ab14120e064a848eb12d8ddd79e68a864b569649b19e92c162a2c0eac739"
+    "THIRD_PARTY_NOTICES.txt": "79bd9727c0f5c39fc9da9a69d98c97219dec9836ed8d6b3985a8568eeb6aefc3"
   }
 }

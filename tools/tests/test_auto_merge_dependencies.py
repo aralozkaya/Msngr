@@ -122,26 +122,34 @@ class AutomaticDependencyMergeTest(unittest.TestCase):
         self.assertFalse(client.merge_calls)
 
     def test_untrusted_or_unsuccessful_workflow_runs_are_ignored(self):
-        for actor, conclusion in (("contributor", "success"), ("dependabot[bot]", "failure")):
-            event = {"workflow_run": {"actor": {"login": actor}, "conclusion": conclusion,
-                "head_repository": {"full_name": REPOSITORY}, "head_branch": "dependabot/gradle/library"}}
-            self.assertEqual(policy.candidates(FakeGitHub(), event), [])
+        run = {"actor": {"login": "dependabot[bot]"}, "conclusion": "success",
+               "head_repository": {"full_name": REPOSITORY}, "head_branch": "dependabot/gradle/library",
+               "head_sha": COMMIT}
+        for change in ({"actor": {"login": "contributor"}}, {"conclusion": "failure"},
+                       {"head_repository": {"full_name": "someone/fork"}}, {"head_repository": None},
+                       {"head_branch": "main"}, {"head_sha": ""}):
+            with self.subTest(change=change):
+                self.assertEqual(policy.candidates(FakeGitHub(), {"workflow_run": run | change}), [])
 
-    def test_human_changes_to_bot_prs_are_not_automatically_armed(self):
-        event = {"sender": {"login": "contributor"}, "pull_request": pull()}
-        self.assertEqual(policy.candidates(FakeGitHub(), event), [])
+    def test_direct_pull_request_events_are_ignored_even_for_bots(self):
+        for sender in ("contributor", "dependabot[bot]"):
+            event = {"sender": {"login": sender}, "pull_request": pull()}
+            self.assertEqual(policy.candidates(FakeGitHub(), event), [])
 
     def test_successful_bot_workflow_matches_pr_by_branch_and_commit(self):
         class CandidateGitHub(FakeGitHub):
             def api(self, path):
                 self.asserted_path = path
                 return [{"number": 5}]
-        client = CandidateGitHub()
-        event = {"workflow_run": {"actor": {"login": "github-actions[bot]"},
-            "conclusion": "success", "head_repository": {"full_name": REPOSITORY},
-            "head_branch": "codex/update-ruffle", "head_sha": COMMIT}}
-        self.assertEqual(policy.candidates(client, event), [(5, COMMIT)])
-        self.assertIn("codex%2Fupdate-ruffle", client.asserted_path)
+        for actor, branch in (("github-actions[bot]", "codex/update-ruffle"),
+                              ("dependabot[bot]", "dependabot/gradle/library-2.0")):
+            with self.subTest(actor=actor):
+                client = CandidateGitHub()
+                event = {"workflow_run": {"actor": {"login": actor},
+                    "conclusion": "success", "head_repository": {"full_name": REPOSITORY},
+                    "head_branch": branch, "head_sha": COMMIT}}
+                self.assertEqual(policy.candidates(client, event), [(5, COMMIT)])
+                self.assertIn("head=owner%3A" + branch.replace("/", "%2F"), client.asserted_path)
 
 
 if __name__ == "__main__":
