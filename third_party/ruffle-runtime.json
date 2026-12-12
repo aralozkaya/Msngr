@@ -1,12 +1,12 @@
 {
   "version": "0.8.0",
   "sourceCommit": "cd4cb8f45f144d5a9209f496ee09b60ad136b5b3",
-  "sourceBuild": "c101555627fc82af7416d78b3880cd4c5953e4916a053bfa7238390b93c6a007",
+  "sourceBuild": "8385a3bd4f8bcc6b2e70f854a1a7dcc227fa43e7e51de5851660adadcd29c82b",
   "dependencyInventory": "4d0f04ce1e92ebc0f86f0fa2fc185f3b5cdfaaa83eab06905f8ba03c746703f4",
   "files": {
     "LICENSE_APACHE": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
     "LICENSE_MIT": "4de9338a7879c68e911742a7d691f0797ff1ef8d8a6fb978b0c711e258fe959c",
-    "ruffle.js": "def3aea907647cc393196577aa41ee31cced3b6bce071f354de66acc7236d360",
+    "ruffle.js": "2156cead2ca19c8d63de97720037e5cb1d711ba0bac9a52b392e93c8d9fb7557",
     "ruffle_web-wasm_mvp_bg.VNHTU4J3.wasm": "aae30135107e981d3a05397d9eff1195b3945f4ff75e849a4e3f18560f8893a4",
     "ruffle_web_bg.KYDWEHHC.wasm": "4df9e8e7d46379ecb2d7d7dc02e3fe0a73b47499a80a523efe00237f8bd3c116"
   }

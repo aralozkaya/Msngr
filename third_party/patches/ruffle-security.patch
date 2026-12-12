@@ -79,3 +79,26 @@ index c96f442..ec79f51 100644
 +        assert!(matches!(parsed.origin(), Origin::Opaque(_)));
 +    }
 +}
+diff --git a/web/packages/core/src/internal/player/ruffle-object-element.ts b/web/packages/core/src/internal/player/ruffle-object-element.ts
+index c5d0a36..8116f74 100644
+--- a/web/packages/core/src/internal/player/ruffle-object-element.ts
++++ b/web/packages/core/src/internal/player/ruffle-object-element.ts
+@@ -193,17 +193,7 @@ export class RuffleObjectElement extends RufflePlayerElement {
+         } else if (params && params["movie"]) {
+             // Don't polyfill when the file is a YouTube Flash source.
+             if (isYoutubeFlashSource(params["movie"])) {
+-                // Workaround YouTube mixed content; this isn't what browsers do automatically, but while we're here, we may as well.
+-                const movieElem = elem.querySelector("param[name='movie']");
+-                if (movieElem) {
+-                    workaroundYoutubeMixedContent(movieElem, "value");
+-                    // The data attribute needs to be set for the re-fetch to happen.
+-                    // It also needs to be set on Firefox for the YouTube object rewrite to work, regardless of mixed content.
+-                    const movieSrc = movieElem.getAttribute("value");
+-                    if (movieSrc) {
+-                        elem.setAttribute("data", movieSrc);
+-                    }
+-                }
++                // Msngr loads winks directly. Leave legacy movie parameters inert.
+                 return false;
+             }
+             filename = params["movie"];
