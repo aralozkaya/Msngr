@@ -631,7 +631,9 @@ internal class LiveMsnp18Client(
                 if (currentMedia == media) return@withLock
                 mediaStateVersion
             }
-            sendCurrentPersonalMessageIfMediaUnchanged(media = media, expectedEpoch = mediaEpoch)
+            if (!sendCurrentPersonalMessageIfMediaUnchanged(media = media, expectedEpoch = mediaEpoch)) {
+                throw SessionUnavailableException("Account media changed before sending.")
+            }
         }
     }
 
@@ -3293,7 +3295,7 @@ internal class LiveMsnp18Client(
         }
     }
 
-    private fun updateContactPersonalMessage(command: MsnpCommand) {
+    private suspend fun updateContactPersonalMessage(command: MsnpCommand) {
         val email = command.parameters.firstOrNull()?.normalizedIdentity().orEmpty()
         val payload = command.payload ?: return
         if (email.isEmpty()) return
@@ -3315,12 +3317,14 @@ internal class LiveMsnp18Client(
             ownPresencePicturePending = false
             if (Msnp18Protocol.hasCurrentMediaElement(payload)) {
                 val incomingMedia = Msnp18Protocol.parseCurrentMedia(payload)
-                synchronized(mediaStateLock) {
-                    currentMedia = incomingMedia
-                    mediaStateVersion++
-                }
-                signedInIdentity?.let {
-                    mutableEvents.tryEmit(MessengerEvent.OwnCurrentMediaChanged(it, incomingMedia))
+                sendMutex.withLock {
+                    synchronized(mediaStateLock) {
+                        currentMedia = incomingMedia
+                        mediaStateVersion++
+                    }
+                    signedInIdentity?.let {
+                        mutableEvents.tryEmit(MessengerEvent.OwnCurrentMediaChanged(it, incomingMedia))
+                    }
                 }
             }
             // PSM is account-wide when roaming is enabled. Retain a change from another place

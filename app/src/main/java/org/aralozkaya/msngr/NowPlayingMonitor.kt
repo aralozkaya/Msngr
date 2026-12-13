@@ -138,15 +138,18 @@ internal object NowPlayingAppDiscovery {
 
         fun record(packageName: String?, fallbackLabel: () -> CharSequence?) {
             val pkg = packageName?.trim().orEmpty()
-            if (pkg.isEmpty() || pkg.equals(context.packageName, ignoreCase = true) || pkg in discovered) return
+            val existing = discovered[pkg]
+            if (pkg.isEmpty() || pkg.equals(context.packageName, ignoreCase = true) || existing?.hasResolvedLabel == true) return
             val label = cachedAppLabel(pkg)
                 ?: fallbackLabel()?.toString()?.trim()?.takeIf(String::isNotEmpty)
-            discovered[pkg] = DiscoverableMediaApp(
-                packageName = pkg,
-                label = label ?: pkg,
-                isActiveSession = pkg in activePackages,
-                hasResolvedLabel = label != null,
-            )
+            if (existing == null || label != null) {
+                discovered[pkg] = DiscoverableMediaApp(
+                    packageName = pkg,
+                    label = label ?: pkg,
+                    isActiveSession = pkg in activePackages,
+                    hasResolvedLabel = label != null,
+                )
+            }
         }
 
         val serviceActions = listOf(

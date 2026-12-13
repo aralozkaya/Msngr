@@ -3629,7 +3629,10 @@ class LiveMsnp18ClientContractTest {
             assertFalse(client.changeCurrentMediaIfMatches(null, phoneTrackA))
             assertEquals(uuxCountBeforeDisable, notification.sent.count { it.verb == "UUX" })
             assertTrue(client.changeCurrentMediaIfMatches(null, desktopTrackC))
+            val explicitClearPayload = notification.sent.last { it.verb == "UUX" }.payload!!
             assertTrue(notification.sent.count { it.verb == "UUX" } > uuxCountBeforeDisable)
+            assertTrue(Msnp18Protocol.hasCurrentMediaElement(explicitClearPayload))
+            assertNull(Msnp18Protocol.parseCurrentMedia(explicitClearPayload))
         } finally {
             controller.close()
             repository.logout()

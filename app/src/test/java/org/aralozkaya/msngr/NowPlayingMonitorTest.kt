@@ -1104,6 +1104,111 @@ class NowPlayingMonitorTest {
         }
     }
 
+    @Test
+    fun controllerRetainsUntitledTransitionAcrossReconnectAndRejectsBufferingReplacement() = runBlocking {
+        val executor = Executors.newSingleThreadExecutor()
+        val dispatcher = executor.asCoroutineDispatcher()
+        val server = ServerPresets.resolveForProvider(ProviderOptions.ESCARGOT, ServerOverrides())
+        val account = AccountIdentity.forServer("offline-edge@example.com", server, false)
+        val trackA = MsnCurrentMedia.music("Offline Edge A", "Artist A")!!
+        val trackB = MsnCurrentMedia.music("Offline Edge B", "Artist B")!!
+        val desktopB = MsnCurrentMedia.music("Desktop Old B", "Artist D")!!
+        val client = RecordingMediaClient()
+        val repository = MessengerRepository(client)
+        val source = FakeNowPlayingSessionSource()
+        val settingsByAccount = mutableMapOf(
+            account to NowPlayingSettings(enabled = true, sourceMode = NowPlayingSourceMode.AllApps),
+        )
+        val controller = NowPlayingController(
+            readSettings = { settingsByAccount[it] ?: NowPlayingSettings() },
+            writeSettings = { acc, settings -> settingsByAccount[acc] = settings },
+            checkNotificationAccess = { true },
+            sessionSource = source,
+            debounceMillis = 30L,
+            dispatcher = dispatcher,
+        )
+        try {
+            controller.attach(repository)
+            repository.signIn(SignInRequest("offline-edge@example.com", "pw", server)).getOrThrow()
+            delay(40)
+
+            // 1. Empty reconnect after remote track clears accountMedia in UI without stale profile fallback.
+            client.events.emit(MessengerEvent.OwnCurrentMediaChanged(account, desktopB))
+            withTimeout(2_000) {
+                controller.uiState.first { it.isAccountMediaFromOtherClient && it.accountMedia == desktopB }
+            }
+            client.events.emit(MessengerEvent.ConnectionLost("Dropped remote"))
+            withTimeout(2_000) { repository.connectionIssue.first { it != null } }
+            repeat(3) { withContext(dispatcher) {} }
+            repository.reconnect().getOrThrow()
+            withTimeout(2_000) {
+                controller.uiState.first { it.accountMedia == null && !it.isAccountMediaFromOtherClient }
+            }
+
+            // 2. Track starts offline, enters untitled Transitioning before reconnect completes ->
+            // stays deferred during Transitioning and publishes once Playing resumes.
+            client.events.emit(MessengerEvent.ConnectionLost("Dropped"))
+            withTimeout(2_000) { repository.connectionIssue.first { it != null } }
+            repeat(3) { withContext(dispatcher) {} }
+
+            source.emitSessions(listOf(snapshot("com.spotify.music", trackA, sessionKey = "com.spotify.music#1")))
+            delay(30)
+            source.emitSessions(
+                listOf(
+                    MediaSessionSnapshot(
+                        packageName = "com.spotify.music",
+                        playbackCategory = MediaPlaybackCategory.Transitioning,
+                        title = null,
+                        artist = null,
+                        album = null,
+                        sessionKey = "com.spotify.music#1",
+                    ),
+                ),
+            )
+            delay(30)
+            repository.reconnect().getOrThrow()
+            delay(60)
+            assertTrue(client.mediaPublications.isEmpty())
+
+            source.emitSessions(listOf(snapshot("com.spotify.music", trackA, sessionKey = "com.spotify.music#1")))
+            withTimeout(2_000) {
+                while (client.mediaPublications.lastOrNull() != trackA) delay(10)
+            }
+
+            // 3. Stopping originating session #1 and introducing buffering session #2 with B's metadata
+            // does NOT transfer B's offline intent to #2.
+            source.emitSessions(emptyList())
+            withTimeout(2_000) {
+                while (client.mediaPublications.last() != null) delay(10)
+            }
+            val publicationsBeforeReplacement = client.mediaPublications.size
+            client.events.emit(MessengerEvent.ConnectionLost("Dropped again"))
+            withTimeout(2_000) { repository.connectionIssue.first { it != null } }
+            repeat(3) { withContext(dispatcher) {} }
+
+            source.emitSessions(listOf(snapshot("com.spotify.music", trackB, sessionKey = "com.spotify.music#1")))
+            delay(30)
+            source.emitSessions(
+                listOf(
+                    snapshot(
+                        packageName = "com.spotify.music",
+                        media = trackB,
+                        category = MediaPlaybackCategory.Transitioning,
+                        sessionKey = "com.spotify.music#2",
+                    ),
+                ),
+            )
+            delay(30)
+            repository.reconnect().getOrThrow()
+            delay(80)
+            assertEquals(publicationsBeforeReplacement, client.mediaPublications.size)
+        } finally {
+            controller.close()
+            repository.logout()
+            executor.shutdownNow()
+        }
+    }
+
     private fun snapshot(
         packageName: String,
         media: CurrentMedia,

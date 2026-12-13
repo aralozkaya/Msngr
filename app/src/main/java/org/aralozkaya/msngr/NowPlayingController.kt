@@ -188,6 +188,7 @@ internal class NowPlayingController internal constructor(
     )
 
     private var ownership: MediaOwnership = MediaOwnership.None
+    private var hasObservedAccountMedia: Boolean = false
     private var latestObservedAccountMedia: CurrentMedia? = null
     private var lastProcessedObservedSequence: Long = 0L
     private val pendingLocalEchoes = ArrayDeque<PendingLocalEcho>()
@@ -310,6 +311,7 @@ internal class NowPlayingController internal constructor(
         pendingLocalEchoes.clear()
         lastPublishedKey = null
         ownership = MediaOwnership.None
+        hasObservedAccountMedia = false
         latestObservedAccountMedia = null
         lastProcessedObservedSequence = 0L
         pendingOfflineMediaKey = null
@@ -324,6 +326,7 @@ internal class NowPlayingController internal constructor(
     ) {
         activeAccount = account
         ownership = MediaOwnership.None
+        hasObservedAccountMedia = false
         latestObservedAccountMedia = null
         lastProcessedObservedSequence = repository?.currentObservedMediaSequence ?: 0L
         pendingLocalEchoes.clear()
@@ -335,6 +338,7 @@ internal class NowPlayingController internal constructor(
         val initialObserved = repository?.observedAccountMedia?.value
         if (account != null && initialObserved != null && initialObserved.account == account) {
             lastProcessedObservedSequence = initialObserved.sequence
+            hasObservedAccountMedia = true
             latestObservedAccountMedia = initialObserved.media
             if (initialObserved.media != null) {
                 ownership = MediaOwnership.RemoteOwned(initialObserved.media)
@@ -368,6 +372,7 @@ internal class NowPlayingController internal constructor(
         if (observed.sequence <= lastProcessedObservedSequence) return
 
         lastProcessedObservedSequence = observed.sequence
+        hasObservedAccountMedia = true
         latestObservedAccountMedia = observed.media
         val key = publishKeyFor(observed.media)
         val expectedEcho = pendingLocalEchoes.firstOrNull()
@@ -570,17 +575,18 @@ internal class NowPlayingController internal constructor(
                 val winningKey = winningSession?.media?.let(::publishKeyFor)
                 val ownedKey = (ownership as? MediaOwnership.Owned)?.media?.let(::publishKeyFor)
                 val keepUntitledTransition = winningKey == null &&
-                    pendingOfflineSessionKey != null &&
-                    eligibleSessions.any {
-                        it.sessionKey == pendingOfflineSessionKey &&
-                            it.playbackCategory == MediaPlaybackCategory.Transitioning
-                    }
+                    shouldKeepUntitledOfflineTransition(eligibleSessions)
                 when {
                     winningKey != null && (freshPlaybackEvent || (ownedKey != null && ownedKey == winningKey)) -> {
                         pendingOfflineMediaKey = winningKey
                         pendingOfflineSessionKey = winningSession.snapshot.sessionKey
                     }
-                    winningKey != null && pendingOfflineMediaKey == winningKey -> {
+                    winningKey != null &&
+                        pendingOfflineMediaKey == winningKey &&
+                        (
+                            winningSession.snapshot.sessionKey == pendingOfflineSessionKey ||
+                                winningSession.snapshot.playbackCategory == MediaPlaybackCategory.Playing
+                        ) -> {
                         pendingOfflineSessionKey = winningSession.snapshot.sessionKey
                     }
                     keepUntitledTransition -> Unit
@@ -641,8 +647,10 @@ internal class NowPlayingController internal constructor(
                             cancelPendingPublish()
                         }
                     } else {
-                        pendingOfflineMediaKey = null
-                        pendingOfflineSessionKey = null
+                        if (!shouldKeepUntitledOfflineTransition(eligibleSessions) || latestObservedAccountMedia != null) {
+                            pendingOfflineMediaKey = null
+                            pendingOfflineSessionKey = null
+                        }
                         cancelPendingPublish()
                     }
                 }
@@ -686,12 +694,20 @@ internal class NowPlayingController internal constructor(
         }
     }
 
+    private fun shouldKeepUntitledOfflineTransition(eligibleSessions: List<MediaSessionSnapshot>): Boolean =
+        pendingOfflineMediaKey != null &&
+            pendingOfflineSessionKey != null &&
+            eligibleSessions.any {
+                it.sessionKey == pendingOfflineSessionKey &&
+                    it.playbackCategory == MediaPlaybackCategory.Transitioning
+            }
+
     private fun accountMediaForUi(repo: MessengerRepository?): CurrentMedia? =
         when (val own = ownership) {
             is MediaOwnership.Owned -> own.media
             is MediaOwnership.RemoteOwned -> own.media
             is MediaOwnership.Ambiguous -> own.media
-            MediaOwnership.None -> latestObservedAccountMedia ?: repo?.profile?.value?.currentMedia
+            MediaOwnership.None -> if (hasObservedAccountMedia) latestObservedAccountMedia else repo?.profile?.value?.currentMedia
         }
 
     private fun isOtherClientAccountMedia(accountMedia: CurrentMedia?): Boolean =
@@ -751,6 +767,7 @@ internal class NowPlayingController internal constructor(
                             lastProcessedObservedSequence == capturedSeq
                         ) {
                             lastPublishedKey = key
+                            hasObservedAccountMedia = true
                             latestObservedAccountMedia = media
                             pendingOfflineMediaKey = null
                             pendingOfflineSessionKey = null
