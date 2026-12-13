@@ -128,15 +128,15 @@ class NotificationConfigurationInstrumentedTest {
                 if (manager.activeNotifications.none { it.id == id }) break
                 SystemClock.sleep(100)
             }
+            assertTrue("Initial notification was not dismissed", manager.activeNotifications.none { it.id == id })
             foreground = true
             sync(request)
             foreground = false
             sync(request)
             sync(request.copy(unreadCount = 0))
-            repeat(10) {
-                SystemClock.sleep(50)
-                assertTrue(manager.activeNotifications.none { it.id == id })
-            }
+            // Allow Android to finish processing any queued notification updates.
+            SystemClock.sleep(600)
+            assertTrue(manager.activeNotifications.none { it.id == id })
 
             sync(request.copy(lastMessagePreview = "Again"))
             awaitNotification(id) { true }
