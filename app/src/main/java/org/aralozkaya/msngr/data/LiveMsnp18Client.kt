@@ -631,13 +631,7 @@ internal class LiveMsnp18Client(
                 if (currentMedia == media) return@withLock
                 mediaStateVersion
             }
-            sendCurrentPersonalMessage(mediaOverride = media)
-            synchronized(mediaStateLock) {
-                if (mediaStateVersion == mediaEpoch) {
-                    currentMedia = media
-                    mediaStateVersion++
-                }
-            }
+            sendCurrentPersonalMessageIfMediaUnchanged(media = media, expectedEpoch = mediaEpoch)
         }
     }
 
@@ -654,16 +648,8 @@ internal class LiveMsnp18Client(
                 changed = currentMedia != media
                 mediaStateVersion
             }
-            if (changed) {
-                sendCurrentPersonalMessage(mediaOverride = media)
-                synchronized(mediaStateLock) {
-                    if (mediaStateVersion == mediaEpoch) {
-                        currentMedia = media
-                        mediaStateVersion++
-                    }
-                }
-            }
-            true
+            if (!changed) return@withLock true
+            sendCurrentPersonalMessageIfMediaUnchanged(media = media, expectedEpoch = mediaEpoch)
         }
     }
 
@@ -1114,17 +1100,56 @@ internal class LiveMsnp18Client(
         Presence.Offline -> null
     }
 
-    private suspend fun sendCurrentPersonalMessage(
-        mediaOverride: CurrentMedia? = synchronized(mediaStateLock) { currentMedia },
-    ) {
-        send(
-            Msnp18Protocol.personalMessage(
-                transactionId = nextTransactionId(),
-                statusMessage = currentPersonalMessage,
-                machineGuid = machineGuid,
-                currentMedia = mediaOverride,
-            ),
-        )
+    private suspend fun sendCurrentPersonalMessage() {
+        try {
+            sendMutex.withLock {
+                if (signedInEmail.isEmpty()) return@withLock
+                val activeMedia = synchronized(mediaStateLock) { currentMedia }
+                transport.send(
+                    Msnp18Protocol.personalMessage(
+                        transactionId = nextTransactionId(),
+                        statusMessage = currentPersonalMessage,
+                        machineGuid = machineGuid,
+                        currentMedia = activeMedia,
+                    ),
+                )
+            }
+        } catch (error: Exception) {
+            reportConnectionLoss(error)
+            throw error
+        }
+    }
+
+    private suspend fun sendCurrentPersonalMessageIfMediaUnchanged(
+        media: CurrentMedia?,
+        expectedEpoch: Long,
+    ): Boolean {
+        try {
+            return sendMutex.withLock {
+                val shouldSend = synchronized(mediaStateLock) {
+                    signedInEmail.isNotEmpty() && mediaStateVersion == expectedEpoch
+                }
+                if (!shouldSend) return@withLock false
+                transport.send(
+                    Msnp18Protocol.personalMessage(
+                        transactionId = nextTransactionId(),
+                        statusMessage = currentPersonalMessage,
+                        machineGuid = machineGuid,
+                        currentMedia = media,
+                    ),
+                )
+                synchronized(mediaStateLock) {
+                    if (mediaStateVersion == expectedEpoch) {
+                        currentMedia = media
+                        mediaStateVersion++
+                    }
+                }
+                true
+            }
+        } catch (error: Exception) {
+            reportConnectionLoss(error)
+            throw error
+        }
     }
 
     override suspend fun sendMessage(

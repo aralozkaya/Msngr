@@ -249,10 +249,16 @@ data class PortalState(
     val whatsNewError: String? = null,
 )
 
+enum class ObservedMediaSource {
+    LiveEvent,
+    SignInSnapshot,
+}
+
 data class ObservedAccountMedia(
     val sequence: Long,
     val account: AccountIdentity,
     val media: CurrentMedia?,
+    val source: ObservedMediaSource = ObservedMediaSource.LiveEvent,
 )
 
 class MessengerRepository(
@@ -688,8 +694,6 @@ class MessengerRepository(
                     historyStore.selectAccount(account.storageId)
                     historyStore.merge(client.messages.value)
                     if (activateRemembered?.invoke() == false) throw SessionUnavailableException("The selected account has changed.")
-                    lastSignInRequest = request
-                    mutableRequestAccount.value = account.storageId
                     pruneResolvedMessageRequests(client.contacts.value)
                     val existingObserved = mutableObservedAccountMedia.value
                     if (existingObserved != null &&
@@ -697,24 +701,18 @@ class MessengerRepository(
                         existingObserved.sequence > observedSeqBeforeSignIn
                     ) {
                         committedProfile = profile.copy(currentMedia = existingObserved.media)
-                        mutableProfile.value = committedProfile
                     } else {
                         committedProfile = profile
-                        mutableProfile.value = committedProfile
-                        val shouldUpdateObservation =
-                            existingObserved?.account != account ||
-                                existingObserved.media != profile.currentMedia
-                        if (shouldUpdateObservation &&
-                            (profile.currentMedia != null ||
-                                (existingObserved?.account == account && existingObserved.media != null))
-                        ) {
-                            mutableObservedAccountMedia.value = ObservedAccountMedia(
-                                sequence = observedMediaSequence.incrementAndGet(),
-                                account = account,
-                                media = profile.currentMedia,
-                            )
-                        }
+                        mutableObservedAccountMedia.value = ObservedAccountMedia(
+                            sequence = observedMediaSequence.incrementAndGet(),
+                            account = account,
+                            media = profile.currentMedia,
+                            source = ObservedMediaSource.SignInSnapshot,
+                        )
                     }
+                    lastSignInRequest = request
+                    mutableRequestAccount.value = account.storageId
+                    mutableProfile.value = committedProfile
                     mutableConnectionIssue.value = null
                     val buffered = pendingMessageRequestEvents.filter { it.generation == generation }
                     pendingMessageRequestEvents.clear()

@@ -3624,6 +3624,12 @@ class LiveMsnp18ClientContractTest {
             }
             delay(80)
             assertEquals(uuxCountBeforeDisable, notification.sent.count { it.verb == "UUX" })
+
+            // LiveMsnp18Client.changeCurrentMediaIfMatches rejects mismatched expectation without sending UUX.
+            assertFalse(client.changeCurrentMediaIfMatches(null, phoneTrackA))
+            assertEquals(uuxCountBeforeDisable, notification.sent.count { it.verb == "UUX" })
+            assertTrue(client.changeCurrentMediaIfMatches(null, desktopTrackC))
+            assertTrue(notification.sent.count { it.verb == "UUX" } > uuxCountBeforeDisable)
         } finally {
             controller.close()
             repository.logout()

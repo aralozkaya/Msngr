@@ -131,28 +131,22 @@ internal object NowPlayingAppDiscovery {
     ): List<DiscoverableMediaApp> {
         val pm = context.packageManager
         val discovered = linkedMapOf<String, DiscoverableMediaApp>()
+        val labelCache = HashMap<String, String?>()
 
-        fun record(packageName: String?, resolvedLabel: CharSequence?) {
+        fun cachedAppLabel(pkg: String): String? =
+            if (pkg in labelCache) labelCache[pkg] else resolveLabel(pm, pkg).also { labelCache[pkg] = it }
+
+        fun record(packageName: String?, fallbackLabel: () -> CharSequence?) {
             val pkg = packageName?.trim().orEmpty()
-            if (pkg.isEmpty() || pkg.equals(context.packageName, ignoreCase = true)) return
-            val label = resolveLabel(pm, pkg)
-                ?: resolvedLabel?.toString()?.trim()?.takeIf(String::isNotEmpty)
-            val existing = discovered[pkg]
-            if (existing == null) {
-                discovered[pkg] = DiscoverableMediaApp(
-                    packageName = pkg,
-                    label = label ?: pkg,
-                    isActiveSession = pkg in activePackages,
-                    hasResolvedLabel = label != null,
-                )
-            } else {
-                val updatedLabel = if (existing.label == existing.packageName && label != null) label else existing.label
-                discovered[pkg] = existing.copy(
-                    label = updatedLabel,
-                    hasResolvedLabel = existing.hasResolvedLabel || label != null,
-                    isActiveSession = existing.isActiveSession || pkg in activePackages,
-                )
-            }
+            if (pkg.isEmpty() || pkg.equals(context.packageName, ignoreCase = true) || pkg in discovered) return
+            val label = cachedAppLabel(pkg)
+                ?: fallbackLabel()?.toString()?.trim()?.takeIf(String::isNotEmpty)
+            discovered[pkg] = DiscoverableMediaApp(
+                packageName = pkg,
+                label = label ?: pkg,
+                isActiveSession = pkg in activePackages,
+                hasResolvedLabel = label != null,
+            )
         }
 
         val serviceActions = listOf(
@@ -163,13 +157,13 @@ internal object NowPlayingAppDiscovery {
         serviceActions.forEach { action ->
             queryServices(pm, Intent(action)).forEach { info ->
                 val svc = info.serviceInfo
-                record(svc?.packageName, info.loadLabel(pm))
+                record(svc?.packageName) { info.loadLabel(pm) }
             }
         }
 
         queryReceivers(pm, Intent(Intent.ACTION_MEDIA_BUTTON)).forEach { info ->
             val receiver = info.activityInfo
-            record(receiver?.packageName, info.loadLabel(pm))
+            record(receiver?.packageName) { info.loadLabel(pm) }
         }
 
         val activityIntents = listOf(
@@ -180,7 +174,7 @@ internal object NowPlayingAppDiscovery {
         activityIntents.forEach { intent ->
             queryActivities(pm, intent).forEach { info ->
                 val act = info.activityInfo
-                record(act?.packageName, info.loadLabel(pm))
+                record(act?.packageName) { info.loadLabel(pm) }
             }
         }
 
@@ -191,7 +185,7 @@ internal object NowPlayingAppDiscovery {
             if (pkg.isEmpty() || pkg.equals(context.packageName, ignoreCase = true) || pkg in discovered) {
                 return@mapNotNull null
             }
-            val appLabel = resolveLabel(pm, pkg)
+            val appLabel = cachedAppLabel(pkg)
             DiscoverableMediaApp(
                 packageName = pkg,
                 label = appLabel ?: pkg,

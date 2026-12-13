@@ -891,7 +891,16 @@ class NowPlayingMonitorTest {
             assertNull(reconnectRepo.profile.value.currentMedia)
             assertNull(reconnectRepo.observedAccountMedia.value?.media)
 
-            // Guarded clear is rejected if observation sequence changed before updateCurrentMedia runs.
+            // setLocalProfile with currentMedia = null (as profile restoration passes) preserves a live clear.
+            reconnectRepo.setLocalProfile(
+                UserProfileSnapshot("reconn", "reconn@example.com", Presence.Online, currentMedia = null),
+                account = account,
+            )
+            assertNull(reconnectRepo.profile.value.currentMedia)
+
+            // Guarded clear is rejected if observation sequence changed before updateCurrentMedia runs,
+            // even when the client's currentServerMedia matches expectedPreviousMedia.
+            reconnectingClient.currentServerMedia = trackB
             val seqBefore = reconnectRepo.currentObservedMediaSequence
             reconnectingClient.events.emit(MessengerEvent.OwnCurrentMediaChanged(account, trackA))
             withTimeout(2_000) {
@@ -907,6 +916,13 @@ class NowPlayingMonitorTest {
             )
             assertTrue(rejected.isFailure)
             assertEquals(countBefore, reconnectingClient.mediaPublications.size)
+
+            // setLocalProfile with currentMedia = null also preserves a live active track (trackA).
+            reconnectRepo.setLocalProfile(
+                UserProfileSnapshot("reconn", "reconn@example.com", Presence.Online, currentMedia = null),
+                account = account,
+            )
+            assertEquals(trackA, reconnectRepo.profile.value.currentMedia)
 
             // Reconnect returning empty currentMedia without a live observation clears stale non-null observation.
             val emptyReconnectGate = CompletableDeferred<Unit>()
@@ -1034,6 +1050,53 @@ class NowPlayingMonitorTest {
             assertEquals(publicationsBeforeSecondDisconnect, client.mediaPublications.size)
             assertEquals(trackB, controller.uiState.value.accountMedia)
             assertTrue(controller.uiState.value.isAccountMediaFromOtherClient)
+
+            // Disconnect while RemoteOwned(B), start A offline, pass through untitled buffering,
+            // then empty reconnect snapshot -> A publishes on reconnect.
+            client.events.emit(MessengerEvent.ConnectionLost("Dropped third"))
+            withTimeout(2_000) { repository.connectionIssue.first { it != null } }
+            repeat(3) { withContext(dispatcher) {} }
+
+            val trackC = MsnCurrentMedia.music("Offline Start C", "Artist C")!!
+            source.emitSessions(listOf(snapshot("com.spotify.music", trackC)))
+            delay(30)
+            source.emitSessions(
+                listOf(
+                    MediaSessionSnapshot(
+                        packageName = "com.spotify.music",
+                        playbackCategory = MediaPlaybackCategory.Transitioning,
+                        title = null,
+                        artist = null,
+                        album = null,
+                        sessionKey = "com.spotify.music#1",
+                    ),
+                ),
+            )
+            delay(30)
+            source.emitSessions(listOf(snapshot("com.spotify.music", trackC)))
+            delay(30)
+            reconnectProfileMedia = null
+            repository.reconnect().getOrThrow()
+            withTimeout(2_000) {
+                while (client.mediaPublications.lastOrNull() != trackC) delay(10)
+            }
+
+            // Phone owns C without echo, disconnects, pauses offline, and reconnects empty ->
+            // ownership invalidates to None without sending a rejected clear.
+            client.events.emit(MessengerEvent.ConnectionLost("Dropped fourth"))
+            withTimeout(2_000) { repository.connectionIssue.first { it != null } }
+            repeat(3) { withContext(dispatcher) {} }
+
+            source.emitSessions(emptyList())
+            delay(30)
+            val publicationsBeforeEmptyReconnect = client.mediaPublications.size
+            reconnectProfileMedia = null
+            repository.reconnect().getOrThrow()
+            withTimeout(2_000) {
+                controller.uiState.first { it.accountMedia == null && !it.isAccountMediaFromOtherClient }
+            }
+            delay(60)
+            assertEquals(publicationsBeforeEmptyReconnect, client.mediaPublications.size)
         } finally {
             controller.close()
             repository.logout()

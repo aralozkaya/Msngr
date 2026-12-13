@@ -20,6 +20,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.aralozkaya.msngr.data.MessengerRepository
 import org.aralozkaya.msngr.data.ObservedAccountMedia
+import org.aralozkaya.msngr.data.ObservedMediaSource
 import org.aralozkaya.msngr.protocol.CurrentMedia
 import org.aralozkaya.msngr.protocol.MsnCurrentMedia
 
@@ -195,6 +196,7 @@ internal class NowPlayingController internal constructor(
     private var desiredMediaKey: String? = null
     private var desiredPublishToken: Long = 0L
     private var pendingOfflineMediaKey: String? = null
+    private var pendingOfflineSessionKey: String? = null
 
     fun hasNotificationAccess(): Boolean = checkNotificationAccess()
 
@@ -303,6 +305,7 @@ internal class NowPlayingController internal constructor(
         monitoringActive = false
         latestSessions = emptyList()
         pendingOfflineMediaKey = null
+        pendingOfflineSessionKey = null
         playbackTracker.reset()
         pendingLocalEchoes.clear()
         lastPublishedKey = null
@@ -310,6 +313,7 @@ internal class NowPlayingController internal constructor(
         latestObservedAccountMedia = null
         lastProcessedObservedSequence = 0L
         pendingOfflineMediaKey = null
+        pendingOfflineSessionKey = null
         sessionSource.stop()
         scope.cancel()
     }
@@ -326,6 +330,7 @@ internal class NowPlayingController internal constructor(
         lastPublishedKey = null
         desiredMediaKey = null
         pendingOfflineMediaKey = null
+        pendingOfflineSessionKey = null
         playbackTracker.reset()
         val initialObserved = repository?.observedAccountMedia?.value
         if (account != null && initialObserved != null && initialObserved.account == account) {
@@ -344,6 +349,7 @@ internal class NowPlayingController internal constructor(
         }
         latestSessions = emptyList()
         pendingOfflineMediaKey = null
+        pendingOfflineSessionKey = null
         playbackTracker.reset()
     }
 
@@ -373,12 +379,25 @@ internal class NowPlayingController internal constructor(
                     (expectedEcho.isClear && ownership is MediaOwnership.None)
                 )
 
-        if (matchesEcho) {
+        if (observed.source == ObservedMediaSource.SignInSnapshot) {
+            pendingLocalEchoes.clear()
+            lastPublishedKey = null
+            cancelPendingPublish()
+            if (observed.media != null) {
+                pendingOfflineMediaKey = null
+                pendingOfflineSessionKey = null
+                ownership = MediaOwnership.RemoteOwned(observed.media)
+            } else {
+                // An empty sign-in snapshot invalidates prior ownership while keeping offline playback intent.
+                ownership = MediaOwnership.None
+            }
+        } else if (matchesEcho) {
             pendingLocalEchoes.removeFirst()
             ownership = observed.media?.let { MediaOwnership.Owned(it) } ?: MediaOwnership.None
         } else if (observed.media != null) {
             pendingLocalEchoes.clear()
             pendingOfflineMediaKey = null
+            pendingOfflineSessionKey = null
             val current = ownership
             ownership = if (current is MediaOwnership.Owned && current.media == observed.media) {
                 MediaOwnership.Ambiguous(observed.media)
@@ -390,6 +409,7 @@ internal class NowPlayingController internal constructor(
         } else {
             pendingLocalEchoes.clear()
             pendingOfflineMediaKey = null
+            pendingOfflineSessionKey = null
             lastPublishedKey = null
             cancelPendingPublish()
             ownership = MediaOwnership.None
@@ -415,6 +435,14 @@ internal class NowPlayingController internal constructor(
             cancelPendingPublish()
             stopMonitoringLocked()
             resetAccountStateLocked(account, repo)
+        } else if (repo != null && account != null) {
+            val latestObserved = repo.observedAccountMedia.value
+            if (latestObserved != null &&
+                latestObserved.account == account &&
+                latestObserved.sequence > lastProcessedObservedSequence
+            ) {
+                handleObservedAccountMedia(latestObserved)
+            }
         }
 
         if (!connected) {
@@ -540,11 +568,26 @@ internal class NowPlayingController internal constructor(
         if (repo == null || account == null || !repo.hasSignedInSession || repo.connectionIssue.value != null) {
             if (shouldMonitor && !setupPending) {
                 val winningKey = winningSession?.media?.let(::publishKeyFor)
-                pendingOfflineMediaKey = when {
-                    winningKey == null -> null
-                    freshPlaybackEvent -> winningKey
-                    pendingOfflineMediaKey == winningKey -> winningKey
-                    else -> null
+                val ownedKey = (ownership as? MediaOwnership.Owned)?.media?.let(::publishKeyFor)
+                val keepUntitledTransition = winningKey == null &&
+                    pendingOfflineSessionKey != null &&
+                    eligibleSessions.any {
+                        it.sessionKey == pendingOfflineSessionKey &&
+                            it.playbackCategory == MediaPlaybackCategory.Transitioning
+                    }
+                when {
+                    winningKey != null && (freshPlaybackEvent || (ownedKey != null && ownedKey == winningKey)) -> {
+                        pendingOfflineMediaKey = winningKey
+                        pendingOfflineSessionKey = winningSession.snapshot.sessionKey
+                    }
+                    winningKey != null && pendingOfflineMediaKey == winningKey -> {
+                        pendingOfflineSessionKey = winningSession.snapshot.sessionKey
+                    }
+                    keepUntitledTransition -> Unit
+                    else -> {
+                        pendingOfflineMediaKey = null
+                        pendingOfflineSessionKey = null
+                    }
                 }
             }
             return
@@ -553,6 +596,7 @@ internal class NowPlayingController internal constructor(
         // Migration pause: do not publish or clear while source setup is pending.
         if (setupPending) {
             pendingOfflineMediaKey = null
+            pendingOfflineSessionKey = null
             cancelPendingPublish()
             return
         }
@@ -562,6 +606,7 @@ internal class NowPlayingController internal constructor(
             when (ownership) {
                 is MediaOwnership.Owned -> {
                     pendingOfflineMediaKey = null
+                    pendingOfflineSessionKey = null
                     val immediate = justStartedMonitoring ||
                         reason == ReconcileReason.FilterChanged ||
                         reason == ReconcileReason.ExplicitEnableOrConfirm ||
@@ -586,6 +631,7 @@ internal class NowPlayingController internal constructor(
                             desiredMediaKey == winningKey
                         if (canPublishNew) {
                             pendingOfflineMediaKey = null
+                            pendingOfflineSessionKey = null
                             val immediate = justStartedMonitoring ||
                                 reason == ReconcileReason.ExplicitEnableOrConfirm ||
                                 reason == ReconcileReason.FilterChanged ||
@@ -596,11 +642,13 @@ internal class NowPlayingController internal constructor(
                         }
                     } else {
                         pendingOfflineMediaKey = null
+                        pendingOfflineSessionKey = null
                         cancelPendingPublish()
                     }
                 }
                 is MediaOwnership.RemoteOwned, is MediaOwnership.Ambiguous -> {
                     pendingOfflineMediaKey = null
+                    pendingOfflineSessionKey = null
                     val currentOwnerMedia = when (val own = ownership) {
                         is MediaOwnership.RemoteOwned -> own.media
                         is MediaOwnership.Ambiguous -> own.media
@@ -705,6 +753,7 @@ internal class NowPlayingController internal constructor(
                             lastPublishedKey = key
                             latestObservedAccountMedia = media
                             pendingOfflineMediaKey = null
+                            pendingOfflineSessionKey = null
                             if (expectsLocalMediaEcho) {
                                 if (pendingLocalEchoes.size >= MAX_PENDING_ECHOES) {
                                     pendingLocalEchoes.removeFirst()
