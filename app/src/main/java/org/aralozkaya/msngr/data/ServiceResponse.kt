@@ -14,7 +14,12 @@ private val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
 internal fun InputStream.readServiceText(maxBytes: Int = MAX_SERVICE_BYTES): String =
     readBytesBounded(maxBytes) { "Messenger service response exceeds $maxBytes bytes." }.toString(Charsets.UTF_8)
 
-internal data class SoapResponse(val status: Int, val body: String?, val bodyReadFailure: Exception? = null)
+internal data class SoapResponse(
+    val status: Int,
+    val body: String?,
+    val bodyReadFailure: Exception? = null,
+    val finalUrl: String,
+)
 
 internal class SoapExchangeException(cause: IOException) : IOException(cause.message, cause)
 
@@ -58,15 +63,18 @@ internal fun postSoapEnvelope(
             val status = connection.responseCode
             val location = connection.getHeaderField("Location")
             if (!followRedirects || location == null || status !in REDIRECT_CODES) {
+                val finalUrl = connection.url.toExternalForm()
                 if (status in 200..299) {
-                    return SoapResponse(status, connection.inputStream.use { it.readServiceText(maxResponseBytes) })
+                    val body = connection.inputStream.use { it.readServiceText(maxResponseBytes) }
+                    return SoapResponse(status, body, finalUrl = finalUrl)
                 }
                 return try {
-                    SoapResponse(status, connection.errorStream?.use { it.readServiceText(maxResponseBytes) })
+                    val body = connection.errorStream?.use { it.readServiceText(maxResponseBytes) }
+                    SoapResponse(status, body, finalUrl = finalUrl)
                 } catch (error: IOException) {
-                    SoapResponse(status, null, error)
+                    SoapResponse(status, null, error, finalUrl)
                 } catch (tooLarge: IllegalArgumentException) {
-                    SoapResponse(status, null, tooLarge)
+                    SoapResponse(status, null, tooLarge, finalUrl)
                 }
             }
 

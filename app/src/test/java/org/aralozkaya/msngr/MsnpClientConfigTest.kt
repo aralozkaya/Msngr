@@ -1,5 +1,6 @@
 package org.aralozkaya.msngr
 
+import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.runBlocking
 import org.aralozkaya.msngr.data.MessengerBannerAd
 import org.aralozkaya.msngr.data.MessengerTabSite
@@ -10,9 +11,51 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
+import java.net.InetSocketAddress
 import java.net.URL
 
 class MsnpClientConfigTest {
+    @Test fun storageHintsUseTheFinalOriginAfterGetAndSoapRedirects() = runBlocking {
+        val entry = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val destination = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val origin = "http://127.0.0.1:${entry.address.port}"
+        val target = "http://127.0.0.1:${destination.address.port}"
+        entry.createContext("/") { exchange ->
+            exchange.use {
+                it.requestBody.readBytes()
+                if (it.requestURI.path == "/soap" && it.requestMethod == "GET") {
+                    it.sendResponseHeaders(405, -1)
+                } else {
+                    it.responseHeaders.add("Location", "$target/config")
+                    it.sendResponseHeaders(302, -1)
+                }
+            }
+        }
+        destination.createContext("/config") { exchange ->
+            exchange.use {
+                val response = """
+                    <MsgrConfig><ContactCard>
+                        <GetItemVerUrl>$origin/incorrect</GetItemVerUrl>
+                        <StorageServiceUrl>$target/storage</StorageServiceUrl>
+                    </ContactCard></MsgrConfig>
+                """.trimIndent().toByteArray()
+                it.sendResponseHeaders(200, response.size.toLong())
+                it.responseBody.write(response)
+            }
+        }
+        entry.start()
+        destination.start()
+        try {
+            for (path in listOf("get", "soap")) {
+                val config = ServerOverrides(mainServer = "main.example.test", configServer = "$origin/$path").toResolved()
+                assertEquals(path, "$target/storage", MsnpClientConfigService.fetchConfig(config).storageServiceUrl)
+            }
+        } finally {
+            entry.stop(0)
+            destination.stop(0)
+        }
+    }
+
     @Test
     fun parsesWlm14MsgrConfigWithSlotsAdsAndToday() {
         val xml = """

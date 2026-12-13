@@ -84,13 +84,9 @@ object MsnpClientConfigService {
             defaultPath = "/Config/MsgrConfig.asmx",
         )
         val (rawXml, succeededEndpoint) = runCatching {
-            withServiceEndpointFallback(getEndpoints) { url ->
-                getText(url) to url
-            }
+            withServiceEndpointFallback(getEndpoints, ::getTextResponse)
         }.getOrElse {
-            withServiceEndpointFallback(soapEndpoints) { url ->
-                postGetClientConfigSoap(url) to url
-            }
+            withServiceEndpointFallback(soapEndpoints, ::postGetClientConfigSoap)
         }
 
         val parsed = parseMsgrConfig(rawXml, source = URL(succeededEndpoint))
@@ -430,7 +426,9 @@ object MsnpClientConfigService {
         }
     }
 
-    private suspend fun getText(url: String): String = withContext(Dispatchers.IO) {
+    private suspend fun getText(url: String): String = getTextResponse(url).first
+
+    private suspend fun getTextResponse(url: String): Pair<String, String> = withContext(Dispatchers.IO) {
         val safeUrl = normalizeWebUrl(url)
             ?: throw IllegalArgumentException("Invalid configuration URL.")
         val connection = (URL(safeUrl).openConnection() as HttpURLConnection).apply {
@@ -445,13 +443,13 @@ object MsnpClientConfigService {
             if (status !in 200..299) {
                 throw IllegalStateException("Configuration request failed with HTTP $status.")
             }
-            connection.inputStream.use { it.readServiceText(MAX_RESPONSE_BYTES) }
+            connection.inputStream.use { it.readServiceText(MAX_RESPONSE_BYTES) } to connection.url.toExternalForm()
         } finally {
             connection.disconnect()
         }
     }
 
-    private suspend fun postGetClientConfigSoap(url: String): String = withContext(Dispatchers.IO) {
+    private suspend fun postGetClientConfigSoap(url: String): Pair<String, String> = withContext(Dispatchers.IO) {
         val envelope = """
             <?xml version="1.0" encoding="utf-8"?>
             <soap:Envelope xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
@@ -470,12 +468,12 @@ object MsnpClientConfigService {
               </soap:Body>
             </soap:Envelope>
         """.trimIndent()
-        val (status, body) = postSoapEnvelope(
+        val response = postSoapEnvelope(
             url, "\"http://www.msn.com/webservices/Messenger/Client/GetClientConfig\"", envelope,
             TIMEOUT_MILLIS, MAX_RESPONSE_BYTES,
         )
-        check(status in 200..299) { "GetClientConfig failed with HTTP $status." }
-        body.orEmpty()
+        check(response.status in 200..299) { "GetClientConfig failed with HTTP ${response.status}." }
+        response.body.orEmpty() to response.finalUrl
     }
 
     private fun parseXmlDocument(xml: String) = parseProtocolXml(xml.trim())

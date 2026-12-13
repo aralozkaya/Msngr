@@ -276,6 +276,7 @@ internal class LiveMsnp18Client(
     private val contactDisplayPictures = ConcurrentHashMap<String, MsnDisplayPicture>()
     private val displayedContactDisplayPictureHashes = ConcurrentHashMap<String, String>()
     private val removedContactTileHashes = ConcurrentHashMap<String, String>()
+    private val contactTileClearTokens = ConcurrentHashMap<String, Any>()
     private val contactEndpointIds = ConcurrentHashMap<String, String>()
     private val contactEndpointWaiters =
         ConcurrentHashMap<String, CompletableDeferred<Unit>>()
@@ -836,6 +837,7 @@ internal class LiveMsnp18Client(
         }
         // A different endpoint can delete or replace the photo resource at any moment.
         // Never mutate a resource ID cached at sign-in, or report success after a storage outage.
+        val ownPresenceBeforeUpload = ownPresencePicture
         val profile = try { refreshStorageProfileIdentifiers() }
         catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) {
@@ -852,11 +854,10 @@ internal class LiveMsnp18Client(
         val remoteBytes = profile.displayPictureUrl?.let { fetchDisplayPicture(it, MAX_DISPLAY_PICTURE_BYTES) }
         check(endpoint == machineGuid) { "The signed-in session changed. Please try again." }
         val previousRemoteHash = remoteBytes?.sha256Hex()
-        val ownPresenceBeforeUpload = ownPresencePicture
         val confirmedServerHash = when {
             normalized == null -> {
                 if (profile.displayPictureUrl != null && remoteBytes?.let(ClearedUserTile::matches) != true) {
-                    removeRoamingPicture(endpoint, profile, remoteBytes)
+                    removeRoamingPicture(endpoint, profile, remoteBytes, ownPresenceBeforeUpload)
                 }
                 null
             }
@@ -893,14 +894,17 @@ internal class LiveMsnp18Client(
         mutablePictureStorageIssue.value = null
     }
 
-    private suspend fun removeRoamingPicture(endpoint: String, profile: StorageProfile, original: ByteArray?) {
+    private suspend fun removeRoamingPicture(
+        endpoint: String,
+        profile: StorageProfile,
+        original: ByteArray?,
+        announcement: String?,
+    ) {
         val photoId = profile.photoResourceId
             ?: throw LiveMsnpException("The storage service did not return a photo resource ID.")
         val expressionId = profile.expressionProfileResourceId
             ?: throw LiveMsnpException("The storage service did not return an expression profile resource ID.")
         val host = storageServer
-        val announcement = ownPresencePicture
-        removeStorageDisplayPicture(host, storageTicket, expressionId, photoId)
 
         // Some services acknowledge DeleteRelationships without detaching the photo.
         // Allow time for deletion to propagate before checking for an unchanged tile.
@@ -911,7 +915,9 @@ internal class LiveMsnp18Client(
             // fallback if another endpoint has announced a different picture.
             val latest = ownPresencePicture
             if (latest != null && latest != announcement && latest != NO_DISPLAY_PICTURE_OBJECT) {
-                check(original != null && MsnDisplayPicture.parse(latest)?.matches(original) == true) { failed }
+                // The initial download may already contain the concurrent replacement.
+                // Only an echo of the picture this endpoint advertised is harmless.
+                check(MsnDisplayPicture.parse(latest)?.sha1d == lastAdvertisedDisplayPictureHash) { failed }
             }
         }
 
@@ -931,6 +937,8 @@ internal class LiveMsnp18Client(
             return latest
         }
 
+        checkSession()
+        removeStorageDisplayPicture(host, storageTicket, expressionId, photoId)
         val remaining = readBack(expectBlank = false) ?: return
         check(remaining.displayPictureStateKnown &&
             remaining.photoResourceId == photoId && remaining.expressionProfileResourceId == expressionId) { failed }
@@ -3102,6 +3110,7 @@ internal class LiveMsnp18Client(
     private suspend fun removeContactDisplayPicture(email: String) {
         val id = email.lowercase()
         synchronized(contactDisplayPictureStateLock) {
+            contactTileClearTokens[id] = Any()
             contactDisplayPictureJobs.remove(id)?.cancel()
             contactDisplayPictures.remove(id)
             displayedContactDisplayPictureHashes.remove(id)
@@ -3476,9 +3485,9 @@ internal class LiveMsnp18Client(
     }
 
     private suspend fun pollContactTile(contactId: String, force: Boolean = false): Boolean {
-        val announcementAtStart = synchronized(contactDisplayPictureStateLock) {
+        val (announcementAtStart, clearAtStart) = synchronized(contactDisplayPictureStateLock) {
             if (hasVerifiedContactPicture(contactId)) return true
-            contactDisplayPictures[contactId]
+            contactDisplayPictures[contactId] to contactTileClearTokens[contactId]
         }
         val accountEmail = signedInEmail.takeIf(String::isNotBlank) ?: return false
         val storageAccount = signedInStorageAccount
@@ -3489,6 +3498,7 @@ internal class LiveMsnp18Client(
         if (thumbnail != null) {
             val thumbnailHash = thumbnail.sha256Hex()
             val unchanged = synchronized(contactDisplayPictureStateLock) {
+                if (contactTileClearTokens[contactId] !== clearAtStart) return false
                 val previousThumbnailHash =
                     contactTileThumbnailHashes.put(contactId, thumbnailHash)
                 removedContactTileHashes[contactId] == null &&
@@ -3503,6 +3513,8 @@ internal class LiveMsnp18Client(
         val cleared = ClearedUserTile.matches(bytes)
         val accepted = synchronized(contactDisplayPictureStateLock) {
             if (signedInEmail != accountEmail || machineGuid != endpointGuid) return@synchronized false
+            // A concurrent clear supersedes all older polls, even without an MSNObject.
+            if (contactTileClearTokens[contactId] !== clearAtStart) return@synchronized false
             // An exact MSNObject can finish while an older or smaller HTTP fallback is in flight.
             if (hasVerifiedContactPicture(contactId)) return true
             if (cleared && contactDisplayPictures[contactId] !== announcementAtStart) return@synchronized false
@@ -3513,6 +3525,7 @@ internal class LiveMsnp18Client(
                 }
                 removedContactTileHashes.remove(contactId, removedHash)
             }
+            if (cleared) contactTileClearTokens[contactId] = Any()
             if ((!force || cleared) && contactTileHashes[contactId] == hash) return@synchronized true
             contactTileHashes[contactId] = hash
 
@@ -4426,6 +4439,7 @@ internal class LiveMsnp18Client(
         contactDisplayPictures.clear()
         displayedContactDisplayPictureHashes.clear()
         removedContactTileHashes.clear()
+        contactTileClearTokens.clear()
         contactStorageIds.clear()
         contactTileThumbnailHashes.clear()
         contactTileHashes.clear()

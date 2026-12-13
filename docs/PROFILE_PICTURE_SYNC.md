@@ -63,19 +63,22 @@ but continued returning the old picture. The [CrossTalk Azul storage handler](ht
 returns a response without deleting the relationship. Escargot also advertised a
 legacy HTTP contact-card URL on another host. Msngr keeps the storage endpoint
 that supplied the profile ID. If discovery is needed, it accepts HTTPS storage
-URLs or HTTP URLs from the same origin as the configuration.
+URLs or HTTP URLs from the same origin as the final configuration response
+after redirects, for both GET and SOAP requests.
 
 Msngr first requests deletion and checks `GetProfile` up to three times. If the same
 photo is still attached with unchanged resource IDs and bytes, Msngr uses
 `UpdateDocument` to replace it with a transparent 96×96 PNG. The same checks
-apply to custom servers. Msngr stops the fallback if another endpoint announces
-a replacement and verifies the result before advertising `CHG` with `0`.
+apply to custom servers. Msngr tracks picture announcements from before its first
+profile read, stops the fallback if another endpoint announces a replacement,
+and verifies the result before advertising `CHG` with `0`.
 Without a server-side conditional write, an unannounced edit between the final
 read and the write can still be overwritten.
 
 Only the exact marker bytes count as a cleared tile on sign-in, refresh and
-contact tile downloads. Accepting a cleared contact tile cancels the old download
-and discards the old announcement. New announcements can still supply a picture.
+contact tile downloads. Accepting a cleared contact tile cancels the old download,
+discards the old announcement and invalidates older storage polls for that contact.
+New announcements and later polls can still supply a picture.
 Other clients may show a blank tile. This changes the active picture and cannot
 guarantee deletion of historical files held by the provider.
 

@@ -200,6 +200,52 @@ class LiveMsnp18ClientContractTest {
         } finally { client.close() }
     }
 
+    @Test fun announcementDuringInitialProfileReadStopsClearButAllowsExplicitRetry() = runBlocking {
+        val notification = ContractNotificationTransport(email)
+        val original = mockDisplayPictureBytes()
+        val replacement = original + byteArrayOf(7)
+        val started = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        var reads = 0
+        var removes = 0
+        var current: ByteArray? = original
+        val client = LiveMsnp18Client(transport = notification,
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList()) },
+            fetchStorageProfile = { _, _ ->
+                if (++reads == 2) {
+                    started.complete(Unit)
+                    resume.await()
+                }
+                StorageProfile(expressionProfileResourceId = "expression", photoResourceId = "photo",
+                    displayPictureUrl = current?.let { "https://example.test/tile" })
+            },
+            fetchDisplayPicture = { _, _ -> current },
+            removeStorageDisplayPicture = { _, _, _, _ -> removes++; current = null })
+        try {
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            val clear = async { runCatching { client.changeDisplayPicture(null) } }
+            withTimeout(2_000) {
+                started.await()
+                val received = async(start = CoroutineStart.UNDISPATCHED) {
+                    client.events.first { it is MessengerEvent.OwnDisplayPictureChanged }
+                }
+                notification.deliver(MsnpCommand("NLN", parameters = listOf(
+                    "NLN", "1:$email", "You", "0:0", MsnDisplayPicture.create(email, replacement).toEncodedValue())))
+                received.await()
+            }
+            current = replacement
+            resume.complete(Unit)
+            assertTrue(clear.await().exceptionOrNull() is IllegalStateException)
+            assertEquals(0, removes)
+            client.changeDisplayPicture(null)
+            assertEquals(1, removes)
+        } finally {
+            resume.complete(Unit)
+            client.close()
+        }
+    }
+
     @Test fun newAnnouncementDuringFinalTileReadStopsRemovalFallback() = runBlocking {
         val notification = ContractNotificationTransport(email)
         val original = mockDisplayPictureBytes()
@@ -2178,6 +2224,54 @@ class LiveMsnp18ClientContractTest {
             withTimeout(1_000) { client.contacts.first { it.single().avatarUri == null } }
             assertNull(client.contacts.value.single().avatarUri)
         } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun clearedStorageTileInvalidatesOlderPollsButAllowsLaterStorageUpdates() = runBlocking {
+        val old = mockDisplayPictureBytes()
+        val replacement = old + byteArrayOf(2)
+        val cache = RecordingContactDisplayPictureCache(
+            CachedContactDisplayPicture(MsnDisplayPicture.create(contact.email, old), old))
+        val started = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        val reads = AtomicInteger()
+        val client = LiveMsnp18Client(transport = ContractNotificationTransport(email),
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(listOf(contact),
+                contactStorageIds = mapOf(contact.id to "stored-contact")) },
+            fetchStorageProfile = { _, _ -> StorageProfile() },
+            contactDisplayPictureCache = cache,
+            fetchDisplayPicture = { url, _ ->
+                if (!url.endsWith("/static")) null else when (reads.incrementAndGet()) {
+                    1 -> {
+                        started.complete(Unit)
+                        resume.await()
+                        old
+                    }
+                    2 -> ClearedUserTile.bytes()
+                    else -> replacement
+                }
+            })
+        try {
+            client.setAppInForeground(false)
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            val older = async { client.refreshContactPicture(contact.id) }
+            withTimeout(2_000) {
+                started.await()
+                client.refreshContactPicture(contact.id)
+            }
+            assertEquals(contact.email, cache.removedContactEmail)
+            resume.complete(Unit)
+            older.await()
+            assertNull(client.contacts.value.single().avatarUri)
+            assertNull(cache.stored)
+            client.refreshContactPicture(contact.id)
+            assertEquals(replacement.displayPictureDataUri(), client.contacts.value.single().avatarUri)
+            assertArrayEquals(replacement, cache.stored?.bytes)
+        } finally {
+            resume.complete(Unit)
             client.close()
         }
     }
