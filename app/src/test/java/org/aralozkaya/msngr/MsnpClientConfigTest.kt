@@ -166,6 +166,16 @@ class MsnpClientConfigTest {
     }
 
     @Test
+    fun escargotContactCardDoesNotRedirectStorageToLegacyMsn() {
+        val config = """
+            <MsgrConfig><LocalizedConfig><ContactCard>
+                <GetItemVerUrl>http://storage.msn.com/storageservice/schematizedstore.asmx</GetItemVerUrl>
+            </ContactCard></LocalizedConfig></MsgrConfig>
+        """.trimIndent()
+        assertEquals(null, MsnpClientConfigService.parseMsgrConfig(config).storageServiceUrl)
+    }
+
+    @Test
     fun parsesDynamicServiceDiscoveryTagsAndPreservesCustomSchemes() {
         val communityXml = """
             <?xml version="1.0" encoding="utf-8" ?>

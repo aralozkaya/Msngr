@@ -250,6 +250,9 @@ object MsnpClientConfigService {
             sequenceOf("GetItemVerUrl", "StorageServiceUrl", "GetItemUrl")
                 .mapNotNull { tag -> el.firstDescendantText(tag).takeIf { it.isNotEmpty() } }
                 .mapNotNull(::normalizeWebUrl)
+                // Escargot still lists the original MSN contact-card URL. Never send a
+                // community storage ticket there or replace the working sign-in endpoint.
+                .filterNot { URL(it).host.trimEnd('.').equals("storage.msn.com", ignoreCase = true) }
                 .firstOrNull()
         }
 

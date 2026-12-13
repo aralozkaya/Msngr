@@ -15,6 +15,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
 import org.aralozkaya.msngr.data.AddressBookSnapshot
 import org.aralozkaya.msngr.data.CachedContactDisplayPicture
+import org.aralozkaya.msngr.data.ClearedUserTile
 import org.aralozkaya.msngr.data.ContactDisplayPictureCache
 import org.aralozkaya.msngr.data.InMemoryConversationHistoryStore
 import org.aralozkaya.msngr.data.LiveMsnp18Client
@@ -88,20 +89,88 @@ class LiveMsnp18ClientContractTest {
         val notification = ContractNotificationTransport(email)
         val bytes = mockDisplayPictureBytes()
         var removals = 0
+        var replacements = 0
         val client = LiveMsnp18Client(transport = notification,
             authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
             fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList()) },
             fetchStorageProfile = { _, _ -> StorageProfile(profileResourceId = "profile", expressionProfileResourceId = "expression",
                 photoResourceId = "photo", displayPictureUrl = "https://example.test/tile") },
             fetchDisplayPicture = { _, _ -> bytes },
+            updateStorageDisplayPicture = { _, _, _, _ -> replacements++ },
             removeStorageDisplayPicture = { _, _, _, _ -> removals++ })
         try {
             client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
             val count = notification.sent.count { it.verb == "CHG" }
             assertTrue(runCatching { client.changeDisplayPicture(null) }.isFailure)
             assertEquals(1, removals)
+            assertEquals(1, replacements)
             assertEquals(count, notification.sent.count { it.verb == "CHG" })
             assertTrue(client.fetchOwnDisplayPicture().bytes!!.contentEquals(bytes))
+        } finally { client.close() }
+    }
+
+    @Test fun communityStorageClearSurvivesPollingAndSignInAndAllowsAnotherUpload() = runBlocking {
+        for (provider in listOf(ProviderOptions.CROSSTALK, ProviderOptions.ESCARGOT)) {
+            val notification = ContractNotificationTransport(email)
+            val original = mockDisplayPictureBytes()
+            var remote = original
+            var removals = 0
+            var updates = 0
+            val request = SignInRequest(email, password, ServerPresets.resolveForProvider(provider, ServerOverrides()))
+            val client = LiveMsnp18Client(transport = notification,
+                authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+                fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList()) },
+                fetchStorageProfile = { _, _ -> StorageProfile(profileResourceId = "profile",
+                    expressionProfileResourceId = "expression", photoResourceId = "photo",
+                    displayPictureUrl = "https://example.test/tile") },
+                fetchDisplayPicture = { _, _ -> remote.copyOf() },
+                removeStorageDisplayPicture = { _, _, _, _ -> removals++ },
+                updateStorageDisplayPicture = { _, _, id, bytes ->
+                    assertEquals("photo", id)
+                    updates++
+                    remote = bytes
+                })
+            try {
+                client.signIn(request).getOrThrow()
+                client.changeDisplayPicture(null)
+                assertTrue(ClearedUserTile.matches(remote))
+                assertEquals("0", notification.sent.last { it.verb == "CHG" }.parameters.last())
+                val polled = client.fetchOwnDisplayPicture()
+                assertTrue(polled.fetched)
+                assertNull(polled.bytes)
+                val signedIn = client.signIn(request).getOrThrow()
+                assertTrue(signedIn.displayPictureFetched)
+                assertNull(signedIn.avatarUri)
+                assertEquals("0", notification.sent.last { it.verb == "CHG" }.parameters.last())
+                client.changeDisplayPicture(null)
+                assertEquals(1, removals)
+                assertEquals(1, updates)
+                client.changeDisplayPicture(original)
+                assertEquals(2, updates)
+                assertArrayEquals(original, client.fetchOwnDisplayPicture().bytes)
+            } finally { client.close() }
+        }
+    }
+
+    @Test fun removalFallbackDoesNotOverwriteANewPictureAtTheSameResource() = runBlocking {
+        val notification = ContractNotificationTransport(email)
+        val original = mockDisplayPictureBytes()
+        val replacement = original + byteArrayOf(1)
+        var remote = original
+        var updates = 0
+        val client = LiveMsnp18Client(transport = notification,
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList()) },
+            fetchStorageProfile = { _, _ -> StorageProfile(expressionProfileResourceId = "expression",
+                photoResourceId = "photo", displayPictureUrl = "https://example.test/tile") },
+            fetchDisplayPicture = { _, _ -> remote },
+            removeStorageDisplayPicture = { _, _, _, _ -> remote = replacement },
+            updateStorageDisplayPicture = { _, _, _, _ -> updates++ })
+        try {
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            assertTrue(runCatching { client.changeDisplayPicture(null) }.isFailure)
+            assertEquals(0, updates)
+            assertArrayEquals(replacement, client.fetchOwnDisplayPicture().bytes)
         } finally { client.close() }
     }
 
@@ -2045,6 +2114,9 @@ class LiveMsnp18ClientContractTest {
             assertTrue(updatedUri.orEmpty().startsWith("data:image/png;base64,"))
             assertTrue(fetchedUrls.any { it.endsWith("/small") })
             assertTrue(fetchedUrls.any { it.endsWith("/static") })
+            storedTile.set(ClearedUserTile.bytes())
+            withTimeout(1_000) { client.contacts.first { it.single().avatarUri == null } }
+            assertNull(client.contacts.value.single().avatarUri)
         } finally {
             client.close()
         }

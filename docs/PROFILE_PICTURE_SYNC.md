@@ -49,14 +49,34 @@ Picture updates retain personal messages received from another place when republ
 `UUX`, and the account's local personal-message preference follows those publications.
 
 Before a storage mutation Msngr refreshes the owner's CID/profile/photo identifiers.
-It verifies a removal actually took effect; an acknowledged no-op is an error and keeps
-the saved original. Incomplete photo metadata and HTTP/download failures remain unknown,
-not removals. When the profile service itself is unavailable, an explicit edit can still
-be announced and served for the current session; Msngr tells the user that it could not
-save a roaming copy for future sign-ins. A rejected upload or unconfirmed storage removal
-keeps the previous saved original and reports an error.
+It verifies a removal before discarding the saved original. Incomplete photo metadata
+and failed downloads leave the picture state unknown. When the profile service is
+unavailable, Msngr can still announce and serve an explicit edit for the current
+session. It tells the user that it could not save a roaming copy for future sign-ins.
+If an upload is rejected or a removal cannot be confirmed, Msngr keeps the saved
+original and reports an error.
 
 ## Service behavior and live verification
+
+On December 13, 2026, both CrossTalk and Escargot accepted `DeleteRelationships`
+but continued returning the old picture. The [CrossTalk Azul storage handler](https://git.ugnet.xyz/CrossTalk/azul/src/commit/b89e1932bbbc222b00f066c93efd18c5d987ebc2/front/msn/http/schematizedstore.py)
+returns a response without deleting the relationship. Escargot also advertises the
+legacy `storage.msn.com` contact-card URL. Msngr ignores that URL so the working
+storage endpoint used at sign-in remains in use.
+
+Msngr first requests deletion and checks `GetProfile` up to three times. On the two
+built-in storage hosts, if the same photo is still attached with unchanged resource
+IDs and bytes, Msngr uses `UpdateDocument` to replace it with a transparent 96×96 PNG.
+It verifies the result before advertising `CHG` with `0`. Only the exact marker
+bytes count as a cleared tile on sign-in, refresh and contact tile downloads.
+Other clients may show a blank tile. This changes the active picture and cannot
+guarantee deletion of historical files held by the provider.
+
+Live checks used the MSNP18 client with a separate test account on each service.
+Both services returned the exact marker. Msngr advertised no picture after clearing
+and again at the next sign-in. Repeating the clear succeeded on both accounts.
+The original full-size images were restored and checked byte for byte. Display names
+and personal messages were unchanged.
 
 Escargot's [presence generator](https://gitlab.com/escargot-chat/server/-/blob/master/front/msn/misc.py)
 can advertise the first signed-in session's picture. A later endpoint's new upload may
