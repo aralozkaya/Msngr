@@ -12,6 +12,8 @@ internal fun accountStorageKey(email: String): String = email.normalizedAccountE
 
 /** User preferences share the same account boundary as remembered credentials. */
 internal object AccountPreferences {
+    const val CONTACT_LIST = "msngr_contact_list"
+
     private val names = listOf(
         "msngr_profile",
         "msngr_appearance",
@@ -23,6 +25,7 @@ internal object AccountPreferences {
         "msngr_transfer_saves",
         "msngr_in_app_notifications",
         "msngr_categories",
+        CONTACT_LIST,
         "background_delivery",
     )
 
