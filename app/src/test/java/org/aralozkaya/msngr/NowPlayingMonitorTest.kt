@@ -469,6 +469,7 @@ class NowPlayingMonitorTest {
             client.events.emit(MessengerEvent.ConnectionLost("Dropped"))
             withTimeout(2_000) { repository.connectionIssue.first { it != null } }
             repeat(3) { withContext(dispatcher) {} }
+            client.nextSignInMedia = trackB
             repository.reconnect().getOrThrow()
             delay(80)
             assertEquals(publicationsAtB, client.mediaPublications.size)
@@ -683,7 +684,7 @@ class NowPlayingMonitorTest {
     }
 
     @Test
-    fun controllerIgnoresBufferingMetadataAndRecreatedTokensAndKeepsPendingSendOnDuplicates() = runBlocking {
+    fun controllerIgnoresBufferingMetadataAndRecreatedTokensAndKeepsPendingSendOnDuplicates(): Unit = runBlocking {
         val executor = Executors.newSingleThreadExecutor()
         val dispatcher = executor.asCoroutineDispatcher()
         val client = RecordingMediaClient()
@@ -746,12 +747,33 @@ class NowPlayingMonitorTest {
             delay(100)
             assertEquals(publicationsAtB, client.mediaPublications.size)
 
+            // Buffering with an untitled snapshot keeps playing history so resuming the same track does not displace B.
+            source.emitSessions(
+                listOf(
+                    MediaSessionSnapshot(
+                        packageName = "com.spotify.music",
+                        playbackCategory = MediaPlaybackCategory.Transitioning,
+                        title = null,
+                        artist = null,
+                        album = null,
+                        sessionKey = "spotify#2",
+                    ),
+                ),
+            )
+            delay(40)
+            source.emitSessions(listOf(snapshot("com.spotify.music", bufferingC, MediaPlaybackCategory.Playing, "spotify#2")))
+            delay(100)
+            assertEquals(publicationsAtB, client.mediaPublications.size)
+
             // Fresh track D schedules debounced send; duplicate snapshot before debounce completes does not cancel it.
             source.emitSessions(listOf(snapshot("com.spotify.music", freshD, MediaPlaybackCategory.Playing, "spotify#2")))
             delay(20)
             source.emitSessions(listOf(snapshot("com.spotify.music", freshD, MediaPlaybackCategory.Playing, "spotify#2")))
             withTimeout(2_000) {
                 while (client.mediaPublications.lastOrNull() != freshD) delay(10)
+            }
+            withTimeout(2_000) {
+                controller.uiState.first { it.accountMedia == freshD && !it.isAccountMediaFromOtherClient }
             }
         } finally {
             controller.close()
@@ -865,6 +887,7 @@ class NowPlayingMonitorTest {
             reconnectGate.complete(Unit)
             job.join()
             assertTrue(reconnectResult?.isSuccess == true)
+            assertNull(reconnectResult?.getOrNull()?.currentMedia)
             assertNull(reconnectRepo.profile.value.currentMedia)
             assertNull(reconnectRepo.observedAccountMedia.value?.media)
 
@@ -884,8 +907,137 @@ class NowPlayingMonitorTest {
             )
             assertTrue(rejected.isFailure)
             assertEquals(countBefore, reconnectingClient.mediaPublications.size)
+
+            // Reconnect returning empty currentMedia without a live observation clears stale non-null observation.
+            val emptyReconnectGate = CompletableDeferred<Unit>()
+            val emptyReconnectClient = object : RecordingMediaClient() {
+                override suspend fun signIn(request: SignInRequest): Result<UserProfileSnapshot> {
+                    emptyReconnectGate.await()
+                    return Result.success(
+                        UserProfileSnapshot("reconn", request.email, request.initialPresence, currentMedia = null),
+                    )
+                }
+            }
+            val emptyReconnectRepo = MessengerRepository(emptyReconnectClient)
+            try {
+                emptyReconnectGate.complete(Unit)
+                emptyReconnectRepo.signIn(SignInRequest("reconn@example.com", "pw", server)).getOrThrow()
+                emptyReconnectClient.events.emit(MessengerEvent.OwnCurrentMediaChanged(account, trackB))
+                withTimeout(2_000) {
+                    emptyReconnectRepo.observedAccountMedia.first { it?.media == trackB }
+                }
+                emptyReconnectClient.events.emit(MessengerEvent.ConnectionLost("Drop"))
+                withTimeout(2_000) { emptyReconnectRepo.connectionIssue.first { it != null } }
+                emptyReconnectRepo.reconnect().getOrThrow()
+                assertNull(emptyReconnectRepo.profile.value.currentMedia)
+                assertNull(emptyReconnectRepo.observedAccountMedia.value?.media)
+
+                // A gated repository write that completes normally after a newer observation does not overwrite profile.
+                val sendGate = CompletableDeferred<Unit>()
+                val gateEntered = CompletableDeferred<Unit>()
+                emptyReconnectClient.gateEntered = gateEntered
+                emptyReconnectClient.nextMediaGate = sendGate
+                val seqBeforeSend = emptyReconnectRepo.currentObservedMediaSequence
+                var sendResult: Result<Unit>? = null
+                val sendJob = launch(Dispatchers.Default) {
+                    sendResult = emptyReconnectRepo.updateCurrentMedia(
+                        media = trackA,
+                        account = account,
+                        expectedObservedSequence = seqBeforeSend,
+                    )
+                }
+                withTimeout(2_000) { gateEntered.await() }
+                emptyReconnectClient.events.emit(MessengerEvent.OwnCurrentMediaChanged(account, trackB))
+                withTimeout(2_000) {
+                    emptyReconnectRepo.observedAccountMedia.first { it != null && it.sequence > seqBeforeSend && it.media == trackB }
+                }
+                sendGate.complete(Unit)
+                sendJob.join()
+                assertTrue(sendResult?.isSuccess == true)
+                assertEquals(trackB, emptyReconnectRepo.profile.value.currentMedia)
+            } finally {
+                emptyReconnectRepo.logout()
+            }
+
+            // MockMsnp18Client rejects guarded media writes when expectedCurrent does not match.
+            val mockClient = org.aralozkaya.msngr.data.MockMsnp18Client()
+            mockClient.changeCurrentMedia(trackA)
+            assertFalse(mockClient.changeCurrentMediaIfMatches(null, trackB))
+            assertTrue(mockClient.changeCurrentMediaIfMatches(null, trackA))
         } finally {
             reconnectRepo.logout()
+        }
+    }
+
+    @Test
+    fun controllerPublishesTrackStartedOfflineOnReconnectOnlyWhenUnowned() = runBlocking {
+        val executor = Executors.newSingleThreadExecutor()
+        val dispatcher = executor.asCoroutineDispatcher()
+        val server = ServerPresets.resolveForProvider(ProviderOptions.ESCARGOT, ServerOverrides())
+        val account = AccountIdentity.forServer("offline@example.com", server, false)
+        val trackA = MsnCurrentMedia.music("Offline Start A", "Artist A")!!
+        val trackB = MsnCurrentMedia.music("Remote B", "Artist B")!!
+        var reconnectProfileMedia: CurrentMedia? = null
+        val client = object : RecordingMediaClient() {
+            override suspend fun signIn(request: SignInRequest): Result<UserProfileSnapshot> =
+                Result.success(
+                    UserProfileSnapshot("offline", request.email, request.initialPresence, currentMedia = reconnectProfileMedia),
+                )
+        }
+        val repository = MessengerRepository(client)
+        val source = FakeNowPlayingSessionSource()
+        val settingsByAccount = mutableMapOf(
+            account to NowPlayingSettings(enabled = true, sourceMode = NowPlayingSourceMode.AllApps),
+        )
+        val controller = NowPlayingController(
+            readSettings = { settingsByAccount[it] ?: NowPlayingSettings() },
+            writeSettings = { acc, settings -> settingsByAccount[acc] = settings },
+            checkNotificationAccess = { true },
+            sessionSource = source,
+            debounceMillis = 30L,
+            dispatcher = dispatcher,
+        )
+        try {
+            controller.attach(repository)
+            repository.signIn(SignInRequest("offline@example.com", "pw", server)).getOrThrow()
+            delay(40)
+
+            // Disconnect while idle, then start A offline -> reconnect publishes A.
+            client.events.emit(MessengerEvent.ConnectionLost("Dropped"))
+            withTimeout(2_000) { repository.connectionIssue.first { it != null } }
+            repeat(3) { withContext(dispatcher) {} }
+
+            source.emitSessions(listOf(snapshot("com.spotify.music", trackA)))
+            delay(60)
+            assertTrue(client.mediaPublications.isEmpty())
+
+            repository.reconnect().getOrThrow()
+            withTimeout(2_000) {
+                while (client.mediaPublications.lastOrNull() != trackA) delay(10)
+            }
+
+            // Clear, disconnect, start A offline while Desktop publishes B -> reconnect preserves B.
+            source.emitSessions(emptyList())
+            withTimeout(2_000) {
+                while (client.mediaPublications.last() != null) delay(10)
+            }
+            val publicationsBeforeSecondDisconnect = client.mediaPublications.size
+            client.events.emit(MessengerEvent.ConnectionLost("Dropped again"))
+            withTimeout(2_000) { repository.connectionIssue.first { it != null } }
+            repeat(3) { withContext(dispatcher) {} }
+
+            source.emitSessions(listOf(snapshot("com.spotify.music", trackA)))
+            delay(60)
+            reconnectProfileMedia = trackB
+            repository.reconnect().getOrThrow()
+            delay(80)
+            assertEquals(publicationsBeforeSecondDisconnect, client.mediaPublications.size)
+            assertEquals(trackB, controller.uiState.value.accountMedia)
+            assertTrue(controller.uiState.value.isAccountMediaFromOtherClient)
+        } finally {
+            controller.close()
+            repository.logout()
+            executor.shutdownNow()
         }
     }
 
@@ -945,6 +1097,8 @@ class NowPlayingMonitorTest {
         override val typing = MutableStateFlow<Map<String, Boolean>>(emptyMap())
         override val events = MutableSharedFlow<MessengerEvent>(extraBufferCapacity = 32)
         val mediaPublications = CopyOnWriteArrayList<CurrentMedia?>()
+        var currentServerMedia: CurrentMedia? = null
+        var nextSignInMedia: CurrentMedia? = null
         var failNextReconnect = false
         var gateEntered: CompletableDeferred<Unit>? = null
         var nextMediaGate: CompletableDeferred<Unit>? = null
@@ -956,6 +1110,7 @@ class NowPlayingMonitorTest {
                     username = request.email.substringBefore('@'),
                     email = request.email,
                     presence = request.initialPresence,
+                    currentMedia = nextSignInMedia,
                 ),
             )
         }
@@ -971,7 +1126,16 @@ class NowPlayingMonitorTest {
                 gateEntered = null
                 gate.await()
             }
+            currentServerMedia = media
             mediaPublications += media
+        }
+        override suspend fun changeCurrentMediaIfMatches(
+            media: CurrentMedia?,
+            expectedCurrent: CurrentMedia?,
+        ): Boolean {
+            if (currentServerMedia != expectedCurrent) return false
+            changeCurrentMedia(media)
+            return true
         }
         override suspend fun changeDisplayPicture(image: ByteArray?) = Unit
         override suspend fun sendMessage(

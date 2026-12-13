@@ -135,8 +135,8 @@ internal object NowPlayingAppDiscovery {
         fun record(packageName: String?, resolvedLabel: CharSequence?) {
             val pkg = packageName?.trim().orEmpty()
             if (pkg.isEmpty() || pkg.equals(context.packageName, ignoreCase = true)) return
-            val label = resolvedLabel?.toString()?.trim()?.takeIf(String::isNotEmpty)
-                ?: resolveLabel(pm, pkg)
+            val label = resolveLabel(pm, pkg)
+                ?: resolvedLabel?.toString()?.trim()?.takeIf(String::isNotEmpty)
             val existing = discovered[pkg]
             if (existing == null) {
                 discovered[pkg] = DiscoverableMediaApp(

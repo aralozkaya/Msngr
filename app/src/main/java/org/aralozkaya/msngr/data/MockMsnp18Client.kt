@@ -393,7 +393,18 @@ class MockMsnp18Client(
     }
 
     override suspend fun changeCurrentMedia(media: CurrentMedia?) {
+        synchronized(sessionLock) {
+            currentMedia = media
+        }
+    }
+
+    override suspend fun changeCurrentMediaIfMatches(
+        media: CurrentMedia?,
+        expectedCurrent: CurrentMedia?,
+    ): Boolean = synchronized(sessionLock) {
+        if (currentMedia != expectedCurrent) return false
         currentMedia = media
+        true
     }
 
     override suspend fun changeDisplayPicture(image: ByteArray?) {

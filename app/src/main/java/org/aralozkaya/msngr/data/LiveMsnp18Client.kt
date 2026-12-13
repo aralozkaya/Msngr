@@ -319,6 +319,7 @@ internal class LiveMsnp18Client(
     @Volatile private var currentPresence = Presence.Online
     private var currentPersonalMessage = ""
     @Volatile private var currentMedia: CurrentMedia? = null
+    private var mediaStateVersion: Long = 0L
     private var storagePersonalStatus: String? = null
     private var storagePersonalStatusConfirmed = false
     private var receivedLivePersonalMessage = false
@@ -626,16 +627,16 @@ internal class LiveMsnp18Client(
         if (signedInEmail.isEmpty()) return
         personalMessageMutex.withLock {
             if (signedInEmail.isEmpty()) return@withLock
-            val changed = synchronized(mediaStateLock) {
-                if (currentMedia == media) {
-                    false
-                } else {
-                    currentMedia = media
-                    true
-                }
+            val mediaEpoch = synchronized(mediaStateLock) {
+                if (currentMedia == media) return@withLock
+                mediaStateVersion
             }
-            if (changed) {
-                sendCurrentPersonalMessage(mediaOverride = media)
+            sendCurrentPersonalMessage(mediaOverride = media)
+            synchronized(mediaStateLock) {
+                if (mediaStateVersion == mediaEpoch) {
+                    currentMedia = media
+                    mediaStateVersion++
+                }
             }
         }
     }
@@ -647,20 +648,20 @@ internal class LiveMsnp18Client(
         if (signedInEmail.isEmpty()) return false
         return personalMessageMutex.withLock {
             if (signedInEmail.isEmpty()) return@withLock false
-            var matched = false
             var changed = false
-            synchronized(mediaStateLock) {
-                if (currentMedia == expectedCurrent) {
-                    matched = true
-                    if (currentMedia != media) {
-                        currentMedia = media
-                        changed = true
-                    }
-                }
+            val mediaEpoch = synchronized(mediaStateLock) {
+                if (currentMedia != expectedCurrent) return@withLock false
+                changed = currentMedia != media
+                mediaStateVersion
             }
-            if (!matched) return@withLock false
             if (changed) {
                 sendCurrentPersonalMessage(mediaOverride = media)
+                synchronized(mediaStateLock) {
+                    if (mediaStateVersion == mediaEpoch) {
+                        currentMedia = media
+                        mediaStateVersion++
+                    }
+                }
             }
             true
         }
@@ -3291,6 +3292,7 @@ internal class LiveMsnp18Client(
                 val incomingMedia = Msnp18Protocol.parseCurrentMedia(payload)
                 synchronized(mediaStateLock) {
                     currentMedia = incomingMedia
+                    mediaStateVersion++
                 }
                 signedInIdentity?.let {
                     mutableEvents.tryEmit(MessengerEvent.OwnCurrentMediaChanged(it, incomingMedia))
@@ -4534,6 +4536,7 @@ internal class LiveMsnp18Client(
         currentPersonalMessage = ""
         synchronized(mediaStateLock) {
             currentMedia = null
+            mediaStateVersion++
         }
         storagePersonalStatus = null
         storagePersonalStatusConfirmed = false

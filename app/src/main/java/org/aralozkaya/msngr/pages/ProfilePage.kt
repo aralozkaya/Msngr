@@ -691,7 +691,7 @@ internal fun ProfilePage(
                                                                 stringResource(R.string.profile_now_playing_no_apps_selected)
                                                             packages.size == 1 -> {
                                                                 val pkg = packages.single()
-                                                                remember(pkg) {
+                                                                remember(pkg, nowPlayingDiscoveryRefreshTick) {
                                                                     activeNowPlayingController
                                                                         .discoverMediaApps()
                                                                         .firstOrNull { it.packageName == pkg }

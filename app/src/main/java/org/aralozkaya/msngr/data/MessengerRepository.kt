@@ -678,6 +678,7 @@ class MessengerRepository(
                     throw IllegalStateException("Could not sign you out of all other places. ${error.message.orEmpty()}", error)
                 }
             }
+            var committedProfile = profile
             withContext(Dispatchers.IO) {
                 synchronized(sessionLock) {
                     requireCurrentSession(generation)
@@ -695,11 +696,17 @@ class MessengerRepository(
                         existingObserved.account == account &&
                         existingObserved.sequence > observedSeqBeforeSignIn
                     ) {
-                        mutableProfile.value = profile.copy(currentMedia = existingObserved.media)
+                        committedProfile = profile.copy(currentMedia = existingObserved.media)
+                        mutableProfile.value = committedProfile
                     } else {
-                        mutableProfile.value = profile
-                        if (profile.currentMedia != null &&
-                            (existingObserved?.account != account || existingObserved.media != profile.currentMedia)
+                        committedProfile = profile
+                        mutableProfile.value = committedProfile
+                        val shouldUpdateObservation =
+                            existingObserved?.account != account ||
+                                existingObserved.media != profile.currentMedia
+                        if (shouldUpdateObservation &&
+                            (profile.currentMedia != null ||
+                                (existingObserved?.account == account && existingObserved.media != null))
                         ) {
                             mutableObservedAccountMedia.value = ObservedAccountMedia(
                                 sequence = observedMediaSequence.incrementAndGet(),
@@ -742,7 +749,7 @@ class MessengerRepository(
                     startOfflineMessageDelivery(account)
                 }
             }
-            return Result.success(profile)
+            return Result.success(committedProfile)
         } catch (error: Exception) {
             synchronized(sessionLock) {
                 if (pendingSignInGeneration == generation) {
