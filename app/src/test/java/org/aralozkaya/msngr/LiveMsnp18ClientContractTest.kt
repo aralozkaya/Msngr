@@ -200,6 +200,40 @@ class LiveMsnp18ClientContractTest {
         } finally { client.close() }
     }
 
+    @Test fun newAnnouncementDuringFinalTileReadStopsRemovalFallback() = runBlocking {
+        val notification = ContractNotificationTransport(email)
+        val original = mockDisplayPictureBytes()
+        val replacement = MsnDisplayPicture.create(email, original + byteArrayOf(1))
+        var deleting = false
+        var updates = 0
+        lateinit var client: LiveMsnp18Client
+        client = LiveMsnp18Client(transport = notification,
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList()) },
+            fetchStorageProfile = { _, _ -> StorageProfile(expressionProfileResourceId = "expression",
+                photoResourceId = "photo", displayPictureUrl = "https://example.test/tile") },
+            fetchDisplayPicture = { _, _ ->
+                if (deleting) {
+                    withTimeout(2_000) {
+                        val received = async(start = CoroutineStart.UNDISPATCHED) {
+                            client.events.first { it is MessengerEvent.OwnDisplayPictureChanged }
+                        }
+                        notification.deliver(MsnpCommand("NLN", parameters = listOf(
+                            "NLN", "1:$email", "You", "0:0", replacement.toEncodedValue())))
+                        received.await()
+                    }
+                }
+                original
+            },
+            removeStorageDisplayPicture = { _, _, _, _ -> deleting = true },
+            updateStorageDisplayPicture = { _, _, _, _ -> updates++ })
+        try {
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            assertTrue(runCatching { client.changeDisplayPicture(null) }.exceptionOrNull() is IllegalStateException)
+            assertEquals(0, updates)
+        } finally { client.close() }
+    }
+
     @Test fun pictureMutationRefreshesThePhotoResourceAfterAnotherEndpointReplacesIt() = runBlocking {
         val notification = ContractNotificationTransport(email)
         val bytes = mockDisplayPictureBytes()
@@ -2146,6 +2180,48 @@ class LiveMsnp18ClientContractTest {
         } finally {
             client.close()
         }
+    }
+
+    @Test
+    fun clearedStorageTileCancelsOldDownloadButAllowsLaterAnnouncements() = runBlocking {
+        val notification = ContractNotificationTransport(email)
+        val original = mockDisplayPictureBytes()
+        val replacement = original + byteArrayOf(1)
+        val started = CompletableDeferred<Unit>()
+        val cancelled = CompletableDeferred<Unit>()
+        val attempts = AtomicInteger()
+        val client = LiveMsnp18Client(transport = notification,
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(listOf(contact),
+                contactStorageIds = mapOf(contact.id to "stored-contact")) },
+            fetchStorageProfile = { _, _ -> StorageProfile() },
+            fetchDisplayPicture = { url, _ -> when {
+                url.endsWith("/static") -> ClearedUserTile.bytes()
+                url.endsWith("/old.png") -> {
+                    attempts.incrementAndGet()
+                    started.complete(Unit)
+                    try { kotlinx.coroutines.awaitCancellation() } finally { cancelled.complete(Unit) }
+                }
+                url.endsWith("/new.png") -> replacement
+                else -> null
+            } },
+            initialContactPictureRefreshDelayMillis = 60_000)
+        fun announce(bytes: ByteArray, path: String) = notification.deliver(MsnpCommand("NLN",
+            parameters = listOf("NLN", "1:${contact.email}", "Contact", Msnp18Protocol.CLIENT_IDENTITY,
+                MsnDisplayPicture.create(contact.email, bytes).copy(url1 = "https://example.test/$path").toEncodedValue())))
+        try {
+            client.setAppInForeground(false)
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            announce(original, "old.png")
+            withTimeout(2_000) { started.await() }
+            client.refreshContactPicture(contact.id)
+            withTimeout(2_000) { cancelled.await() }
+            assertNull(client.contacts.value.single().avatarUri)
+            announce(replacement, "new.png")
+            withTimeout(2_000) { client.contacts.first { it.single().avatarUri != null } }
+            assertEquals(1, attempts.get())
+            assertEquals(replacement.displayPictureDataUri(), client.contacts.value.single().avatarUri)
+        } finally { client.close() }
     }
 
     @Test

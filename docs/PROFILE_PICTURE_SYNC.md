@@ -67,10 +67,15 @@ URLs or HTTP URLs from the same origin as the configuration.
 
 Msngr first requests deletion and checks `GetProfile` up to three times. If the same
 photo is still attached with unchanged resource IDs and bytes, Msngr uses
-`UpdateDocument` to replace it with a transparent 96×96 PNG. This check also
-applies to custom servers.
-It verifies the result before advertising `CHG` with `0`. Only the exact marker
-bytes count as a cleared tile on sign-in, refresh and contact tile downloads.
+`UpdateDocument` to replace it with a transparent 96×96 PNG. The same checks
+apply to custom servers. Msngr stops the fallback if another endpoint announces
+a replacement and verifies the result before advertising `CHG` with `0`.
+Without a server-side conditional write, an unannounced edit between the final
+read and the write can still be overwritten.
+
+Only the exact marker bytes count as a cleared tile on sign-in, refresh and
+contact tile downloads. Accepting a cleared contact tile cancels the old download
+and discards the old announcement. New announcements can still supply a picture.
 Other clients may show a blank tile. This changes the active picture and cannot
 guarantee deletion of historical files held by the provider.
 
