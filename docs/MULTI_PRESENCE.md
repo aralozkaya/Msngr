@@ -101,3 +101,35 @@ presence, and a successful retry after explicitly changing presence.
 LiveMsnp18ClientContractTest also covers desktop replies, desktop-created switchboards
 with initial or delayed contact joins, saved history, formatting, unread counts,
 incoming alerts, and blocked contacts.
+
+## Listening status (`<CurrentMedia>`) across sessions
+
+MSNP18 publishes `<CurrentMedia>` inside account-level `UUX Data` / `UBX Data` payloads alongside
+`<PSM>`. Server implementations such as Escargot store media at the account level and do not
+reliably distinguish which endpoint originally sent the active track when two clients are signed in.
+
+To coordinate multiple clients safely without losing another device's listening status:
+
+- **Latest playback event wins:** `NowPlayingController` tracks each Android media session's state
+  and track identity. Only a fresh playback start, track change, or resume from an inactive state
+  replaces an active track from another client. Duplicate metadata callbacks, buffering transitions
+  (`Transitioning`), reconnections, and personal message or display picture `UUX` updates preserve
+  the latest observed account media.
+- **Non-destructive clearing and settings changes:** Pausing local playback, losing notification
+  access, or disabling **Show what I'm listening to** clears `<CurrentMedia>` only when this device
+  is the unambiguous owner of the current track. Changing the per-app source filter updates the
+  local preview immediately and only republishes or clears when this device owns the account status.
+- **Upgrade setup pause:** Accounts that already had sharing enabled before per-app filtering was
+  added pause local `<CurrentMedia>` publication and clearing (including during background sign-in
+  and reconnection) until the user confirms **All apps**, saves **Selected apps only** (including
+  an explicit empty selection), or chooses **Turn off sharing**.
+- **Known limit with identical tracks:** Because `<CurrentMedia>` carries no reliable client
+  provenance, if another signed-in device publishes the same track that this device already
+  published (or already owns it when this device starts the same track), Msngr treats ownership as
+  ambiguous and avoids a destructive clear on pause or disable. This can leave that shared title
+  visible until another client clears or replaces it.
+
+`NowPlayingMonitorTest`, `LiveMsnp18ClientContractTest`, and `NowPlayingUiInstrumentedTest`
+verify per-app filtering, upgrade setup gating, incoming `UBX` preservation across `PSM`/picture
+updates, and the multi-client playback sequence using in-memory transports and synthetic media
+sessions.

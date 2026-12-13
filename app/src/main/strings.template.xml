@@ -1388,6 +1388,52 @@
     <string name="profile_now_playing_open_settings"></string>
     <!-- Reference (en): Could not open system settings on this device. -->
     <string name="profile_now_playing_settings_unavailable"></string>
+    <!-- Reference (en): Share from -->
+    <string name="profile_now_playing_sources_title"></string>
+    <!-- Reference (en): No apps selected -->
+    <string name="profile_now_playing_no_apps_selected"></string>
+    <!-- Reference (en):  -->
+    <string name="profile_now_playing_selected_count_before_number"></string>
+    <!-- Reference (en): apps selected -->
+    <string name="profile_now_playing_selected_count_after_number"></string>
+    <!-- Reference (en): No apps selected. Choose at least one app to share listening status from this device. -->
+    <string name="profile_now_playing_empty_selection_hint"></string>
+    <!-- Reference (en): Playing on this device -->
+    <string name="profile_now_playing_local_preview"></string>
+    <!-- Reference (en): Nothing is playing on this device. -->
+    <string name="profile_now_playing_nothing_playing_local"></string>
+    <!-- Reference (en): Sharing from another device -->
+    <string name="profile_now_playing_remote_sharing"></string>
+    <!-- Reference (en): Choose media apps -->
+    <string name="now_playing_picker_title"></string>
+    <!-- Reference (en): Enable sharing -->
+    <string name="now_playing_picker_enable"></string>
+    <!-- Reference (en): Save -->
+    <string name="now_playing_picker_save"></string>
+    <!-- Reference (en): All apps -->
+    <string name="now_playing_mode_all_apps"></string>
+    <!-- Reference (en): Share from any media app playing on this device -->
+    <string name="now_playing_mode_all_apps_summary"></string>
+    <!-- Reference (en): Selected apps only -->
+    <string name="now_playing_mode_selected_apps"></string>
+    <!-- Reference (en): Only share from apps you check below -->
+    <string name="now_playing_mode_selected_apps_summary_you_singular"></string>
+    <!-- Reference (en): No media apps were detected yet. -->
+    <string name="now_playing_picker_no_apps_found"></string>
+    <!-- Reference (en): Playing now -->
+    <string name="now_playing_app_active_session"></string>
+    <!-- Reference (en): Saved app (%1$s) -->
+    <string name="now_playing_app_saved"></string>
+    <!-- Reference (en): If a player is missing, start playing something in it so Msngr can detect its media session. -->
+    <string name="now_playing_picker_missing_hint"></string>
+    <!-- Reference (en): Choose which apps share what you\'re listening to -->
+    <string name="now_playing_upgrade_title_you_singular"></string>
+    <!-- Reference (en): Msngr now lets you choose which apps can share your listening status. Sharing from this device is paused until you choose. -->
+    <string name="now_playing_upgrade_body_you_singular"></string>
+    <!-- Reference (en): Choose apps to share -->
+    <string name="now_playing_upgrade_picker_title"></string>
+    <!-- Reference (en): Turn off sharing -->
+    <string name="now_playing_upgrade_turn_off"></string>
     <!-- Reference (en): Display picture changed -->
     <string name="display_picture_conflict_title"></string>
     <!-- Reference (en): Messenger has a different display picture. Choose which one to keep. -->

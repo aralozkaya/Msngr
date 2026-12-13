@@ -40,7 +40,7 @@ internal suspend fun Context.restoreSignedInProfile(
     } else {
         presence
     }
-    val mergedProfile = merged.profile.copy(presence = livePresence)
+    val mergedProfile = merged.profile.copy(presence = livePresence, currentMedia = null)
     repository.setLocalProfile(
         profile = mergedProfile,
         publishStoredSettings = true,

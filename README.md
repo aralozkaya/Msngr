@@ -59,7 +59,8 @@ Made by **Aral Özkaya**, with AI assistance. [More on that below.](#made-with-a
   messages, including preset colors, custom colors, and gradients.
   Rendering on other clients depends on their support for Messenger Plus! formatting.
 - **Show what you're listening to.** Optionally share the song currently playing on your device
-  using classic MSNP `<CurrentMedia>` presence (off by default, per account, in **Edit profile**).
+  using classic MSNP `<CurrentMedia>` presence (off by default, per account, in **Edit profile**),
+  from either **All apps** or **Selected apps only**.
   Your saved personal message stays intact and reappears automatically when playback pauses or
   stops. See the [Notification access note](#what-im-listening-to-and-notification-access) below.
 - **Manage your contacts.** Add people by Messenger email address, handle contact requests,
@@ -364,6 +365,14 @@ Msngr narrows this permission to the least privilege Android allows:
   `disabled_filter_types="conversations|alerting|silent|ongoing"`, opting out of all four Android
   notification categories (`Real-time`, `Conversations`, `Notifications`, and `Silent`) so Android
   locks them off in **Notification access** settings and withholds notification payloads.
+- **Per-account source filtering:** Choose **All apps** or **Selected apps only** per account
+  when enabling the feature (and on first launch after upgrading if sharing was already enabled).
+  Saving an empty app list pauses local sharing while keeping the setting enabled and preserving your
+  personal message. Msngr uses targeted `<queries>` intents and active media sessions for app
+  discovery instead of broad package-query permissions.
+- **Multi-client coordination:** When multiple Messenger clients are signed in to the same account,
+  Msngr follows the latest playback event so pausing, reconnecting, or changing local app filters
+  does not overwrite or clear a newer track shared from another device.
 - **Ephemeral presence:** Active track metadata is sent only as MSNP `<CurrentMedia>` presence
   (never saved into your personal message or stored on disk) and clears automatically when playback
   pauses or stops, when you turn the toggle off, or when you sign out.
