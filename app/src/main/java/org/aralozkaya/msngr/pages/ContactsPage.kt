@@ -94,6 +94,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.annotation.StringRes
 import androidx.compose.ui.res.stringResource
+import androidx.core.content.edit
+import org.aralozkaya.msngr.AccountPreferences
 import org.aralozkaya.msngr.CompactSearchField
 import org.aralozkaya.msngr.ContactProfileActivity
 import org.aralozkaya.msngr.EmoticonPrefs
@@ -103,6 +105,7 @@ import org.aralozkaya.msngr.LocalLayoutSettings
 import org.aralozkaya.msngr.MessengerPlusEditorController
 import org.aralozkaya.msngr.MsnEmoticonText
 import org.aralozkaya.msngr.R
+import org.aralozkaya.msngr.SessionPrefs
 import org.aralozkaya.msngr.UserProfileSnapshot
 import org.aralozkaya.msngr.data.Contact
 import org.aralozkaya.msngr.data.ContactCategory
@@ -119,6 +122,9 @@ import org.aralozkaya.msngr.pages.components.LoggedInUserProfileCard
 import org.aralozkaya.msngr.pages.components.PageContentList
 import org.aralozkaya.msngr.withExpandedMsnMenuTokens
 import java.util.Locale
+
+private const val KEY_SORT = "sort"
+private const val KEY_HIDE_OFFLINE = "hide_offline"
 
 internal enum class ContactSort(@param:StringRes val labelRes: Int) {
     Status(R.string.contacts_sort_status), Name(R.string.contacts_sort_name),
@@ -175,8 +181,16 @@ fun ContactsPage(
     onDeleteCategory: ((ContactCategory) -> Unit)? = null,
 ) {
     val context = LocalContext.current
-    var sort by rememberSaveable { mutableStateOf(ContactSort.Status) }
-    var hideOffline by rememberSaveable { mutableStateOf(false) }
+    val prefs = remember(context, SessionPrefs.activeAccount()) {
+        AccountPreferences.preferences(context, AccountPreferences.CONTACT_LIST)
+    }
+    var sort by remember(prefs) {
+        val saved = prefs.getString(KEY_SORT, null)
+        mutableStateOf(ContactSort.entries.find { it.name == saved } ?: ContactSort.Status)
+    }
+    var hideOffline by remember(prefs) {
+        mutableStateOf(prefs.getBoolean(KEY_HIDE_OFFLINE, false))
+    }
     var showSortOptions by rememberSaveable { mutableStateOf(false) }
     val expandedSections = remember { mutableStateMapOf<String, Boolean>() }
     val searchFieldState = rememberSaveable(saver = TextFieldState.Saver) { TextFieldState() }
@@ -497,8 +511,14 @@ fun ContactsPage(
         ContactSortSheet(
             sort = sort,
             hideOffline = hideOffline,
-            onSortSelected = { sort = it },
-            onHideOfflineChanged = { hideOffline = it },
+            onSortSelected = { option ->
+                sort = option
+                prefs.edit { putString(KEY_SORT, option.name) }
+            },
+            onHideOfflineChanged = { hide ->
+                hideOffline = hide
+                prefs.edit { putBoolean(KEY_HIDE_OFFLINE, hide) }
+            },
             onDismissRequest = { showSortOptions = false },
         )
     }

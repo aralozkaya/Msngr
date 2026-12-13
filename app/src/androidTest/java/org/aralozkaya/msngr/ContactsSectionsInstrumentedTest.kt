@@ -6,6 +6,8 @@ import androidx.test.filters.SdkSuppress
 import android.widget.EditText
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.semantics.SemanticsActions
@@ -33,13 +35,16 @@ import androidx.test.espresso.Espresso.onView
 import androidx.test.espresso.Espresso.pressBack
 import androidx.test.espresso.matcher.ViewMatchers.withContentDescription
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
 import org.aralozkaya.msngr.data.Contact
 import org.aralozkaya.msngr.enums.Presence
 import org.aralozkaya.msngr.pages.ContactsPage
 import org.aralozkaya.msngr.pages.components.LoggedInUserProfileCard
 import org.aralozkaya.msngr.ui.theme.MsngrTheme
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -48,6 +53,15 @@ import org.junit.runner.RunWith
 @SdkSuppress(minSdkVersion = Build.VERSION_CODES.O)
 class ContactsSectionsInstrumentedTest {
     @get:Rule val compose = createComposeRule()
+    private val pageGeneration = mutableIntStateOf(0)
+
+    @Before
+    @After
+    fun resetContactListPreferences() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        AccountPreferences.preferences(context, AccountPreferences.CONTACT_LIST).edit().clear().apply()
+    }
+
     private val contacts = listOf(
         Contact("group-a", "Alpha group", "a@live.com", Presence.Offline, isGroup = true),
         Contact("group-z", "Zulu group", "z@live.com", Presence.Online, isGroup = true),
@@ -68,7 +82,7 @@ class ContactsSectionsInstrumentedTest {
         compose.onNodeWithText("Alice").performScrollTo().assertIsDisplayed()
     }
 
-    @Test fun sharedSortAndOfflineFilterApplyToBothSections() {
+    @Test fun sharedSortAndOfflineFilterSurvivePageRecreation() {
         showContacts()
         assertAbove("Zulu group", "Alpha group")
         assertAbove("Zoe", "Alice")
@@ -76,11 +90,13 @@ class ContactsSectionsInstrumentedTest {
         compose.onNodeWithContentDescription("Close sort options").assertDoesNotExist()
         compose.onNodeWithText("Name").performClick()
         compose.onNodeWithContentDescription("Close sheet").performClick()
+        compose.runOnIdle { pageGeneration.intValue++ }
         assertAbove("Alpha group", "Zulu group")
         assertAbove("Alice", "Zoe")
         compose.onNodeWithTag("contacts_sort_button").performScrollTo().performClick()
         compose.onNodeWithTag("hide_offline_contacts").performClick()
         compose.onNodeWithContentDescription("Close sheet").performClick()
+        compose.runOnIdle { pageGeneration.intValue++ }
         compose.onNodeWithText("Alpha group").assertDoesNotExist()
         compose.onNodeWithText("Alice").assertDoesNotExist()
         compose.onNodeWithText("Zulu group").assertIsDisplayed()
@@ -415,9 +431,11 @@ class ContactsSectionsInstrumentedTest {
     ) {
         compose.setContent {
             MsngrTheme {
-                ContactsPage(PaddingValues(), TopAppBarDefaults.exitUntilCollapsedScrollBehavior(), contacts,
-                    UserProfileSnapshot("Me", "me@example.com", Presence.Online), {}, {}, {}, {}, { _, _ -> },
-                    lastMessageTimes = lastMessageTimes)
+                key(pageGeneration.intValue) {
+                    ContactsPage(PaddingValues(), TopAppBarDefaults.exitUntilCollapsedScrollBehavior(), contacts,
+                        UserProfileSnapshot("Me", "me@example.com", Presence.Online), {}, {}, {}, {}, { _, _ -> },
+                        lastMessageTimes = lastMessageTimes)
+                }
             }
         }
     }
