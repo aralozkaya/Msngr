@@ -13,17 +13,27 @@ import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import org.aralozkaya.msngr.notifications.InAppNotificationHost
+import org.aralozkaya.msngr.pages.components.NowPlayingUpgradePromptHost
 import org.aralozkaya.msngr.ui.theme.MsngrTheme
 
 abstract class MsngrActivity : ComponentActivity() {
     protected open val observesConnectionLoss: Boolean = true
+    protected open val showsNowPlayingUpgradePrompt: Boolean
+        get() = observesConnectionLoss
 
     override fun onPostCreate(savedInstanceState: Bundle?) {
         super.onPostCreate(savedInstanceState)
         // Add after the activity's content so every authenticated screen shares the same banner.
         findViewById<ViewGroup>(android.R.id.content).addView(ComposeView(this).apply {
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
-            setContent { MsngrTheme(fillWindowSurface = false, updateSystemBars = false) { InAppNotificationHost() } }
+            setContent {
+                MsngrTheme(fillWindowSurface = false, updateSystemBars = false) {
+                    InAppNotificationHost()
+                    if (showsNowPlayingUpgradePrompt) {
+                        NowPlayingUpgradePromptHost()
+                    }
+                }
+            }
         }, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
     }
 

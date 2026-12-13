@@ -317,7 +317,7 @@ internal class LiveMsnp18Client(
     private var switchboardFallbackPort = DEFAULT_SWITCHBOARD_PORT
     @Volatile private var currentPresence = Presence.Online
     private var currentPersonalMessage = ""
-    private var currentMedia: CurrentMedia? = null
+    @Volatile private var currentMedia: CurrentMedia? = null
     private var storagePersonalStatus: String? = null
     private var storagePersonalStatusConfirmed = false
     private var receivedLivePersonalMessage = false
@@ -1052,7 +1052,11 @@ internal class LiveMsnp18Client(
         lastAdvertisedDisplayPictureHash = advertisedHash
         if (pictureContentChanged) {
             // Re-publish the rest of the presence data as the Messenger-era clients did.
-            sendCurrentPersonalMessage()
+            personalMessageMutex.withLock {
+                if (signedInEmail.isNotEmpty()) {
+                    sendCurrentPersonalMessage()
+                }
+            }
         }
     }
 

@@ -19,9 +19,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -75,20 +77,24 @@ import org.aralozkaya.msngr.MessengerPlusEditorSyntax
 import org.aralozkaya.msngr.MessengerPlusProfileField
 import org.aralozkaya.msngr.NowPlayingAccess
 import org.aralozkaya.msngr.NowPlayingController
+import org.aralozkaya.msngr.NowPlayingSourceMode
 import org.aralozkaya.msngr.R
 import org.aralozkaya.msngr.appContainer
 import org.aralozkaya.msngr.createDisplayPictureCaptureUri
 import org.aralozkaya.msngr.deleteDisplayPictureCapture
 import org.aralozkaya.msngr.displayPictureSync
 import org.aralozkaya.msngr.displayPictureDataUri
+import org.aralozkaya.msngr.formatLocalizedInt
 import org.aralozkaya.msngr.inspectCapturedDisplayPicture
 import org.aralozkaya.msngr.inspectDisplayPicture
 import org.aralozkaya.msngr.localizeUserMessage
 import org.aralozkaya.msngr.messengerPlusPlainText
 import org.aralozkaya.msngr.nowPlayingController
+import org.aralozkaya.msngr.numberSentenceResource
 import org.aralozkaya.msngr.pages.components.Avatar
 import org.aralozkaya.msngr.pages.components.ExpandableSettingsGroup
 import org.aralozkaya.msngr.pages.components.LoadingButtonContent
+import org.aralozkaya.msngr.pages.components.NowPlayingSourcePickerDialog
 import org.aralozkaya.msngr.pages.components.PageContentList
 import org.aralozkaya.msngr.pages.components.icon
 import org.aralozkaya.msngr.rememberEmoticonSheetState
@@ -120,12 +126,19 @@ internal fun ProfilePage(
     val initial = remember(repository) { repository.profile.value }
     var showNowPlayingPermissionDialog by rememberSaveable { mutableStateOf(false) }
     var pendingEnableNowPlaying by rememberSaveable { mutableStateOf(false) }
+    var pendingFirstUsePickerAfterAccess by rememberSaveable { mutableStateOf(false) }
+    var showNowPlayingSourcePicker by rememberSaveable { mutableStateOf(false) }
     var showNowPlayingSettingsError by rememberSaveable { mutableStateOf(false) }
     DisposableEffect(lifecycleOwner, activeNowPlayingController) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 activeNowPlayingController.refreshState()
-                if (pendingEnableNowPlaying) {
+                if (pendingFirstUsePickerAfterAccess) {
+                    pendingFirstUsePickerAfterAccess = false
+                    if (activeNowPlayingController.hasNotificationAccess()) {
+                        showNowPlayingSourcePicker = true
+                    }
+                } else if (pendingEnableNowPlaying) {
                     pendingEnableNowPlaying = false
                     if (activeNowPlayingController.hasNotificationAccess()) {
                         activeNowPlayingController.setEnabled(true)
@@ -353,7 +366,13 @@ internal fun ProfilePage(
                 Button(
                     onClick = {
                         showNowPlayingPermissionDialog = false
-                        pendingEnableNowPlaying = true
+                        if (nowPlayingState.isConfigured) {
+                            pendingEnableNowPlaying = true
+                            pendingFirstUsePickerAfterAccess = false
+                        } else {
+                            pendingFirstUsePickerAfterAccess = true
+                            pendingEnableNowPlaying = false
+                        }
                         openNotificationAccess()
                     },
                     shapes = ButtonDefaults.shapes(),
@@ -367,6 +386,40 @@ internal fun ProfilePage(
                     Text(stringResource(R.string.common_cancel))
                 }
             },
+        )
+    }
+
+    if (showNowPlayingSourcePicker) {
+        val pickerApps = remember(
+            showNowPlayingSourcePicker,
+            nowPlayingState.selectedPackages,
+            nowPlayingState.activeSessionPackages,
+        ) {
+            activeNowPlayingController.discoverMediaApps()
+        }
+        NowPlayingSourcePickerDialog(
+            initialMode = nowPlayingState.sourceMode ?: NowPlayingSourceMode.AllApps,
+            initialSelectedPackages = nowPlayingState.selectedPackages,
+            apps = pickerApps,
+            showModeSelector = true,
+            stateKey = "profile:${nowPlayingState.accountKey.orEmpty()}:${nowPlayingState.isConfigured}",
+            title = stringResource(R.string.now_playing_picker_title),
+            confirmLabel = stringResource(
+                if (nowPlayingState.isConfigured) {
+                    R.string.now_playing_picker_save
+                } else {
+                    R.string.now_playing_picker_enable
+                },
+            ),
+            onConfirm = { mode, packages ->
+                showNowPlayingSourcePicker = false
+                if (nowPlayingState.enabled && nowPlayingState.isConfigured) {
+                    activeNowPlayingController.updateSourceSelection(mode, packages)
+                } else {
+                    activeNowPlayingController.confirmSourceAndEnable(mode, packages)
+                }
+            },
+            onDismiss = { showNowPlayingSourcePicker = false },
         )
     }
 
@@ -552,13 +605,21 @@ internal fun ProfilePage(
                                         onCheckedChange = { wantEnabled ->
                                             showNowPlayingSettingsError = false
                                             if (wantEnabled) {
-                                                if (activeNowPlayingController.hasNotificationAccess()) {
+                                                val hasAccess = activeNowPlayingController.hasNotificationAccess()
+                                                if (!nowPlayingState.isConfigured) {
+                                                    if (hasAccess) {
+                                                        showNowPlayingSourcePicker = true
+                                                    } else {
+                                                        showNowPlayingPermissionDialog = true
+                                                    }
+                                                } else if (hasAccess) {
                                                     activeNowPlayingController.setEnabled(true)
                                                 } else {
                                                     showNowPlayingPermissionDialog = true
                                                 }
                                             } else {
                                                 pendingEnableNowPlaying = false
+                                                pendingFirstUsePickerAfterAccess = false
                                                 activeNowPlayingController.setEnabled(false)
                                             }
                                         },
@@ -593,72 +654,182 @@ internal fun ProfilePage(
                                                 )
                                             }
                                         } else null
-                                    when {
-                                        !nowPlayingState.enabled && showNowPlayingSettingsError -> {
-                                            SegmentedListItem(
-                                                shapes = shapes,
-                                                colors = colors,
-                                            ) {
-                                                errorSupportingContent?.invoke()
-                                            }
+                                    if (!nowPlayingState.enabled && showNowPlayingSettingsError) {
+                                        SegmentedListItem(
+                                            shapes = shapes,
+                                            colors = colors,
+                                        ) {
+                                            errorSupportingContent?.invoke()
                                         }
-                                        !nowPlayingState.hasNotificationAccess -> {
-                                            SegmentedListItem(
-                                                onClick = {
-                                                    pendingEnableNowPlaying = true
-                                                    openNotificationAccess()
-                                                },
-                                                shapes = shapes,
-                                                colors = colors,
-                                                modifier = Modifier.testTag("profile-now-playing-grant-access"),
-                                                supportingContent = {
-                                                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                                        Text(
-                                                            text = stringResource(R.string.profile_now_playing_access_missing),
-                                                            color = MaterialTheme.colorScheme.error,
-                                                        )
-                                                        errorSupportingContent?.invoke()
+                                    } else {
+                                        val detectedMedia = nowPlayingState.detectedMedia
+                                        val remoteMedia = nowPlayingState.accountMedia
+                                        val showSourceRow = nowPlayingState.isConfigured
+                                        val showRemoteRow = nowPlayingState.isAccountMediaFromOtherClient &&
+                                            remoteMedia != null
+                                        val rowCount = (if (showSourceRow) 1 else 0) + 1 + (if (showRemoteRow) 1 else 0)
+                                        @Composable
+                                        fun rowShapes(index: Int) = ListItemDefaults
+                                            .segmentedShapes(index + 1, rowCount + 1)
+                                            .let { it.copy(selectedShape = it.shape) }
+
+                                        var nextIndex = 0
+                                        Column(
+                                            verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
+                                        ) {
+                                            if (showSourceRow) {
+                                                val sourceSummary = when (nowPlayingState.sourceMode) {
+                                                    NowPlayingSourceMode.AllApps ->
+                                                        stringResource(R.string.now_playing_mode_all_apps)
+                                                    NowPlayingSourceMode.SelectedAppsOnly -> {
+                                                        val packages = nowPlayingState.selectedPackages
+                                                        when {
+                                                            packages.isEmpty() ->
+                                                                stringResource(R.string.profile_now_playing_no_apps_selected)
+                                                            packages.size == 1 -> {
+                                                                val pkg = packages.single()
+                                                                remember(pkg) {
+                                                                    activeNowPlayingController
+                                                                        .discoverMediaApps()
+                                                                        .firstOrNull { it.packageName == pkg }
+                                                                        ?.label ?: pkg
+                                                                }
+                                                            }
+                                                            else ->
+                                                                numberSentenceResource(
+                                                                    R.string.profile_now_playing_selected_count_before_number,
+                                                                    formatLocalizedInt(packages.size),
+                                                                    R.string.profile_now_playing_selected_count_after_number,
+                                                                )
+                                                        }
                                                     }
-                                                },
-                                            ) {
-                                                Text(stringResource(R.string.profile_now_playing_grant_access))
-                                            }
-                                        }
-                                        else -> {
-                                            val detectedMedia = nowPlayingState.detectedMedia
-                                            if (detectedMedia != null) {
+                                                    null -> ""
+                                                }
                                                 SegmentedListItem(
-                                                    shapes = shapes,
+                                                    onClick = { showNowPlayingSourcePicker = true },
+                                                    shapes = rowShapes(nextIndex++),
                                                     colors = colors,
-                                                    modifier = Modifier.testTag("profile-now-playing-preview"),
+                                                    modifier = Modifier.testTag("profile-now-playing-sources"),
                                                     leadingContent = {
                                                         Icon(
-                                                            imageVector = detectedMedia.icon(),
+                                                            imageVector = Icons.Default.Tune,
+                                                            contentDescription = null,
+                                                            tint = MaterialTheme.colorScheme.primary,
+                                                        )
+                                                    },
+                                                    supportingContent = {
+                                                        Text(sourceSummary)
+                                                    },
+                                                ) {
+                                                    Text(stringResource(R.string.profile_now_playing_sources_title))
+                                                }
+                                            }
+
+                                            val statusShapes = rowShapes(nextIndex++)
+                                            when {
+                                                !nowPlayingState.hasNotificationAccess -> {
+                                                    SegmentedListItem(
+                                                        onClick = {
+                                                            pendingEnableNowPlaying = true
+                                                            openNotificationAccess()
+                                                        },
+                                                        shapes = statusShapes,
+                                                        colors = colors,
+                                                        modifier = Modifier.testTag("profile-now-playing-grant-access"),
+                                                        supportingContent = {
+                                                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                                Text(
+                                                                    text = stringResource(R.string.profile_now_playing_access_missing),
+                                                                    color = MaterialTheme.colorScheme.error,
+                                                                )
+                                                                errorSupportingContent?.invoke()
+                                                            }
+                                                        },
+                                                    ) {
+                                                        Text(stringResource(R.string.profile_now_playing_grant_access))
+                                                    }
+                                                }
+                                                nowPlayingState.sourceMode == NowPlayingSourceMode.SelectedAppsOnly &&
+                                                    nowPlayingState.selectedPackages.isEmpty() -> {
+                                                    SegmentedListItem(
+                                                        shapes = statusShapes,
+                                                        colors = colors,
+                                                        modifier = Modifier.testTag("profile-now-playing-empty-selection"),
+                                                        supportingContent = errorSupportingContent,
+                                                    ) {
+                                                        Text(
+                                                            text = stringResource(R.string.profile_now_playing_empty_selection_hint),
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        )
+                                                    }
+                                                }
+                                                detectedMedia != null -> {
+                                                    SegmentedListItem(
+                                                        shapes = statusShapes,
+                                                        colors = colors,
+                                                        modifier = Modifier.testTag("profile-now-playing-preview"),
+                                                        leadingContent = {
+                                                            Icon(
+                                                                imageVector = detectedMedia.icon(),
+                                                                contentDescription = null,
+                                                                tint = MaterialTheme.colorScheme.primary,
+                                                            )
+                                                        },
+                                                        overlineContent = {
+                                                            Text(
+                                                                stringResource(
+                                                                    if (showRemoteRow) {
+                                                                        R.string.profile_now_playing_local_preview
+                                                                    } else {
+                                                                        R.string.profile_now_playing_currently_sharing
+                                                                    },
+                                                                ),
+                                                            )
+                                                        },
+                                                        supportingContent = errorSupportingContent,
+                                                    ) {
+                                                        Text(
+                                                            text = detectedMedia.displayText,
+                                                            maxLines = 2,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                        )
+                                                    }
+                                                }
+                                                else -> {
+                                                    SegmentedListItem(
+                                                        shapes = statusShapes,
+                                                        colors = colors,
+                                                        modifier = Modifier.testTag("profile-now-playing-empty"),
+                                                        supportingContent = errorSupportingContent,
+                                                    ) {
+                                                        Text(
+                                                            text = stringResource(R.string.profile_now_playing_nothing_playing_you_singular),
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        )
+                                                    }
+                                                }
+                                            }
+
+                                            if (showRemoteRow) {
+                                                SegmentedListItem(
+                                                    shapes = rowShapes(nextIndex),
+                                                    colors = colors,
+                                                    modifier = Modifier.testTag("profile-now-playing-remote-status"),
+                                                    leadingContent = {
+                                                        Icon(
+                                                            imageVector = Icons.Default.Devices,
                                                             contentDescription = null,
                                                             tint = MaterialTheme.colorScheme.primary,
                                                         )
                                                     },
                                                     overlineContent = {
-                                                        Text(stringResource(R.string.profile_now_playing_currently_sharing))
+                                                        Text(stringResource(R.string.profile_now_playing_remote_sharing))
                                                     },
-                                                    supportingContent = errorSupportingContent,
                                                 ) {
                                                     Text(
-                                                        text = detectedMedia.displayText,
+                                                        text = remoteMedia.displayText,
                                                         maxLines = 2,
                                                         overflow = TextOverflow.Ellipsis,
-                                                    )
-                                                }
-                                            } else {
-                                                SegmentedListItem(
-                                                    shapes = shapes,
-                                                    colors = colors,
-                                                    modifier = Modifier.testTag("profile-now-playing-empty"),
-                                                    supportingContent = errorSupportingContent,
-                                                ) {
-                                                    Text(
-                                                        text = stringResource(R.string.profile_now_playing_nothing_playing_you_singular),
-                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                     )
                                                 }
                                             }
