@@ -15,6 +15,21 @@ import java.net.InetSocketAddress
 import java.net.URL
 
 class MsnpClientConfigTest {
+    @Test fun httpConfigRedirectKeepsHttpAdsButValidatesStorageAgainstTheHttpsDestination() = runBlocking {
+        val server = ServerOverrides(mainServer = "shared.example.test", configServer = "shared.example.test").toResolved()
+        val result = MsnpClientConfigService.resolveConfig(server, MsnpClientConfigService.ConfigResponse(
+            body = """<MsgrConfig><ContactCard>
+                <GetItemVerUrl>http://shared.example.test/storage</GetItemVerUrl>
+                <StorageServiceUrl>https://secure.example.test/storage</StorageServiceUrl>
+            </ContactCard></MsgrConfig>""",
+            requestedUrl = "http://shared.example.test/Config/MsgrConfig.asmx",
+            finalUrl = "https://secure.example.test/Config/MsgrConfig.asmx",
+        ))
+        assertEquals("https://secure.example.test/storage", result.storageServiceUrl)
+        assertEquals("http://shared.example.test/ads/banner", result.bannerAdUrl)
+        assertEquals("http://shared.example.test/ads/txt", result.textAdUrl)
+    }
+
     @Test fun storageHintsUseTheFinalOriginAfterGetAndSoapRedirects() = runBlocking {
         val entry = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         val destination = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
