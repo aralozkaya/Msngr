@@ -317,6 +317,7 @@ class MessengerRepository(
 
     val profile: StateFlow<UserProfileSnapshot> = mutableProfile.asStateFlow()
     val observedAccountMedia: StateFlow<ObservedAccountMedia?> = mutableObservedAccountMedia.asStateFlow()
+    internal val currentObservedMediaSequence: Long get() = observedMediaSequence.get()
     val drafts: StateFlow<Map<String, String>> = accountData(draftStore.drafts)
     val textStyles = accountData(styleStore.styles)
     val contacts: StateFlow<List<Contact>> = client.contacts
@@ -511,10 +512,16 @@ class MessengerRepository(
                     event.personalMessage?.let { status -> mutableProfile.update { it.copy(statusMessage = status) } }
                 } else if (event is MessengerEvent.OwnPersonalStatusChanged && event.account == signedInAccountIdentity) {
                     mutableProfile.update { it.copy(statusMessage = event.statusMessage) }
-                } else if (event is MessengerEvent.OwnCurrentMediaChanged && event.account == signedInAccountIdentity) {
-                    val seq = observedMediaSequence.incrementAndGet()
-                    mutableObservedAccountMedia.value = ObservedAccountMedia(seq, event.account, event.currentMedia)
-                    mutableProfile.update { it.copy(currentMedia = event.currentMedia) }
+                } else if (event is MessengerEvent.OwnCurrentMediaChanged) {
+                    synchronized(sessionLock) {
+                        if (!retired && matchesActiveSession(event.account, null)) {
+                            val seq = observedMediaSequence.incrementAndGet()
+                            mutableObservedAccountMedia.value = ObservedAccountMedia(seq, event.account, event.currentMedia)
+                            if (event.account == signedInAccountIdentity) {
+                                mutableProfile.update { it.copy(currentMedia = event.currentMedia) }
+                            }
+                        }
+                    }
                 } else if (event is MessengerEvent.OwnPresenceChanged && event.account == signedInAccountIdentity) {
                     mutableProfile.update { it.copy(presence = event.presence) }
                     onOwnPresenceChanged(event.account, event.presence)
@@ -649,12 +656,14 @@ class MessengerRepository(
         activateRemembered: (() -> Boolean)? = null,
     ): Result<UserProfileSnapshot> {
         var clientAccepted = false
+        var observedSeqBeforeSignIn = 0L
         try {
             synchronized(sessionLock) {
                 requireCurrentSession(generation)
                 pendingSignInGeneration = generation
                 pendingSignInAccount = account
                 pendingMessageRequestEvents.clear()
+                observedSeqBeforeSignIn = observedMediaSequence.get()
             }
             val profile = client.signIn(request).getOrThrow()
             clientAccepted = true
@@ -681,16 +690,23 @@ class MessengerRepository(
                     lastSignInRequest = request
                     mutableRequestAccount.value = account.storageId
                     pruneResolvedMessageRequests(client.contacts.value)
-                    mutableProfile.value = profile
                     val existingObserved = mutableObservedAccountMedia.value
-                    if (profile.currentMedia != null &&
-                        (existingObserved?.account != account || existingObserved.media != profile.currentMedia)
+                    if (existingObserved != null &&
+                        existingObserved.account == account &&
+                        existingObserved.sequence > observedSeqBeforeSignIn
                     ) {
-                        mutableObservedAccountMedia.value = ObservedAccountMedia(
-                            sequence = observedMediaSequence.incrementAndGet(),
-                            account = account,
-                            media = profile.currentMedia,
-                        )
+                        mutableProfile.value = profile.copy(currentMedia = existingObserved.media)
+                    } else {
+                        mutableProfile.value = profile
+                        if (profile.currentMedia != null &&
+                            (existingObserved?.account != account || existingObserved.media != profile.currentMedia)
+                        ) {
+                            mutableObservedAccountMedia.value = ObservedAccountMedia(
+                                sequence = observedMediaSequence.incrementAndGet(),
+                                account = account,
+                                media = profile.currentMedia,
+                            )
+                        }
                     }
                     mutableConnectionIssue.value = null
                     val buffered = pendingMessageRequestEvents.filter { it.generation == generation }
@@ -854,40 +870,52 @@ class MessengerRepository(
     }
 
     /** Updates and awaits publication of the signed-in user's MSNP `<CurrentMedia>` state. */
-    suspend fun updateCurrentMedia(media: CurrentMedia?, account: AccountIdentity? = null): Result<Unit> =
-        mediaPublishMutex.withLock {
+    suspend fun updateCurrentMedia(
+        media: CurrentMedia?,
+        account: AccountIdentity? = null,
+        expectedObservedSequence: Long? = null,
+        expectedPreviousMedia: CurrentMedia? = null,
+        requireExpectedPrevious: Boolean = false,
+    ): Result<Unit> = mediaPublishMutex.withLock {
+        val (generation, seqBefore, previous) = synchronized(sessionLock) {
             if (!hasSignedInSession) return@withLock Result.success(Unit)
             if (account != null && signedInAccountIdentity != account) {
                 return@withLock Result.failure(SessionUnavailableException("The signed-in account changed."))
             }
-            val generation = sessionGeneration
-            val seqBefore = observedMediaSequence.get()
-            val previous = mutableProfile.value.currentMedia
-            mutableProfile.update { current ->
-                if (generation == sessionGeneration && observedMediaSequence.get() == seqBefore) {
-                    current.copy(currentMedia = media)
-                } else {
-                    current
-                }
+            val currentSeq = observedMediaSequence.get()
+            if (expectedObservedSequence != null && currentSeq != expectedObservedSequence) {
+                return@withLock Result.failure(SessionUnavailableException("Account media changed before sending."))
             }
-            val result = runCatching {
+            Triple(sessionGeneration, currentSeq, mutableProfile.value.currentMedia)
+        }
+        val result = runCatching {
+            if (requireExpectedPrevious) {
+                val applied = client.changeCurrentMediaIfMatches(media, expectedPreviousMedia)
+                if (!applied) {
+                    throw SessionUnavailableException("Account media changed before sending.")
+                }
+            } else {
                 client.changeCurrentMedia(media)
             }
-            result.onFailure { error ->
-                mutableProfile.update { current ->
-                    if (generation == sessionGeneration &&
-                        observedMediaSequence.get() == seqBefore &&
-                        current.currentMedia == media
-                    ) {
-                        current.copy(currentMedia = previous)
-                    } else {
-                        current
-                    }
-                }
-                if (error is CancellationException) throw error
-            }
-            result
         }
+        synchronized(sessionLock) {
+            if (result.isSuccess) {
+                if (generation == sessionGeneration && observedMediaSequence.get() == seqBefore) {
+                    mutableProfile.update { it.copy(currentMedia = media) }
+                }
+            } else {
+                val error = result.exceptionOrNull()
+                if (error is CancellationException) throw error
+                if (generation == sessionGeneration &&
+                    observedMediaSequence.get() == seqBefore &&
+                    mutableProfile.value.currentMedia == media
+                ) {
+                    mutableProfile.update { it.copy(currentMedia = previous) }
+                }
+            }
+        }
+        result
+    }
 
     suspend fun updateProfile(
         username: String,

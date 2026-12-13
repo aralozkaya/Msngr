@@ -28,6 +28,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -143,8 +144,8 @@ internal fun NowPlayingSourcePickerDialog(
                                 val checked = app.packageName in selectedPackages
                                 val supporting = when {
                                     app.isActiveSession -> stringResource(R.string.now_playing_app_active_session)
-                                    !app.isInstalled -> stringResource(
-                                        R.string.now_playing_app_not_installed,
+                                    !app.hasResolvedLabel -> stringResource(
+                                        R.string.now_playing_app_saved,
                                         app.packageName,
                                     )
                                     app.label != app.packageName -> app.packageName
@@ -272,11 +273,13 @@ internal fun NowPlayingUpgradePromptHost(
     val lifecycleOwner = LocalLifecycleOwner.current
     val activeController = nowPlayingController ?: remember(context) { context.nowPlayingController }
     val uiState by activeController.uiState.collectAsState()
+    var discoveryRefreshTick by remember { mutableIntStateOf(0) }
 
     DisposableEffect(lifecycleOwner, activeController) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 activeController.refreshState()
+                discoveryRefreshTick++
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -295,7 +298,12 @@ internal fun NowPlayingUpgradePromptHost(
     var showingPicker by rememberSaveable(accountKey) { mutableStateOf(false) }
 
     if (showingPicker) {
-        val apps = remember(showingPicker, uiState.selectedPackages, uiState.activeSessionPackages) {
+        val apps = remember(
+            showingPicker,
+            discoveryRefreshTick,
+            uiState.selectedPackages,
+            uiState.activeSessionPackages,
+        ) {
             activeController.discoverMediaApps()
         }
         NowPlayingSourcePickerDialog(

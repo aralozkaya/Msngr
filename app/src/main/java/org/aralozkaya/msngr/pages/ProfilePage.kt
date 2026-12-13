@@ -129,10 +129,12 @@ internal fun ProfilePage(
     var pendingFirstUsePickerAfterAccess by rememberSaveable { mutableStateOf(false) }
     var showNowPlayingSourcePicker by rememberSaveable { mutableStateOf(false) }
     var showNowPlayingSettingsError by rememberSaveable { mutableStateOf(false) }
+    var nowPlayingDiscoveryRefreshTick by remember { mutableIntStateOf(0) }
     DisposableEffect(lifecycleOwner, activeNowPlayingController) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 activeNowPlayingController.refreshState()
+                nowPlayingDiscoveryRefreshTick++
                 if (pendingFirstUsePickerAfterAccess) {
                     pendingFirstUsePickerAfterAccess = false
                     if (activeNowPlayingController.hasNotificationAccess()) {
@@ -392,6 +394,7 @@ internal fun ProfilePage(
     if (showNowPlayingSourcePicker) {
         val pickerApps = remember(
             showNowPlayingSourcePicker,
+            nowPlayingDiscoveryRefreshTick,
             nowPlayingState.selectedPackages,
             nowPlayingState.activeSessionPackages,
         ) {
@@ -803,7 +806,13 @@ internal fun ProfilePage(
                                                         supportingContent = errorSupportingContent,
                                                     ) {
                                                         Text(
-                                                            text = stringResource(R.string.profile_now_playing_nothing_playing_you_singular),
+                                                            text = stringResource(
+                                                                if (showRemoteRow) {
+                                                                    R.string.profile_now_playing_nothing_playing_local
+                                                                } else {
+                                                                    R.string.profile_now_playing_nothing_playing_you_singular
+                                                                },
+                                                            ),
                                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                         )
                                                     }

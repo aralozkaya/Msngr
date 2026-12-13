@@ -755,6 +755,7 @@
     <string name="profile_now_playing_selected_count_after_number">uygulama seçildi</string>
     <string name="profile_now_playing_empty_selection_hint">Uygulama seçilmedi. Bu cihazdan dinleme durumunuzu paylaşmak için en az bir uygulama seçin.</string>
     <string name="profile_now_playing_local_preview">Bu cihazda çalıyor</string>
+    <string name="profile_now_playing_nothing_playing_local">Bu cihazda şu anda hiçbir şey çalmıyor.</string>
     <string name="profile_now_playing_remote_sharing">Başka bir cihazdan paylaşılıyor</string>
     <string name="now_playing_picker_title">Medya uygulamalarını seçin</string>
     <string name="now_playing_picker_enable">Paylaşımı aç</string>
@@ -765,7 +766,7 @@
     <string name="now_playing_mode_selected_apps_summary_you_singular">Yalnızca aşağıda işaretlediğiniz uygulamalardan paylaş</string>
     <string name="now_playing_picker_no_apps_found">Henüz medya uygulaması algılanmadı.</string>
     <string name="now_playing_app_active_session">Şu anda çalıyor</string>
-    <string name="now_playing_app_not_installed">Yüklü değil (%1$s)</string>
+    <string name="now_playing_app_saved">Kayıtlı uygulama (%1$s)</string>
     <string name="now_playing_picker_missing_hint">Bir oynatıcı listede yoksa, Msngr\'ın medya oturumunu algılayabilmesi için içinde bir şey çalmaya başlayın.</string>
     <string name="now_playing_upgrade_title_you_singular">Ne dinlediğinizi hangi uygulamaların paylaşacağını seçin</string>
     <string name="now_playing_upgrade_body_you_singular">Msngr artık dinleme durumunuzu hangi uygulamaların paylaşabileceğini seçmenize izin verir. Bir seçim yapana kadar bu cihazdan paylaşım duraklatıldı.</string>

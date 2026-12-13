@@ -285,6 +285,7 @@ internal class LiveMsnp18Client(
     private val contactDisplayPictureCacheMutex = Mutex()
     private val ownDisplayPictureMutex = Mutex()
     private val personalMessageMutex = Mutex()
+    private val mediaStateLock = Any()
     private val personalMessageVersion = AtomicLong(0L)
     private val mutablePictureStorageIssue = MutableStateFlow<String?>(null)
     private val mutablePortalState = MutableStateFlow(PortalState())
@@ -573,7 +574,7 @@ internal class LiveMsnp18Client(
             statusMessage = if (receivedLivePersonalMessage) currentPersonalMessage else storagePersonalStatus.orEmpty(),
             displayPictureFetched = signInData.storage.available && storageProfile != null && storageProfile.displayPictureStateKnown &&
                 (storageProfile.displayPictureUrl == null || signInData.storage.picture?.isNotEmpty() == true),
-            currentMedia = currentMedia,
+            currentMedia = synchronized(mediaStateLock) { currentMedia },
         )
     }.onFailure {
         val accountId = AccountIdentity.forServer(request.email, request.serverConfig, false).storageId
@@ -625,9 +626,43 @@ internal class LiveMsnp18Client(
         if (signedInEmail.isEmpty()) return
         personalMessageMutex.withLock {
             if (signedInEmail.isEmpty()) return@withLock
-            if (currentMedia == media) return@withLock
-            currentMedia = media
-            sendCurrentPersonalMessage()
+            val changed = synchronized(mediaStateLock) {
+                if (currentMedia == media) {
+                    false
+                } else {
+                    currentMedia = media
+                    true
+                }
+            }
+            if (changed) {
+                sendCurrentPersonalMessage(mediaOverride = media)
+            }
+        }
+    }
+
+    override suspend fun changeCurrentMediaIfMatches(
+        media: CurrentMedia?,
+        expectedCurrent: CurrentMedia?,
+    ): Boolean {
+        if (signedInEmail.isEmpty()) return false
+        return personalMessageMutex.withLock {
+            if (signedInEmail.isEmpty()) return@withLock false
+            var matched = false
+            var changed = false
+            synchronized(mediaStateLock) {
+                if (currentMedia == expectedCurrent) {
+                    matched = true
+                    if (currentMedia != media) {
+                        currentMedia = media
+                        changed = true
+                    }
+                }
+            }
+            if (!matched) return@withLock false
+            if (changed) {
+                sendCurrentPersonalMessage(mediaOverride = media)
+            }
+            true
         }
     }
 
@@ -1078,13 +1113,15 @@ internal class LiveMsnp18Client(
         Presence.Offline -> null
     }
 
-    private suspend fun sendCurrentPersonalMessage() {
+    private suspend fun sendCurrentPersonalMessage(
+        mediaOverride: CurrentMedia? = synchronized(mediaStateLock) { currentMedia },
+    ) {
         send(
             Msnp18Protocol.personalMessage(
                 transactionId = nextTransactionId(),
                 statusMessage = currentPersonalMessage,
                 machineGuid = machineGuid,
-                currentMedia = currentMedia,
+                currentMedia = mediaOverride,
             ),
         )
     }
@@ -3252,7 +3289,9 @@ internal class LiveMsnp18Client(
             ownPresencePicturePending = false
             if (Msnp18Protocol.hasCurrentMediaElement(payload)) {
                 val incomingMedia = Msnp18Protocol.parseCurrentMedia(payload)
-                currentMedia = incomingMedia
+                synchronized(mediaStateLock) {
+                    currentMedia = incomingMedia
+                }
                 signedInIdentity?.let {
                     mutableEvents.tryEmit(MessengerEvent.OwnCurrentMediaChanged(it, incomingMedia))
                 }
@@ -4493,7 +4532,9 @@ internal class LiveMsnp18Client(
         mutableSessions.value = emptyList()
         currentPresence = Presence.Online
         currentPersonalMessage = ""
-        currentMedia = null
+        synchronized(mediaStateLock) {
+            currentMedia = null
+        }
         storagePersonalStatus = null
         storagePersonalStatusConfirmed = false
         receivedLivePersonalMessage = false

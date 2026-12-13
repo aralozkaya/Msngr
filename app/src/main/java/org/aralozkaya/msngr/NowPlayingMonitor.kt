@@ -43,7 +43,7 @@ internal data class DiscoverableMediaApp(
     val packageName: String,
     val label: String,
     val isActiveSession: Boolean = false,
-    val isInstalled: Boolean = true,
+    val hasResolvedLabel: Boolean = true,
 )
 
 /** Pure selection rules for picking the active track across system media sessions. */
@@ -132,25 +132,24 @@ internal object NowPlayingAppDiscovery {
         val pm = context.packageManager
         val discovered = linkedMapOf<String, DiscoverableMediaApp>()
 
-        fun record(packageName: String?, resolvedLabel: CharSequence?, installed: Boolean) {
+        fun record(packageName: String?, resolvedLabel: CharSequence?) {
             val pkg = packageName?.trim().orEmpty()
             if (pkg.isEmpty() || pkg.equals(context.packageName, ignoreCase = true)) return
             val label = resolvedLabel?.toString()?.trim()?.takeIf(String::isNotEmpty)
                 ?: resolveLabel(pm, pkg)
-                ?: pkg
             val existing = discovered[pkg]
             if (existing == null) {
                 discovered[pkg] = DiscoverableMediaApp(
                     packageName = pkg,
-                    label = label,
+                    label = label ?: pkg,
                     isActiveSession = pkg in activePackages,
-                    isInstalled = installed,
+                    hasResolvedLabel = label != null,
                 )
             } else {
-                val updatedLabel = if (existing.label == existing.packageName && label != pkg) label else existing.label
+                val updatedLabel = if (existing.label == existing.packageName && label != null) label else existing.label
                 discovered[pkg] = existing.copy(
                     label = updatedLabel,
-                    isInstalled = existing.isInstalled || installed,
+                    hasResolvedLabel = existing.hasResolvedLabel || label != null,
                     isActiveSession = existing.isActiveSession || pkg in activePackages,
                 )
             }
@@ -164,13 +163,13 @@ internal object NowPlayingAppDiscovery {
         serviceActions.forEach { action ->
             queryServices(pm, Intent(action)).forEach { info ->
                 val svc = info.serviceInfo
-                record(svc?.packageName, info.loadLabel(pm), installed = true)
+                record(svc?.packageName, info.loadLabel(pm))
             }
         }
 
         queryReceivers(pm, Intent(Intent.ACTION_MEDIA_BUTTON)).forEach { info ->
             val receiver = info.activityInfo
-            record(receiver?.packageName, info.loadLabel(pm), installed = true)
+            record(receiver?.packageName, info.loadLabel(pm))
         }
 
         val activityIntents = listOf(
@@ -181,7 +180,7 @@ internal object NowPlayingAppDiscovery {
         activityIntents.forEach { intent ->
             queryActivities(pm, intent).forEach { info ->
                 val act = info.activityInfo
-                record(act?.packageName, info.loadLabel(pm), installed = true)
+                record(act?.packageName, info.loadLabel(pm))
             }
         }
 
@@ -197,7 +196,7 @@ internal object NowPlayingAppDiscovery {
                 packageName = pkg,
                 label = appLabel ?: pkg,
                 isActiveSession = pkg in activePackages,
-                isInstalled = appLabel != null,
+                hasResolvedLabel = appLabel != null,
             )
         }
 
@@ -239,7 +238,7 @@ internal object NowPlayingAppDiscovery {
                 merged[pkg] = existing.copy(
                     label = chosenLabel,
                     isActiveSession = existing.isActiveSession || isActive,
-                    isInstalled = existing.isInstalled || candidate.isInstalled,
+                    hasResolvedLabel = existing.hasResolvedLabel || candidate.hasResolvedLabel,
                 )
             }
         }
@@ -247,12 +246,12 @@ internal object NowPlayingAppDiscovery {
         installedApps.forEach(::upsert)
         normalizedActive.forEach { pkg ->
             if (pkg !in merged) {
-                upsert(DiscoverableMediaApp(packageName = pkg, label = pkg, isActiveSession = true, isInstalled = true))
+                upsert(DiscoverableMediaApp(packageName = pkg, label = pkg, isActiveSession = true, hasResolvedLabel = false))
             }
         }
         normalizedSaved.forEach { pkg ->
             if (pkg !in merged) {
-                upsert(DiscoverableMediaApp(packageName = pkg, label = pkg, isActiveSession = pkg in normalizedActive, isInstalled = false))
+                upsert(DiscoverableMediaApp(packageName = pkg, label = pkg, isActiveSession = pkg in normalizedActive, hasResolvedLabel = false))
             }
         }
 

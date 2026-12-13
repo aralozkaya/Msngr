@@ -39,19 +39,22 @@ internal data class NowPlayingUiState(
 }
 
 /**
- * Tracks per-session playback transitions so duplicate callbacks, metadata refreshes, and
- * brief buffering flickers do not look like fresh playback starts.
+ * Tracks per-session playback transitions so duplicate callbacks, metadata refreshes,
+ * buffering metadata before playback starts, and recreated session tokens for an already-playing
+ * track do not look like fresh playback starts.
  */
 internal class SessionPlaybackTracker {
     private data class TrackedSession(
-        val stableCategory: MediaPlaybackCategory,
-        val mediaKey: String?,
+        val wasPlaying: Boolean,
+        val lastPlayingMediaKey: String?,
     )
 
     private val sessionsByKey = mutableMapOf<String, TrackedSession>()
+    private var previousPlayingKeysByPackage: Map<String, Set<String>> = emptyMap()
 
     fun reset() {
         sessionsByKey.clear()
+        previousPlayingKeysByPackage = emptyMap()
     }
 
     fun update(
@@ -62,48 +65,55 @@ internal class SessionPlaybackTracker {
         val activeKeys = eligibleSessions.mapTo(HashSet()) { it.sessionKey }
         sessionsByKey.keys.retainAll(activeKeys)
 
-        var winningHadFreshEvent = false
+        var winningHadFreshPlaybackStart = false
         val winningKey = winningSession?.snapshot?.sessionKey
+        val currentPlayingByPackage = mutableMapOf<String, MutableSet<String>>()
 
         for (snapshot in eligibleSessions) {
             val previous = sessionsByKey[snapshot.sessionKey]
             val media = NowPlayingMediaSelector.toCurrentMedia(snapshot)
             val mediaKey = media?.let(MsnCurrentMedia::encode)
 
-            val newStableCategory = when (snapshot.playbackCategory) {
-                MediaPlaybackCategory.Playing -> MediaPlaybackCategory.Playing
-                MediaPlaybackCategory.Transitioning -> {
-                    if (previous?.stableCategory == MediaPlaybackCategory.Playing) {
-                        MediaPlaybackCategory.Playing
-                    } else {
-                        MediaPlaybackCategory.Transitioning
-                    }
-                }
-                MediaPlaybackCategory.Inactive -> MediaPlaybackCategory.Inactive
+            val isPlaying = snapshot.playbackCategory == MediaPlaybackCategory.Playing && mediaKey != null
+            val isTransitioning = snapshot.playbackCategory == MediaPlaybackCategory.Transitioning && mediaKey != null
+
+            val newWasPlaying = when {
+                isPlaying -> true
+                isTransitioning -> previous?.wasPlaying == true
+                else -> false
+            }
+            val newLastPlayingMediaKey = when {
+                isPlaying -> mediaKey
+                isTransitioning -> previous?.lastPlayingMediaKey
+                else -> null
             }
 
-            val isNowActive = snapshot.playbackCategory != MediaPlaybackCategory.Inactive && mediaKey != null
-            val wasActive = previous != null &&
-                previous.stableCategory != MediaPlaybackCategory.Inactive &&
-                previous.mediaKey != null
+            if (newWasPlaying && newLastPlayingMediaKey != null) {
+                currentPlayingByPackage
+                    .getOrPut(snapshot.packageName) { mutableSetOf() }
+                    .add(newLastPlayingMediaKey)
+            }
 
-            val isFreshEvent = !treatAsBaseline && isNowActive && (
-                previous == null ||
-                    !wasActive ||
-                    previous.mediaKey != mediaKey
-                )
+            val isFreshPlaybackStart = !treatAsBaseline && isPlaying && mediaKey != null && (
+                if (previous != null) {
+                    !previous.wasPlaying || previous.lastPlayingMediaKey != mediaKey
+                } else {
+                    mediaKey !in previousPlayingKeysByPackage[snapshot.packageName].orEmpty()
+                }
+            )
 
-            if (snapshot.sessionKey == winningKey && isFreshEvent) {
-                winningHadFreshEvent = true
+            if (snapshot.sessionKey == winningKey && isFreshPlaybackStart) {
+                winningHadFreshPlaybackStart = true
             }
 
             sessionsByKey[snapshot.sessionKey] = TrackedSession(
-                stableCategory = newStableCategory,
-                mediaKey = mediaKey,
+                wasPlaying = newWasPlaying,
+                lastPlayingMediaKey = newLastPlayingMediaKey,
             )
         }
 
-        return winningHadFreshEvent
+        previousPlayingKeysByPackage = currentPlayingByPackage
+        return winningHadFreshPlaybackStart
     }
 }
 
@@ -170,10 +180,16 @@ internal class NowPlayingController internal constructor(
     private var latestSessions: List<MediaSessionSnapshot> = emptyList()
     private val playbackTracker = SessionPlaybackTracker()
 
+    private data class PendingLocalEcho(
+        val key: String,
+        val expectedSequence: Long,
+        val isClear: Boolean,
+    )
+
     private var ownership: MediaOwnership = MediaOwnership.None
     private var latestObservedAccountMedia: CurrentMedia? = null
     private var lastProcessedObservedSequence: Long = 0L
-    private val pendingLocalEchoKeys = ArrayDeque<String>()
+    private val pendingLocalEchoes = ArrayDeque<PendingLocalEcho>()
 
     private var lastPublishedKey: String? = null
     private var desiredMediaKey: String? = null
@@ -286,7 +302,7 @@ internal class NowPlayingController internal constructor(
         monitoringActive = false
         latestSessions = emptyList()
         playbackTracker.reset()
-        pendingLocalEchoKeys.clear()
+        pendingLocalEchoes.clear()
         lastPublishedKey = null
         ownership = MediaOwnership.None
         latestObservedAccountMedia = null
@@ -302,8 +318,8 @@ internal class NowPlayingController internal constructor(
         activeAccount = account
         ownership = MediaOwnership.None
         latestObservedAccountMedia = null
-        lastProcessedObservedSequence = 0L
-        pendingLocalEchoKeys.clear()
+        lastProcessedObservedSequence = repository?.currentObservedMediaSequence ?: 0L
+        pendingLocalEchoes.clear()
         lastPublishedKey = null
         desiredMediaKey = null
         playbackTracker.reset()
@@ -343,11 +359,20 @@ internal class NowPlayingController internal constructor(
         lastProcessedObservedSequence = observed.sequence
         latestObservedAccountMedia = observed.media
         val key = publishKeyFor(observed.media)
+        val expectedEcho = pendingLocalEchoes.firstOrNull()
+        val matchesEcho = expectedEcho != null &&
+            expectedEcho.key == key &&
+            expectedEcho.expectedSequence == observed.sequence &&
+            (
+                (!expectedEcho.isClear && ownership is MediaOwnership.Owned) ||
+                    (expectedEcho.isClear && ownership is MediaOwnership.None)
+                )
 
-        if (pendingLocalEchoKeys.firstOrNull() == key) {
-            pendingLocalEchoKeys.removeFirst()
+        if (matchesEcho) {
+            pendingLocalEchoes.removeFirst()
             ownership = observed.media?.let { MediaOwnership.Owned(it) } ?: MediaOwnership.None
         } else if (observed.media != null) {
+            pendingLocalEchoes.clear()
             val current = ownership
             ownership = if (current is MediaOwnership.Owned && current.media == observed.media) {
                 MediaOwnership.Ambiguous(observed.media)
@@ -357,6 +382,7 @@ internal class NowPlayingController internal constructor(
             lastPublishedKey = null
             cancelPendingPublish()
         } else {
+            pendingLocalEchoes.clear()
             lastPublishedKey = null
             cancelPendingPublish()
             ownership = MediaOwnership.None
@@ -386,7 +412,7 @@ internal class NowPlayingController internal constructor(
 
         if (!connected) {
             cancelPendingPublish()
-            pendingLocalEchoKeys.clear()
+            pendingLocalEchoes.clear()
             lastPublishedKey = null
         }
 
@@ -529,34 +555,48 @@ internal class NowPlayingController internal constructor(
                     }
                 }
                 is MediaOwnership.None -> {
-                    if (winningMedia != null && (
-                        freshPlaybackEvent ||
+                    if (winningMedia != null) {
+                        val canPublishNew = freshPlaybackEvent ||
                             justStartedMonitoring ||
-                            reason == ReconcileReason.ExplicitEnableOrConfirm
-                        )
-                    ) {
-                        val immediate = justStartedMonitoring || reason == ReconcileReason.ExplicitEnableOrConfirm
-                        schedulePublish(repo, account, winningMedia, immediate = immediate)
+                            reason == ReconcileReason.ExplicitEnableOrConfirm ||
+                            (reason == ReconcileReason.FilterChanged && latestObservedAccountMedia == null)
+                        val keepPending = publishJob?.isActive == true &&
+                            desiredMediaKey == publishKeyFor(winningMedia)
+                        if (canPublishNew) {
+                            val immediate = justStartedMonitoring ||
+                                reason == ReconcileReason.ExplicitEnableOrConfirm ||
+                                reason == ReconcileReason.FilterChanged
+                            schedulePublish(repo, account, winningMedia, immediate = immediate)
+                        } else if (!keepPending) {
+                            cancelPendingPublish()
+                        }
                     } else {
                         cancelPendingPublish()
                     }
                 }
                 is MediaOwnership.RemoteOwned, is MediaOwnership.Ambiguous -> {
-                    if (freshPlaybackEvent && winningMedia != null) {
-                        val currentOwnerMedia = when (val own = ownership) {
-                            is MediaOwnership.RemoteOwned -> own.media
-                            is MediaOwnership.Ambiguous -> own.media
-                            else -> null
-                        }
-                        if (winningMedia != currentOwnerMedia) {
-                            schedulePublish(repo, account, winningMedia, immediate = false)
-                        } else {
-                            ownership = MediaOwnership.Ambiguous(winningMedia)
-                            val updatedAccountMedia = accountMediaForUi(repo)
-                            mutableUiState.value = mutableUiState.value.copy(
-                                accountMedia = updatedAccountMedia,
-                                isAccountMediaFromOtherClient = isOtherClientAccountMedia(updatedAccountMedia),
-                            )
+                    val currentOwnerMedia = when (val own = ownership) {
+                        is MediaOwnership.RemoteOwned -> own.media
+                        is MediaOwnership.Ambiguous -> own.media
+                        else -> null
+                    }
+                    if (winningMedia != null) {
+                        val keepPending = publishJob?.isActive == true &&
+                            desiredMediaKey == publishKeyFor(winningMedia)
+                        if (freshPlaybackEvent) {
+                            if (winningMedia != currentOwnerMedia) {
+                                schedulePublish(repo, account, winningMedia, immediate = false)
+                            } else {
+                                cancelPendingPublish()
+                                ownership = MediaOwnership.Ambiguous(winningMedia)
+                                val updatedAccountMedia = accountMediaForUi(repo)
+                                mutableUiState.value = mutableUiState.value.copy(
+                                    accountMedia = updatedAccountMedia,
+                                    isAccountMediaFromOtherClient = isOtherClientAccountMedia(updatedAccountMedia),
+                                )
+                            }
+                        } else if (!keepPending) {
+                            cancelPendingPublish()
                         }
                     } else {
                         cancelPendingPublish()
@@ -621,8 +661,19 @@ internal class NowPlayingController internal constructor(
                 ) {
                     return@withLock
                 }
+                val expectedPrev = if (media == null) {
+                    (ownership as? MediaOwnership.Owned)?.media ?: return@withLock
+                } else {
+                    null
+                }
                 try {
-                    repo.updateCurrentMedia(media, account).onSuccess {
+                    repo.updateCurrentMedia(
+                        media = media,
+                        account = account,
+                        expectedObservedSequence = capturedSeq,
+                        expectedPreviousMedia = expectedPrev,
+                        requireExpectedPrevious = media == null,
+                    ).onSuccess {
                         if (observedRepository === repo &&
                             repo.signedInAccountIdentity == account &&
                             desiredPublishToken == token &&
@@ -630,10 +681,17 @@ internal class NowPlayingController internal constructor(
                         ) {
                             lastPublishedKey = key
                             if (expectsLocalMediaEcho) {
-                                if (pendingLocalEchoKeys.size >= MAX_PENDING_ECHOES) {
-                                    pendingLocalEchoKeys.removeFirst()
+                                if (pendingLocalEchoes.size >= MAX_PENDING_ECHOES) {
+                                    pendingLocalEchoes.removeFirst()
                                 }
-                                pendingLocalEchoKeys.addLast(key)
+                                val nextSeq = (pendingLocalEchoes.lastOrNull()?.expectedSequence ?: capturedSeq) + 1L
+                                pendingLocalEchoes.addLast(
+                                    PendingLocalEcho(
+                                        key = key,
+                                        expectedSequence = nextSeq,
+                                        isClear = media == null,
+                                    ),
+                                )
                             }
                             ownership = if (media != null) {
                                 MediaOwnership.Owned(media)

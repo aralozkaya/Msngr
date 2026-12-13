@@ -1,11 +1,13 @@
 package org.aralozkaya.msngr
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -103,9 +105,9 @@ class NowPlayingMonitorTest {
     fun appDiscoveryMergesInstalledActiveAndSavedDeduplicatesAndExcludesOwnPackage() {
         val merged = NowPlayingAppDiscovery.mergeDiscoveredApps(
             installedApps = listOf(
-                DiscoverableMediaApp("org.aralozkaya.msngr", "Msngr", isInstalled = true),
-                DiscoverableMediaApp("com.spotify.music", "Spotify", isInstalled = true),
-                DiscoverableMediaApp("org.videolan.vlc", "VLC", isInstalled = true),
+                DiscoverableMediaApp("org.aralozkaya.msngr", "Msngr", hasResolvedLabel = true),
+                DiscoverableMediaApp("com.spotify.music", "Spotify", hasResolvedLabel = true),
+                DiscoverableMediaApp("org.videolan.vlc", "VLC", hasResolvedLabel = true),
             ),
             activePackages = setOf("com.android.chrome", "com.spotify.music", "org.aralozkaya.msngr"),
             savedPackages = setOf("com.spotify.music", "com.removed.player"),
@@ -118,10 +120,10 @@ class NowPlayingMonitorTest {
         )
         val spotify = merged.first { it.packageName == "com.spotify.music" }
         assertTrue(spotify.isActiveSession)
-        assertTrue(spotify.isInstalled)
-        val removed = merged.first { it.packageName == "com.removed.player" }
-        assertFalse(removed.isInstalled)
-        assertFalse(removed.isActiveSession)
+        assertTrue(spotify.hasResolvedLabel)
+        val saved = merged.first { it.packageName == "com.removed.player" }
+        assertFalse(saved.hasResolvedLabel)
+        assertFalse(saved.isActiveSession)
     }
 
     @Test
@@ -558,12 +560,18 @@ class NowPlayingMonitorTest {
             assertTrue(controller.uiState.value.isAccountMediaFromOtherClient)
 
             // Delayed in-flight send superseded by newer Desktop UBX must not steal ownership or overwrite profile.
+            val gateEntered = CompletableDeferred<Unit>()
             val sendGate = CompletableDeferred<Unit>()
+            client.gateEntered = gateEntered
             client.nextMediaGate = sendGate
+            val seqBeforeDesktop = repository.currentObservedMediaSequence
             source.emitSessions(listOf(snapshot("com.spotify.music", trackD)))
-            delay(50) // debounce elapsed, now awaiting sendGate inside updateCurrentMedia
+            withTimeout(2_000) { gateEntered.await() }
             client.events.emit(MessengerEvent.OwnCurrentMediaChanged(account, trackB))
             withTimeout(2_000) {
+                repository.observedAccountMedia.first {
+                    it != null && it.sequence > seqBeforeDesktop && it.media == trackB
+                }
                 repository.profile.first { it.currentMedia == trackB }
             }
             sendGate.complete(Unit)
@@ -674,17 +682,225 @@ class NowPlayingMonitorTest {
         }
     }
 
+    @Test
+    fun controllerIgnoresBufferingMetadataAndRecreatedTokensAndKeepsPendingSendOnDuplicates() = runBlocking {
+        val executor = Executors.newSingleThreadExecutor()
+        val dispatcher = executor.asCoroutineDispatcher()
+        val client = RecordingMediaClient()
+        val repository = MessengerRepository(client)
+        val source = FakeNowPlayingSessionSource()
+        val server = ServerPresets.resolveForProvider(ProviderOptions.ESCARGOT, ServerOverrides())
+        val account = AccountIdentity.forServer("trackers@example.com", server, false)
+        val settingsByAccount = mutableMapOf(
+            account to NowPlayingSettings(
+                enabled = true,
+                sourceMode = NowPlayingSourceMode.SelectedAppsOnly,
+                selectedPackages = setOf("com.spotify.music"),
+            ),
+        )
+        val controller = NowPlayingController(
+            readSettings = { settingsByAccount[it] ?: NowPlayingSettings() },
+            writeSettings = { acc, settings -> settingsByAccount[acc] = settings },
+            checkNotificationAccess = { true },
+            sessionSource = source,
+            expectsLocalMediaEcho = true,
+            debounceMillis = 60L,
+            dispatcher = dispatcher,
+        )
+        val desktopB = MsnCurrentMedia.music("Desktop B", "Artist B")!!
+        val bufferingC = MsnCurrentMedia.music("Next Track C", "Artist C")!!
+        val freshD = MsnCurrentMedia.music("Fresh D", "Artist D")!!
+        try {
+            controller.attach(repository)
+            repository.signIn(SignInRequest("trackers@example.com", "pw", server)).getOrThrow()
+
+            // Desktop shares B.
+            client.events.emit(MessengerEvent.OwnCurrentMediaChanged(account, desktopB))
+            withTimeout(2_000) {
+                controller.uiState.first { it.isAccountMediaFromOtherClient && it.accountMedia == desktopB }
+            }
+
+            // Buffering metadata for C shows in local preview but does NOT displace Desktop B.
+            source.emitSessions(listOf(snapshot("com.spotify.music", bufferingC, MediaPlaybackCategory.Transitioning, "spotify#1")))
+            withTimeout(2_000) {
+                controller.uiState.first { it.detectedMedia == bufferingC }
+            }
+            delay(100)
+            assertTrue(client.mediaPublications.isEmpty())
+
+            // When C actually enters Playing, it replaces Desktop B.
+            source.emitSessions(listOf(snapshot("com.spotify.music", bufferingC, MediaPlaybackCategory.Playing, "spotify#1")))
+            withTimeout(2_000) {
+                while (client.mediaPublications.lastOrNull() != bufferingC) delay(10)
+            }
+            client.events.emit(MessengerEvent.OwnCurrentMediaChanged(account, bufferingC))
+            delay(20)
+
+            // Desktop takes over with B again; recreated session token for already-playing C does NOT displace B.
+            client.events.emit(MessengerEvent.OwnCurrentMediaChanged(account, desktopB))
+            withTimeout(2_000) {
+                controller.uiState.first { it.isAccountMediaFromOtherClient && it.accountMedia == desktopB }
+            }
+            val publicationsAtB = client.mediaPublications.size
+            source.emitSessions(listOf(snapshot("com.spotify.music", bufferingC, MediaPlaybackCategory.Playing, "spotify#2")))
+            delay(100)
+            assertEquals(publicationsAtB, client.mediaPublications.size)
+
+            // Fresh track D schedules debounced send; duplicate snapshot before debounce completes does not cancel it.
+            source.emitSessions(listOf(snapshot("com.spotify.music", freshD, MediaPlaybackCategory.Playing, "spotify#2")))
+            delay(20)
+            source.emitSessions(listOf(snapshot("com.spotify.music", freshD, MediaPlaybackCategory.Playing, "spotify#2")))
+            withTimeout(2_000) {
+                while (client.mediaPublications.lastOrNull() != freshD) delay(10)
+            }
+        } finally {
+            controller.close()
+            repository.logout()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun controllerInvalidatesSupersededEchoCandidateAndPublishesNewlySelectedPlayingAppWhenUnowned() = runBlocking {
+        val executor = Executors.newSingleThreadExecutor()
+        val dispatcher = executor.asCoroutineDispatcher()
+        val client = RecordingMediaClient()
+        val repository = MessengerRepository(client)
+        val source = FakeNowPlayingSessionSource()
+        val server = ServerPresets.resolveForProvider(ProviderOptions.ESCARGOT, ServerOverrides())
+        val account = AccountIdentity.forServer("echo@example.com", server, false)
+        val settingsByAccount = mutableMapOf(
+            account to NowPlayingSettings(
+                enabled = true,
+                sourceMode = NowPlayingSourceMode.SelectedAppsOnly,
+                selectedPackages = emptySet(),
+            ),
+        )
+        val controller = NowPlayingController(
+            readSettings = { settingsByAccount[it] ?: NowPlayingSettings() },
+            writeSettings = { acc, settings -> settingsByAccount[acc] = settings },
+            checkNotificationAccess = { true },
+            sessionSource = source,
+            expectsLocalMediaEcho = true,
+            debounceMillis = 30L,
+            dispatcher = dispatcher,
+        )
+        val trackA = MsnCurrentMedia.music("Song A", "Artist A")!!
+        val trackB = MsnCurrentMedia.music("Song B", "Artist B")!!
+        try {
+            source.initialSessions = listOf(snapshot("com.spotify.music", trackA))
+            controller.attach(repository)
+            repository.signIn(SignInRequest("echo@example.com", "pw", server)).getOrThrow()
+            delay(60)
+            assertTrue(client.mediaPublications.isEmpty())
+
+            // Selecting an already-playing app when unowned publishes immediately.
+            controller.updateSourceSelection(NowPlayingSourceMode.SelectedAppsOnly, setOf("com.spotify.music"))
+            withTimeout(2_000) {
+                while (client.mediaPublications.lastOrNull() != trackA) delay(10)
+            }
+
+            // Before Phone's echo for A is handled, Desktop sends B (invalidating A's echo candidate)
+            // and then Desktop starts A. Pausing Phone must NOT clear Desktop's A.
+            client.events.emit(MessengerEvent.OwnCurrentMediaChanged(account, trackB))
+            withTimeout(2_000) {
+                controller.uiState.first { it.isAccountMediaFromOtherClient && it.accountMedia == trackB }
+            }
+            client.events.emit(MessengerEvent.OwnCurrentMediaChanged(account, trackA))
+            withTimeout(2_000) {
+                controller.uiState.first { it.isAccountMediaFromOtherClient && it.accountMedia == trackA }
+            }
+            val publicationsBeforePause = client.mediaPublications.size
+            source.emitSessions(emptyList())
+            delay(80)
+            assertEquals(publicationsBeforePause, client.mediaPublications.size)
+        } finally {
+            controller.close()
+            repository.logout()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun repositoryPreservesLiveClearDuringReconnectAndRejectsStaleSequenceOnClear() = runBlocking {
+        val server = ServerPresets.resolveForProvider(ProviderOptions.ESCARGOT, ServerOverrides())
+        val account = AccountIdentity.forServer("reconn@example.com", server, false)
+        val trackA = MsnCurrentMedia.music("Song A", "Artist A")!!
+        val trackB = MsnCurrentMedia.music("Song B", "Artist B")!!
+
+        // Simulate a reconnect where signIn snapshots stale B, then a live desktop clear arrives before commit.
+        val reconnectGate = CompletableDeferred<Unit>()
+        val reconnectEntered = CompletableDeferred<Unit>()
+        val reconnectingClient = object : RecordingMediaClient() {
+            var first = true
+            override suspend fun signIn(request: SignInRequest): Result<UserProfileSnapshot> {
+                if (first) {
+                    first = false
+                    return Result.success(
+                        UserProfileSnapshot("reconn", request.email, request.initialPresence, currentMedia = trackB),
+                    )
+                }
+                reconnectEntered.complete(Unit)
+                reconnectGate.await()
+                return Result.success(
+                    UserProfileSnapshot("reconn", request.email, request.initialPresence, currentMedia = trackB),
+                )
+            }
+        }
+        val reconnectRepo = MessengerRepository(reconnectingClient)
+        try {
+            reconnectRepo.signIn(SignInRequest("reconn@example.com", "pw", server)).getOrThrow()
+            reconnectingClient.events.emit(MessengerEvent.ConnectionLost("Drop"))
+            withTimeout(2_000) { reconnectRepo.connectionIssue.first { it != null } }
+
+            var reconnectResult: Result<UserProfileSnapshot>? = null
+            val job = launch(Dispatchers.Default) {
+                reconnectResult = reconnectRepo.reconnect()
+            }
+            withTimeout(2_000) { reconnectEntered.await() }
+            reconnectingClient.events.emit(MessengerEvent.OwnCurrentMediaChanged(account, null))
+            withTimeout(2_000) {
+                reconnectRepo.observedAccountMedia.first { it != null && it.media == null }
+            }
+            reconnectGate.complete(Unit)
+            job.join()
+            assertTrue(reconnectResult?.isSuccess == true)
+            assertNull(reconnectRepo.profile.value.currentMedia)
+            assertNull(reconnectRepo.observedAccountMedia.value?.media)
+
+            // Guarded clear is rejected if observation sequence changed before updateCurrentMedia runs.
+            val seqBefore = reconnectRepo.currentObservedMediaSequence
+            reconnectingClient.events.emit(MessengerEvent.OwnCurrentMediaChanged(account, trackA))
+            withTimeout(2_000) {
+                reconnectRepo.observedAccountMedia.first { it != null && it.sequence > seqBefore }
+            }
+            val countBefore = reconnectingClient.mediaPublications.size
+            val rejected = reconnectRepo.updateCurrentMedia(
+                media = null,
+                account = account,
+                expectedObservedSequence = seqBefore,
+                expectedPreviousMedia = trackB,
+                requireExpectedPrevious = true,
+            )
+            assertTrue(rejected.isFailure)
+            assertEquals(countBefore, reconnectingClient.mediaPublications.size)
+        } finally {
+            reconnectRepo.logout()
+        }
+    }
+
     private fun snapshot(
         packageName: String,
         media: CurrentMedia,
         category: MediaPlaybackCategory = MediaPlaybackCategory.Playing,
+        sessionKey: String = "$packageName#1",
     ): MediaSessionSnapshot = MediaSessionSnapshot(
         packageName = packageName,
         playbackCategory = category,
         title = media.title,
         artist = media.artist,
         album = media.album,
-        sessionKey = "$packageName#1",
+        sessionKey = sessionKey,
     )
 
     private class FakeNowPlayingSessionSource : NowPlayingSessionSource {
@@ -723,13 +939,14 @@ class NowPlayingMonitorTest {
         }
     }
 
-    private class RecordingMediaClient : MsnpClient {
+    private open class RecordingMediaClient : MsnpClient {
         override val contacts = MutableStateFlow<List<Contact>>(emptyList())
         override val messages = MutableStateFlow<Map<String, List<ChatMessage>>>(emptyMap())
         override val typing = MutableStateFlow<Map<String, Boolean>>(emptyMap())
         override val events = MutableSharedFlow<MessengerEvent>(extraBufferCapacity = 32)
         val mediaPublications = CopyOnWriteArrayList<CurrentMedia?>()
         var failNextReconnect = false
+        var gateEntered: CompletableDeferred<Unit>? = null
         var nextMediaGate: CompletableDeferred<Unit>? = null
 
         override suspend fun signIn(request: SignInRequest): Result<UserProfileSnapshot> {
@@ -750,6 +967,8 @@ class NowPlayingMonitorTest {
             val gate = nextMediaGate
             if (gate != null) {
                 nextMediaGate = null
+                gateEntered?.complete(Unit)
+                gateEntered = null
                 gate.await()
             }
             mediaPublications += media

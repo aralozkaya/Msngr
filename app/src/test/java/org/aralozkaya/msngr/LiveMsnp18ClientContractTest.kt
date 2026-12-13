@@ -3568,7 +3568,9 @@ class LiveMsnp18ClientContractTest {
             assertEquals("Editing PSM", Msnp18Protocol.parsePersonalMessage(psmUux))
             assertEquals(desktopTrackB, Msnp18Protocol.parseCurrentMedia(psmUux))
 
+            val uuxCountBeforePicture = notification.sent.count { it.verb == "UUX" }
             client.changeDisplayPicture(mockDisplayPictureBytes())
+            assertTrue(notification.sent.count { it.verb == "UUX" } > uuxCountBeforePicture)
             val pictureUux = notification.sent.last { it.verb == "UUX" }.payload!!
             assertEquals(desktopTrackB, Msnp18Protocol.parseCurrentMedia(pictureUux))
 

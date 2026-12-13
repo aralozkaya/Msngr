@@ -1400,6 +1400,8 @@
     <string name="profile_now_playing_empty_selection_hint"></string>
     <!-- Reference (en): Playing on this device -->
     <string name="profile_now_playing_local_preview"></string>
+    <!-- Reference (en): Nothing is playing on this device. -->
+    <string name="profile_now_playing_nothing_playing_local"></string>
     <!-- Reference (en): Sharing from another device -->
     <string name="profile_now_playing_remote_sharing"></string>
     <!-- Reference (en): Choose media apps -->
@@ -1420,8 +1422,8 @@
     <string name="now_playing_picker_no_apps_found"></string>
     <!-- Reference (en): Playing now -->
     <string name="now_playing_app_active_session"></string>
-    <!-- Reference (en): Not installed (%1$s) -->
-    <string name="now_playing_app_not_installed"></string>
+    <!-- Reference (en): Saved app (%1$s) -->
+    <string name="now_playing_app_saved"></string>
     <!-- Reference (en): If a player is missing, start playing something in it so Msngr can detect its media session. -->
     <string name="now_playing_picker_missing_hint"></string>
     <!-- Reference (en): Choose which apps share what you\'re listening to -->

@@ -18,6 +18,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
@@ -32,9 +33,15 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.espresso.Espresso
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
+import org.aralozkaya.msngr.data.ChatMessage
 import org.aralozkaya.msngr.data.Contact
+import org.aralozkaya.msngr.data.MessengerEvent
+import org.aralozkaya.msngr.data.MessengerRepository
 import org.aralozkaya.msngr.data.MockServerData
+import org.aralozkaya.msngr.data.MsnpClient
 import org.aralozkaya.msngr.data.SignInRequest
 import org.aralozkaya.msngr.enums.Presence
 import org.aralozkaya.msngr.notifications.BackgroundConnectionController
@@ -80,8 +87,8 @@ class NowPlayingUiInstrumentedTest {
         var openedNotificationSettings = 0
         var openedAppInfo = 0
         val sampleApps = listOf(
-            DiscoverableMediaApp("com.spotify.music", "Spotify", isActiveSession = true, isInstalled = true),
-            DiscoverableMediaApp("com.android.chrome", "Chrome", isActiveSession = false, isInstalled = true),
+            DiscoverableMediaApp("com.spotify.music", "Spotify", isActiveSession = true, hasResolvedLabel = true),
+            DiscoverableMediaApp("com.android.chrome", "Chrome", isActiveSession = false, hasResolvedLabel = true),
         )
         val controller = NowPlayingController(
             readSettings = { settingsByAccount[it] ?: NowPlayingSettings() },
@@ -176,15 +183,11 @@ class NowPlayingUiInstrumentedTest {
                 compose.activity.getString(R.string.profile_now_playing_no_apps_selected),
             ).assertIsDisplayed()
 
-            // Select Spotify and verify local preview + separate remote account status when another client shares.
+            // Select Spotify and verify local preview is shown.
             compose.onNodeWithTag("profile-now-playing-sources").performClick()
             compose.onNodeWithTag("now-playing-app-com.spotify.music").performClick()
             compose.onNodeWithTag("now-playing-picker-confirm").performClick()
-            val desktopTrack = MsnCurrentMedia.music("Desktop Anthem", "Other Artist")!!
             compose.runOnIdle {
-                // Inject a newer remote account media directly through Mock client / repository flow:
-                // Attach a fresh observed event via setEnabled/controller state by signing in or using MockMsnp18Client.
-                // Verify local preview works when Spotify is selected.
                 assertEquals(NowPlayingSourceMode.SelectedAppsOnly, settingsByAccount[account]?.sourceMode)
                 assertEquals(setOf("com.spotify.music"), settingsByAccount[account]?.selectedPackages)
             }
@@ -219,10 +222,105 @@ class NowPlayingUiInstrumentedTest {
                 assertFalse(controller.uiState.value.enabled)
                 assertTrue(fakeSource.stopped)
             }
-            assertNotNull(desktopTrack)
         } finally {
             controller.close()
             repository.logout()
+        }
+    }
+
+    @Test
+    fun profilePageShowsRemoteAccountStatusSeparatelyFromLocalPreviewAndLocalEmptyState() {
+        val hostRepo = compose.activity.appContainer.repositoryFor(useMockServer = true)
+        val server = ServerPresets.resolveForProvider(ProviderOptions.ESCARGOT, ServerOverrides())
+        val account = AccountIdentity.forServer(MockServerData.ACCOUNT_EMAIL, server, false)
+        val controllableClient = object : MsnpClient {
+            override val contacts = MutableStateFlow<List<Contact>>(emptyList())
+            override val messages = MutableStateFlow<Map<String, List<ChatMessage>>>(emptyMap())
+            override val typing = MutableStateFlow<Map<String, Boolean>>(emptyMap())
+            override val events = MutableSharedFlow<MessengerEvent>(extraBufferCapacity = 16)
+            override suspend fun signIn(request: SignInRequest): Result<UserProfileSnapshot> =
+                Result.success(UserProfileSnapshot("User", request.email, request.initialPresence))
+            override suspend fun changePresence(presence: Presence) = Unit
+            override suspend fun changeNickname(nickname: String) = Unit
+            override suspend fun changePersonalMessage(statusMessage: String) = Unit
+            override suspend fun changeDisplayPicture(image: ByteArray?) = Unit
+            override suspend fun sendMessage(
+                contactId: String,
+                text: String,
+                renderedEmoticonRanges: List<MsnEmoticonRange>?,
+            ) = Unit
+            override suspend fun sendTyping(contactId: String) = Unit
+            override suspend fun sendNudge(contactId: String) = Unit
+            override suspend fun blockContact(contactId: String) = Unit
+            override suspend fun unblockContact(contactId: String) = Unit
+            override fun markRead(contactId: String) = Unit
+            override fun markUnread(contactId: String) = Unit
+            override fun clearMessages() = Unit
+            override fun clearMessages(contactId: String) = Unit
+            override fun close() = Unit
+        }
+        val mediaRepo = MessengerRepository(controllableClient, useMockServer = false)
+        runBlocking {
+            hostRepo.signIn(SignInRequest(MockServerData.ACCOUNT_EMAIL, MockServerData.ACCOUNT_PASSWORD, server)).getOrThrow()
+            mediaRepo.signIn(SignInRequest(MockServerData.ACCOUNT_EMAIL, MockServerData.ACCOUNT_PASSWORD, server)).getOrThrow()
+        }
+        val fakeSource = FakeInstrumentedSessionSource()
+        val settingsByAccount = mutableMapOf(
+            account to NowPlayingSettings(enabled = true, sourceMode = NowPlayingSourceMode.AllApps),
+        )
+        val controller = NowPlayingController(
+            readSettings = { settingsByAccount[it] ?: NowPlayingSettings() },
+            writeSettings = { acc, settings -> settingsByAccount[acc] = settings },
+            checkNotificationAccess = { true },
+            sessionSource = fakeSource,
+            debounceMillis = 20L,
+        )
+        controller.attach(mediaRepo)
+        val localTrack = MsnCurrentMedia.music("Bohemian Rhapsody", "Queen")!!
+        val remoteTrack = MsnCurrentMedia.music("Desktop Anthem", "Other Artist")!!
+        try {
+            compose.setContent {
+                MsngrTheme {
+                    ProfilePage(
+                        innerPadding = PaddingValues(),
+                        scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior(),
+                        onProfileSaved = {},
+                        nowPlayingController = controller,
+                    )
+                }
+            }
+
+            compose.runOnIdle {
+                fakeSource.emit(
+                    listOf(
+                        MediaSessionSnapshot("com.spotify.music", MediaPlaybackCategory.Playing, localTrack.title, localTrack.artist, null, "spotify#1"),
+                    ),
+                )
+                controllableClient.events.tryEmit(MessengerEvent.OwnCurrentMediaChanged(account, remoteTrack))
+            }
+            compose.onNode(hasScrollAction())
+                .performScrollToNode(hasTestTag("profile-now-playing-remote-status"))
+            compose.onNodeWithTag("profile-now-playing-preview").assertIsDisplayed()
+            compose.onNodeWithTag("profile-now-playing-preview")
+                .assertTextContains(compose.activity.getString(R.string.profile_now_playing_local_preview))
+            compose.onNodeWithText("Bohemian Rhapsody - Queen").assertIsDisplayed()
+            compose.onNodeWithTag("profile-now-playing-remote-status").assertIsDisplayed()
+            compose.onNodeWithTag("profile-now-playing-remote-status")
+                .assertTextContains(compose.activity.getString(R.string.profile_now_playing_remote_sharing))
+            compose.onNodeWithText("Desktop Anthem - Other Artist").assertIsDisplayed()
+
+            // Pausing local playback shows local-only empty text while remote track stays visible.
+            compose.runOnIdle { fakeSource.emit(emptyList()) }
+            compose.onNode(hasScrollAction())
+                .performScrollToNode(hasTestTag("profile-now-playing-empty"))
+            compose.onNodeWithText(
+                compose.activity.getString(R.string.profile_now_playing_nothing_playing_local),
+            ).assertIsDisplayed()
+            compose.onNodeWithTag("profile-now-playing-remote-status").assertIsDisplayed()
+        } finally {
+            controller.close()
+            mediaRepo.logout()
+            hostRepo.logout()
         }
     }
 
@@ -250,7 +348,7 @@ class NowPlayingUiInstrumentedTest {
             checkNotificationAccess = { false },
             sessionSource = fakeSource,
             discoverApps = { _, _ ->
-                listOf(DiscoverableMediaApp("com.spotify.music", "Spotify", isInstalled = true))
+                listOf(DiscoverableMediaApp("com.spotify.music", "Spotify", hasResolvedLabel = true))
             },
             debounceMillis = 20L,
         )

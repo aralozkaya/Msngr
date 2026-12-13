@@ -67,6 +67,13 @@ interface MsnpClient {
     suspend fun changeNickname(nickname: String)
     suspend fun changePersonalMessage(statusMessage: String)
     suspend fun changeCurrentMedia(media: CurrentMedia?) = Unit
+    suspend fun changeCurrentMediaIfMatches(
+        media: CurrentMedia?,
+        expectedCurrent: CurrentMedia?,
+    ): Boolean {
+        changeCurrentMedia(media)
+        return true
+    }
     suspend fun changeDisplayPicture(image: ByteArray?)
     /** SHA-256 of the bytes roaming storage persisted for [localBytes] after our upload, if confirmed. */
     fun syncedDisplayPictureStorageHash(localBytes: ByteArray?): String? = null

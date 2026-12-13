@@ -755,6 +755,7 @@
     <string name="profile_now_playing_selected_count_after_number">apps selected</string>
     <string name="profile_now_playing_empty_selection_hint">No apps selected. Choose at least one app to share listening status from this device.</string>
     <string name="profile_now_playing_local_preview">Playing on this device</string>
+    <string name="profile_now_playing_nothing_playing_local">Nothing is playing on this device.</string>
     <string name="profile_now_playing_remote_sharing">Sharing from another device</string>
     <string name="now_playing_picker_title">Choose media apps</string>
     <string name="now_playing_picker_enable">Enable sharing</string>
@@ -765,7 +766,7 @@
     <string name="now_playing_mode_selected_apps_summary_you_singular">Only share from apps you check below</string>
     <string name="now_playing_picker_no_apps_found">No media apps were detected yet.</string>
     <string name="now_playing_app_active_session">Playing now</string>
-    <string name="now_playing_app_not_installed">Not installed (%1$s)</string>
+    <string name="now_playing_app_saved">Saved app (%1$s)</string>
     <string name="now_playing_picker_missing_hint">If a player is missing, start playing something in it so Msngr can detect its media session.</string>
     <string name="now_playing_upgrade_title_you_singular">Choose which apps share what you\'re listening to</string>
     <string name="now_playing_upgrade_body_you_singular">Msngr now lets you choose which apps can share your listening status. Sharing from this device is paused until you choose.</string>
