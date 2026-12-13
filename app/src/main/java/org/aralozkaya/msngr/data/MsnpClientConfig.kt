@@ -83,18 +83,19 @@ object MsnpClientConfigService {
             hostOrUrl = serverConfig.configServer,
             defaultPath = "/Config/MsgrConfig.asmx",
         )
-        var succeededEndpoint: String? = null
-        val rawXml = runCatching {
-            withServiceEndpointFallback(getEndpoints) { url ->
-                getText(url).also { succeededEndpoint = url }
-            }
+        val response = runCatching {
+            withServiceEndpointFallback(getEndpoints, ::getTextResponse)
         }.getOrElse {
-            withServiceEndpointFallback(soapEndpoints) { url ->
-                postGetClientConfigSoap(url).also { succeededEndpoint = url }
-            }
+            withServiceEndpointFallback(soapEndpoints, ::postGetClientConfigSoap)
         }
+        return resolveConfig(serverConfig, response)
+    }
 
-        val parsed = parseMsgrConfig(rawXml)
+    internal data class ConfigResponse(val body: String, val requestedUrl: String, val finalUrl: String)
+
+    internal suspend fun resolveConfig(serverConfig: ServerConfig, response: ConfigResponse): MsgrClientConfig {
+        // The response origin governs storage hints. Ads use the scheme that worked on the configured host.
+        val parsed = parseMsgrConfig(response.body, source = URL(response.finalUrl))
         val resolvedTabs = if (parsed.slotUrls.isNotEmpty()) {
             val slotTabs = coroutineScope {
                 parsed.slotUrls.map { (slotId, slotUrl) ->
@@ -111,9 +112,9 @@ object MsnpClientConfigService {
         }
 
         val bannerAdUrl = parsed.bannerAdUrl
-            ?: resolveFallbackAdUrl(serverConfig.adsServer, serverConfig.configServer, succeededEndpoint, "/ads/banner")
+            ?: resolveFallbackAdUrl(serverConfig.adsServer, serverConfig.configServer, response.requestedUrl, "/ads/banner")
         val textAdUrl = parsed.textAdUrl
-            ?: resolveFallbackAdUrl(serverConfig.adsServer, serverConfig.configServer, succeededEndpoint, "/ads/txt")
+            ?: resolveFallbackAdUrl(serverConfig.adsServer, serverConfig.configServer, response.requestedUrl, "/ads/txt")
 
         return MsgrClientConfig(
             todayUrl = parsed.todayUrl,
@@ -176,7 +177,7 @@ object MsnpClientConfigService {
             }
         }
 
-    internal fun parseMsgrConfig(xml: String): ParsedMsgrConfig {
+    internal fun parseMsgrConfig(xml: String, source: URL? = null): ParsedMsgrConfig {
         val root = parseXmlDocument(xml).documentElement
         val innerResult = root.getElementsByTagNameNS("*", "GetClientConfigResult")
             .item(0)
@@ -250,7 +251,10 @@ object MsnpClientConfigService {
             sequenceOf("GetItemVerUrl", "StorageServiceUrl", "GetItemUrl")
                 .mapNotNull { tag -> el.firstDescendantText(tag).takeIf { it.isNotEmpty() } }
                 .mapNotNull(::normalizeWebUrl)
-                .firstOrNull()
+                // A contact-card hint must not send storage tickets to another origin over HTTP.
+                .firstOrNull { url ->
+                    url.startsWith("https://", ignoreCase = true) || source?.canRepeatSoapAt(URL(url)) == true
+                }
         }
 
         return ParsedMsgrConfig(
@@ -428,7 +432,9 @@ object MsnpClientConfigService {
         }
     }
 
-    private suspend fun getText(url: String): String = withContext(Dispatchers.IO) {
+    private suspend fun getText(url: String): String = getTextResponse(url).body
+
+    private suspend fun getTextResponse(url: String): ConfigResponse = withContext(Dispatchers.IO) {
         val safeUrl = normalizeWebUrl(url)
             ?: throw IllegalArgumentException("Invalid configuration URL.")
         val connection = (URL(safeUrl).openConnection() as HttpURLConnection).apply {
@@ -443,13 +449,14 @@ object MsnpClientConfigService {
             if (status !in 200..299) {
                 throw IllegalStateException("Configuration request failed with HTTP $status.")
             }
-            connection.inputStream.use { it.readServiceText(MAX_RESPONSE_BYTES) }
+            val body = connection.inputStream.use { it.readServiceText(MAX_RESPONSE_BYTES) }
+            ConfigResponse(body, url, connection.url.toExternalForm())
         } finally {
             connection.disconnect()
         }
     }
 
-    private suspend fun postGetClientConfigSoap(url: String): String = withContext(Dispatchers.IO) {
+    private suspend fun postGetClientConfigSoap(url: String): ConfigResponse = withContext(Dispatchers.IO) {
         val envelope = """
             <?xml version="1.0" encoding="utf-8"?>
             <soap:Envelope xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
@@ -468,12 +475,12 @@ object MsnpClientConfigService {
               </soap:Body>
             </soap:Envelope>
         """.trimIndent()
-        val (status, body) = postSoapEnvelope(
+        val response = postSoapEnvelope(
             url, "\"http://www.msn.com/webservices/Messenger/Client/GetClientConfig\"", envelope,
             TIMEOUT_MILLIS, MAX_RESPONSE_BYTES,
         )
-        check(status in 200..299) { "GetClientConfig failed with HTTP $status." }
-        body.orEmpty()
+        check(response.status in 200..299) { "GetClientConfig failed with HTTP ${response.status}." }
+        ConfigResponse(response.body.orEmpty(), url, response.finalUrl)
     }
 
     private fun parseXmlDocument(xml: String) = parseProtocolXml(xml.trim())

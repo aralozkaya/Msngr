@@ -123,9 +123,13 @@ internal class FileContactDisplayPictureCache(
         if (normalizedContact.isEmpty()) return@withContext
         mutex.withLock {
             val target = recordFile(accountEmail, normalizedContact).recoverMediaFile()
-            target.delete()
-            File(target.parentFile, "${target.name}.tmp").delete()
-            Unit
+            if (!target.delete() && target.exists()) {
+                // If the file is writable but cannot be unlinked, invalidate it in place.
+                // readRecord rejects empty files, including after the next sign-in.
+                target.writeBytes(byteArrayOf())
+            }
+            val temporary = File(target.parentFile, "${target.name}.tmp")
+            check(temporary.delete() || !temporary.exists()) { "Could not remove temporary picture record." }
         }
     }
 

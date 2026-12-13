@@ -1,5 +1,6 @@
 package org.aralozkaya.msngr
 
+import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.runBlocking
 import org.aralozkaya.msngr.data.MessengerBannerAd
 import org.aralozkaya.msngr.data.MessengerTabSite
@@ -10,8 +11,66 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
+import java.net.InetSocketAddress
+import java.net.URL
 
 class MsnpClientConfigTest {
+    @Test fun httpConfigRedirectKeepsHttpAdsButValidatesStorageAgainstTheHttpsDestination() = runBlocking {
+        val server = ServerOverrides(mainServer = "shared.example.test", configServer = "shared.example.test").toResolved()
+        val result = MsnpClientConfigService.resolveConfig(server, MsnpClientConfigService.ConfigResponse(
+            body = """<MsgrConfig><ContactCard>
+                <GetItemVerUrl>http://shared.example.test/storage</GetItemVerUrl>
+                <StorageServiceUrl>https://secure.example.test/storage</StorageServiceUrl>
+            </ContactCard></MsgrConfig>""",
+            requestedUrl = "http://shared.example.test/Config/MsgrConfig.asmx",
+            finalUrl = "https://secure.example.test/Config/MsgrConfig.asmx",
+        ))
+        assertEquals("https://secure.example.test/storage", result.storageServiceUrl)
+        assertEquals("http://shared.example.test/ads/banner", result.bannerAdUrl)
+        assertEquals("http://shared.example.test/ads/txt", result.textAdUrl)
+    }
+
+    @Test fun storageHintsUseTheFinalOriginAfterGetAndSoapRedirects() = runBlocking {
+        val entry = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val destination = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val origin = "http://127.0.0.1:${entry.address.port}"
+        val target = "http://127.0.0.1:${destination.address.port}"
+        entry.createContext("/") { exchange ->
+            exchange.use {
+                it.requestBody.readBytes()
+                if (it.requestURI.path == "/soap" && it.requestMethod == "GET") {
+                    it.sendResponseHeaders(405, -1)
+                } else {
+                    it.responseHeaders.add("Location", "$target/config")
+                    it.sendResponseHeaders(302, -1)
+                }
+            }
+        }
+        destination.createContext("/config") { exchange ->
+            exchange.use {
+                val response = """
+                    <MsgrConfig><ContactCard>
+                        <GetItemVerUrl>$origin/incorrect</GetItemVerUrl>
+                        <StorageServiceUrl>$target/storage</StorageServiceUrl>
+                    </ContactCard></MsgrConfig>
+                """.trimIndent().toByteArray()
+                it.sendResponseHeaders(200, response.size.toLong())
+                it.responseBody.write(response)
+            }
+        }
+        entry.start()
+        destination.start()
+        try {
+            for (path in listOf("get", "soap")) {
+                val config = ServerOverrides(mainServer = "main.example.test", configServer = "$origin/$path").toResolved()
+                assertEquals(path, "$target/storage", MsnpClientConfigService.fetchConfig(config).storageServiceUrl)
+            }
+        } finally {
+            entry.stop(0)
+            destination.stop(0)
+        }
+    }
+
     @Test
     fun parsesWlm14MsgrConfigWithSlotsAdsAndToday() {
         val xml = """
@@ -166,6 +225,20 @@ class MsnpClientConfigTest {
     }
 
     @Test
+    fun discoverySkipsCrossOriginHttpStorageHintsAndKeepsSecureAlternatives() {
+        val config = """
+            <MsgrConfig><LocalizedConfig><ContactCard>
+                <GetItemVerUrl>http://other.example.test/storage</GetItemVerUrl>
+            </ContactCard></LocalizedConfig></MsgrConfig>
+        """.trimIndent()
+        val source = URL("https://config.example.test/config")
+        assertNull(MsnpClientConfigService.parseMsgrConfig(config, source).storageServiceUrl)
+        val secure = "https://storage.example.test/service"
+        val alternatives = config.replace("</ContactCard>", "<StorageServiceUrl>$secure</StorageServiceUrl></ContactCard>")
+        assertEquals(secure, MsnpClientConfigService.parseMsgrConfig(alternatives, source).storageServiceUrl)
+    }
+
+    @Test
     fun parsesDynamicServiceDiscoveryTagsAndPreservesCustomSchemes() {
         val communityXml = """
             <?xml version="1.0" encoding="utf-8" ?>
@@ -214,7 +287,7 @@ class MsnpClientConfigTest {
                 </ContactCard>
             </MsgrConfig>
         """.trimIndent()
-        val parsedCustom = MsnpClientConfigService.parseMsgrConfig(customXml)
+        val parsedCustom = MsnpClientConfigService.parseMsgrConfig(customXml, URL("http://127.0.0.1:18080/config"))
         assertEquals(
             "http://127.0.0.1:18080/abservice/abservice.asmx",
             parsedCustom.addressBookUrl,

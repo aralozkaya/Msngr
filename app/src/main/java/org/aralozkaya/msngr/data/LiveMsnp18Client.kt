@@ -276,6 +276,7 @@ internal class LiveMsnp18Client(
     private val contactDisplayPictures = ConcurrentHashMap<String, MsnDisplayPicture>()
     private val displayedContactDisplayPictureHashes = ConcurrentHashMap<String, String>()
     private val removedContactTileHashes = ConcurrentHashMap<String, String>()
+    private val contactTileClearTokens = ConcurrentHashMap<String, Any>()
     private val contactEndpointIds = ConcurrentHashMap<String, String>()
     private val contactEndpointWaiters =
         ConcurrentHashMap<String, CompletableDeferred<Unit>>()
@@ -330,10 +331,6 @@ internal class LiveMsnp18Client(
     private var notificationServerHost = ""
     private var storageTicket = ""
     private var storageProfileResourceId: String? = null
-    private var storageExpressionProfileResourceId: String? = null
-    private var storagePhotoResourceId: String? = null
-    private var storageDisplayPictureAttached = false
-    private var storageDisplayPictureHash: String? = null
     @Volatile private var lastUploadedPictureMapping: Pair<String, String>? = null
     @Volatile
     private var localDisplayPicture: LocalDisplayPicture? = null
@@ -454,12 +451,8 @@ internal class LiveMsnp18Client(
         }
         val addressBook = signInData.addressBook
         val storageProfile = signInData.storage.profile
-        val storedDisplayPicture = signInData.storage.picture
+        val storedDisplayPicture = signInData.storage.picture?.takeUnless(ClearedUserTile::matches)
         storageProfileResourceId = storageProfile?.profileResourceId
-        storageExpressionProfileResourceId = storageProfile?.expressionProfileResourceId
-        storagePhotoResourceId = storageProfile?.photoResourceId
-        storageDisplayPictureAttached = storageProfile?.displayPictureUrl != null
-        storageDisplayPictureHash = storedDisplayPicture?.sha256Hex()
         val initialServerStatus = normalizePersonalStatus(storageProfile?.personalStatus)
         storagePersonalStatus = initialServerStatus
         storagePersonalStatusConfirmed = signInData.storage.available && storageProfile != null
@@ -579,7 +572,7 @@ internal class LiveMsnp18Client(
             avatarUri = storedDisplayPicture?.toImageDataUri(),
             statusMessage = if (receivedLivePersonalMessage) currentPersonalMessage else storagePersonalStatus.orEmpty(),
             displayPictureFetched = signInData.storage.available && storageProfile != null && storageProfile.displayPictureStateKnown &&
-                (storageProfile.displayPictureUrl == null || storedDisplayPicture?.isNotEmpty() == true),
+                (storageProfile.displayPictureUrl == null || signInData.storage.picture?.isNotEmpty() == true),
             currentMedia = currentMedia,
         )
     }.onFailure {
@@ -710,9 +703,10 @@ internal class LiveMsnp18Client(
                 }
             }
             resolvedConfig.storageServiceUrl?.let { discoveredUrl ->
-                if (serverConfig.storageServer.isBlank() ||
+                // Contact-card discovery is a fallback. Keep the endpoint that supplied the profile.
+                val usesDefault = serverConfig.storageServer.isBlank() ||
                     serverConfig.storageServer.equals(serverConfig.mainServer, ignoreCase = true)
-                ) {
+                if (usesDefault && storageProfileResourceId == null) {
                     storageServer = discoveredUrl
                 }
             }
@@ -767,17 +761,14 @@ internal class LiveMsnp18Client(
             val profile = fetchCurrentStorageProfile()
             if (endpoint != machineGuid || account != signedInStorageAccount) return org.aralozkaya.msngr.IncomingDisplayPicture()
             storageProfileResourceId = profile.profileResourceId
-            storageExpressionProfileResourceId = profile.expressionProfileResourceId
-            storagePhotoResourceId = profile.photoResourceId
-            storageDisplayPictureAttached = profile.displayPictureUrl != null
             reconcileFetchedPersonalStatus(profile.personalStatus, versionBefore)
             if (!profile.displayPictureStateKnown) return fetchOwnPictureFromEndpoint()
             val bytes = profile.displayPictureUrl?.let { url ->
-                fetchDisplayPicture(url, MAX_DISPLAY_PICTURE_BYTES)?.takeIf { it.isNotEmpty() }
+                val downloaded = fetchDisplayPicture(url, MAX_DISPLAY_PICTURE_BYTES)?.takeIf { it.isNotEmpty() }
                     ?: return fetchOwnPictureFromEndpoint()
+                downloaded.takeUnless(ClearedUserTile::matches)
             }
             if (endpoint != machineGuid || account != signedInStorageAccount) return org.aralozkaya.msngr.IncomingDisplayPicture()
-            storageDisplayPictureHash = bytes?.sha256Hex()
             if (hasRemoteOwnPictureAnnouncement()) fetchOwnPictureFromEndpoint(bytes)
             else org.aralozkaya.msngr.IncomingDisplayPicture(bytes, fetched = true)
         } catch (cancelled: CancellationException) { throw cancelled }
@@ -836,6 +827,9 @@ internal class LiveMsnp18Client(
         check(signedInEmail.isNotEmpty()) { "Sign in before changing your display picture." }
         val endpoint = machineGuid
         val normalized = image?.takeIf(ByteArray::isNotEmpty)?.copyOf()
+        require(normalized == null || !ClearedUserTile.matches(normalized)) {
+            "This image is reserved for removing a display picture. Choose another image."
+        }
         val normalizedHash = normalized?.sha256Hex()
         if (!isRoamingProfileEnabled()) {
             lastUploadedPictureMapping = null
@@ -846,114 +840,142 @@ internal class LiveMsnp18Client(
         }
         // A different endpoint can delete or replace the photo resource at any moment.
         // Never mutate a resource ID cached at sign-in, or report success after a storage outage.
-        val profile = try { refreshStorageProfileIdentifiers() }
+        val ownPresenceBeforeUpload = ownPresencePicture
+        val host = storageServer
+        fun checkEndpoint() {
+            check(endpoint == machineGuid && host == storageServer) { "The signed-in session changed. Please try again." }
+        }
+        fun announcementToIgnore(): String? =
+            if (normalized == null) checkedClearAnnouncement(ownPresenceBeforeUpload) else ownPresencePicture
+
+        val initial = try { refreshStorageProfileIdentifiers() }
         catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) {
-            check(endpoint == machineGuid) { "The signed-in session changed. Please try again." }
+            checkEndpoint()
             // MSNP pictures also work without roaming (as in WLM with roaming disabled).
             // Keep that ability during a profile-service outage, with an explicit notice.
+            ignoredOwnPresencePicture = announcementToIgnore()
             lastUploadedPictureMapping = null
-            ignoredOwnPresencePicture = ownPresencePicture
             adoptIncomingDisplayPictureLocked(normalized)
             mutablePictureStorageIssue.value = "Picture updated for this session. Your service couldn't save it for future sign-ins."
             return@withLock
         }
+        checkEndpoint()
+        // Re-read incomplete identifiers once. Never combine a tile or IDs from different snapshots.
+        val missingIds = if (normalized == null) {
+            initial.displayPictureUrl != null && (initial.photoResourceId == null || initial.expressionProfileResourceId == null)
+        } else {
+            initial.photoResourceId == null && initial.profileResourceId == null
+        }
+        val profile = if (missingIds) refreshStorageProfileIdentifiers() else initial
+        checkEndpoint()
         check(profile.displayPictureStateKnown) { "The service did not return a complete display picture. Try again." }
         val remoteBytes = profile.displayPictureUrl?.let { fetchDisplayPicture(it, MAX_DISPLAY_PICTURE_BYTES) }
-        check(endpoint == machineGuid) { "The signed-in session changed. Please try again." }
+        checkEndpoint()
         val previousRemoteHash = remoteBytes?.sha256Hex()
-        storageDisplayPictureHash = previousRemoteHash
-        val alreadyMatchesUploadedMapping = normalizedHash != null &&
-            previousRemoteHash != null &&
-            lastUploadedPictureMapping == (normalizedHash to previousRemoteHash)
-        val pictureContentChanged = when {
-            normalized == null -> storageDisplayPictureAttached
-            else -> normalizedHash != storageDisplayPictureHash && !alreadyMatchesUploadedMapping
-        }
-        var confirmedServerHash: String? = if (normalized != null) previousRemoteHash else null
-        val ownPresenceBeforeUpload = ownPresencePicture
-        if (pictureContentChanged) {
-            if (normalized == null) {
-                if (storageDisplayPictureAttached) {
-                    val photoResourceId = storagePhotoResourceId
-                        ?: refreshStorageProfileIdentifiers().photoResourceId
-                        ?: throw LiveMsnpException(
-                            "The storage service did not return a photo resource ID.",
-                        )
-                    val expressionProfileResourceId = storageExpressionProfileResourceId
-                        ?: refreshStorageProfileIdentifiers().expressionProfileResourceId
-                        ?: throw LiveMsnpException(
-                            "The storage service did not return an expression profile resource ID.",
-                        )
-                    removeStorageDisplayPicture(
-                        storageServer,
-                        storageTicket,
-                        expressionProfileResourceId,
-                        photoResourceId,
-                    )
-                    // Some services acknowledge an unsupported DeleteRelationships action.
-                    // Do not discard the user's saved original unless removal really took effect.
-                    var confirmed = false
-                    repeat(3) { attempt ->
-                        if (!confirmed) {
-                            if (attempt > 0) delay(500L * attempt)
-                            val stored = refreshStorageProfileIdentifiers()
-                            confirmed = stored.displayPictureStateKnown && stored.displayPictureUrl == null
-                        }
+        val confirmedServerHash = when {
+            normalized == null -> {
+                if (profile.displayPictureUrl != null && remoteBytes?.let(ClearedUserTile::matches) != true) {
+                    removeRoamingPicture(host, profile, remoteBytes) {
+                        checkEndpoint()
+                        checkedClearAnnouncement(ownPresenceBeforeUpload)
                     }
-                    check(confirmed) { "The service did not remove the roaming picture. Your local picture was kept. Try again." }
-                    storagePhotoResourceId = null
-                    storageDisplayPictureAttached = false
                 }
-                storageDisplayPictureHash = null
-                lastUploadedPictureMapping = null
-                confirmedServerHash = null
-            } else {
-                if (storagePhotoResourceId == null && storageProfileResourceId == null) {
-                    refreshStorageProfileIdentifiers()
-                }
-                val photoResourceId = storagePhotoResourceId
+                null
+            }
+            normalizedHash == previousRemoteHash ||
+                lastUploadedPictureMapping == (normalizedHash to previousRemoteHash) -> previousRemoteHash
+            else -> {
+                val photoResourceId = profile.photoResourceId
                 if (photoResourceId != null) {
-                    updateStorageDisplayPicture(
-                        storageServer,
-                        storageTicket,
-                        photoResourceId,
-                        normalized,
-                    )
+                    updateStorageDisplayPicture(host, storageTicket, photoResourceId, normalized)
                 } else {
-                    val profileResourceId = storageProfileResourceId
-                        ?: refreshStorageProfileIdentifiers().profileResourceId
-                        ?: throw LiveMsnpException(
-                            "The storage service did not return a profile resource ID.",
-                        )
-                    storagePhotoResourceId = createStorageDisplayPicture(
-                        storageServer,
-                        storageTicket,
-                        profileResourceId,
-                        normalized,
-                    )
+                    val profileResourceId = profile.profileResourceId
+                        ?: throw LiveMsnpException("The storage service did not return a profile resource ID.")
+                    createStorageDisplayPicture(host, storageTicket, profileResourceId, normalized)
                 }
-                storageDisplayPictureAttached = true
-                confirmedServerHash = confirmUploadedStorageHash(
+                confirmUploadedStorageHash(
                     endpoint = endpoint,
                     uploaded = normalized,
                     uploadedHash = requireNotNull(normalizedHash),
                     ownPresenceBeforeUpload = ownPresenceBeforeUpload,
                 )
-                storageDisplayPictureHash = confirmedServerHash ?: normalizedHash
             }
         }
-        check(endpoint == machineGuid) { "The signed-in session changed. Please try again." }
+        checkEndpoint()
+        // Only suppress the publication we checked, including when storage already held the marker.
+        ignoredOwnPresencePicture = announcementToIgnore()
         lastUploadedPictureMapping = if (normalizedHash != null && confirmedServerHash != null) {
             normalizedHash to confirmedServerHash
         } else {
             null
         }
-        // A community server can keep advertising the first endpoint's old object after
-        // a successful local upload. Ignore that unchanged publication until it changes.
-        ignoredOwnPresencePicture = ownPresencePicture
         adoptIncomingDisplayPictureLocked(normalized)
         mutablePictureStorageIssue.value = null
+    }
+
+    private fun checkedClearAnnouncement(original: String?): String? {
+        val latest = ownPresencePicture
+        if (latest == null || latest == original || latest == NO_DISPLAY_PICTURE_OBJECT) return original
+        // Only an echo of the picture this endpoint advertised is harmless.
+        val announcedHash = MsnDisplayPicture.parse(latest)?.sha1d
+        check(announcedHash != null && announcedHash == lastAdvertisedDisplayPictureHash) {
+            "Your display picture changed on another device. Refresh and try again."
+        }
+        return latest
+    }
+
+    private suspend fun removeRoamingPicture(
+        host: String,
+        profile: StorageProfile,
+        original: ByteArray?,
+        checkSession: () -> Unit,
+    ) {
+        val photoId = profile.photoResourceId
+            ?: throw LiveMsnpException("The storage service did not return a photo resource ID.")
+        val expressionId = profile.expressionProfileResourceId
+            ?: throw LiveMsnpException("The storage service did not return an expression profile resource ID.")
+
+        // Some services acknowledge DeleteRelationships without detaching the photo.
+        // Allow time for deletion to propagate before checking for an unchanged tile.
+        val failed = "The service did not remove the roaming picture. Your local picture was kept. Try again."
+        suspend fun readBack(expectBlank: Boolean): StorageProfile? {
+            var latest: StorageProfile? = null
+            repeat(3) { attempt ->
+                if (attempt > 0) delay(500L * attempt)
+                checkSession()
+                try {
+                    val stored = refreshStorageProfileIdentifiers()
+                    latest = stored
+                    if (!stored.displayPictureStateKnown) return@repeat
+                    val url = stored.displayPictureUrl ?: return null
+                    if (expectBlank && fetchDisplayPicture(url, MAX_DISPLAY_PICTURE_BYTES)?.let(ClearedUserTile::matches) == true) {
+                        return null
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    // A transient read failure must neither repeat the write nor confirm removal.
+                    if (attempt == 2) throw error
+                }
+            }
+            return checkNotNull(latest) { failed }
+        }
+
+        checkSession()
+        removeStorageDisplayPicture(host, storageTicket, expressionId, photoId)
+        val remaining = readBack(expectBlank = false) ?: return
+        checkSession()
+        check(remaining.displayPictureStateKnown &&
+            remaining.photoResourceId == photoId && remaining.expressionProfileResourceId == expressionId) { failed }
+        val current = fetchDisplayPicture(checkNotNull(remaining.displayPictureUrl), MAX_DISPLAY_PICTURE_BYTES)
+            ?: error(failed)
+        if (ClearedUserTile.matches(current)) return
+        check(current.isNotEmpty() && current.contentEquals(original)) { failed }
+        checkSession()
+        updateStorageDisplayPicture(host, storageTicket, photoId, ClearedUserTile.bytes())
+        check(readBack(expectBlank = true) == null) { failed }
+        checkSession()
     }
 
     private suspend fun confirmUploadedStorageHash(
@@ -1039,9 +1061,6 @@ internal class LiveMsnp18Client(
         val profile = fetchCurrentStorageProfile()
         check(endpoint == machineGuid && signedInEmail.isNotEmpty()) { "The signed-in session changed. Please try again." }
         storageProfileResourceId = profile.profileResourceId
-        storageExpressionProfileResourceId = profile.expressionProfileResourceId
-        storagePhotoResourceId = profile.photoResourceId
-        storageDisplayPictureAttached = profile.displayPictureUrl != null
         return profile
     }
 
@@ -3050,6 +3069,8 @@ internal class LiveMsnp18Client(
         pictureTrace("ANNOUNCED size=${picture.size} direct=${picture.downloadUrl != null}")
         val (previous, displayedHash, hasDisplayedAvatar) =
             synchronized(contactDisplayPictureStateLock) {
+                // A forced retry must not reintroduce an announcement invalidated by a clear.
+                if (force && contactDisplayPictures[id]?.sha1d != picture.sha1d) return
                 removedContactTileHashes.remove(id)
                 Triple(
                     contactDisplayPictures.put(id, picture),
@@ -3102,13 +3123,20 @@ internal class LiveMsnp18Client(
                 contactDisplayPictureJobs.remove(id, job)
             }
         }
-        contactDisplayPictureJobs.put(id, job)?.cancel()
+        synchronized(contactDisplayPictureStateLock) {
+            if (contactDisplayPictures[id] !== picture) {
+                job.cancel()
+                return
+            }
+            contactDisplayPictureJobs.put(id, job)?.cancel()
+        }
         job.start()
     }
 
     private suspend fun removeContactDisplayPicture(email: String) {
         val id = email.lowercase()
         synchronized(contactDisplayPictureStateLock) {
+            contactTileClearTokens[id] = Any()
             contactDisplayPictureJobs.remove(id)?.cancel()
             contactDisplayPictures.remove(id)
             displayedContactDisplayPictureHashes.remove(id)
@@ -3394,9 +3422,8 @@ internal class LiveMsnp18Client(
     }
 
     /**
-     * Escargot stores a WLM picture update immediately, but currently does not broadcast a fresh
-     * MSNObject to contacts. Poll its lightweight public user-tile resource so the contact list can
-     * still reflect the upload without waiting for an unrelated presence change.
+     * A stored tile can change without a fresh MSNObject announcement. Poll the public
+     * user-tile resource so contacts can see changes without another presence event.
      */
     private fun startContactTilePolling() {
         contactTilePollJob?.cancel()
@@ -3483,33 +3510,34 @@ internal class LiveMsnp18Client(
     }
 
     private suspend fun pollContactTile(contactId: String, force: Boolean = false): Boolean {
-        synchronized(contactDisplayPictureStateLock) {
-            if (hasVerifiedContactPicture(contactId)) return true
+        val (announcementAtStart, clearAtStart) = synchronized(contactDisplayPictureStateLock) {
+            if (!force && hasVerifiedContactPicture(contactId)) return true
+            contactDisplayPictures[contactId] to contactTileClearTokens[contactId]
         }
         val accountEmail = signedInEmail.takeIf(String::isNotBlank) ?: return false
         val storageAccount = signedInStorageAccount
         val endpointGuid = machineGuid
         val storageId = contactStorageIds[contactId] ?: return false
-        val thumbnail = fetchContactTile(storageId, "small")
+        val thumbnailHash = fetchContactTile(storageId, "small")?.sha256Hex()
         if (signedInEmail != accountEmail || machineGuid != endpointGuid) return false
-        if (thumbnail != null) {
-            val thumbnailHash = thumbnail.sha256Hex()
+        if (!force && thumbnailHash != null) {
             val unchanged = synchronized(contactDisplayPictureStateLock) {
-                val previousThumbnailHash =
-                    contactTileThumbnailHashes.put(contactId, thumbnailHash)
+                if (contactTileClearTokens[contactId] !== clearAtStart) return false
                 removedContactTileHashes[contactId] == null &&
-                    previousThumbnailHash == thumbnailHash
+                    contactTileThumbnailHashes[contactId] == thumbnailHash
             }
-            if (!force && unchanged) {
-                return true
-            }
+            if (unchanged) return true
         }
         val bytes = fetchContactTile(storageId, "static") ?: return false
         val hash = bytes.sha256Hex()
+        val cleared = ClearedUserTile.matches(bytes)
         val accepted = synchronized(contactDisplayPictureStateLock) {
             if (signedInEmail != accountEmail || machineGuid != endpointGuid) return@synchronized false
+            // A concurrent clear supersedes all older polls, even without an MSNObject.
+            if (contactTileClearTokens[contactId] !== clearAtStart) return@synchronized false
             // An exact MSNObject can finish while an older or smaller HTTP fallback is in flight.
-            if (hasVerifiedContactPicture(contactId)) return true
+            if (!cleared && hasVerifiedContactPicture(contactId)) return true
+            if (cleared && contactDisplayPictures[contactId] !== announcementAtStart) return@synchronized false
             removedContactTileHashes[contactId]?.let { removedHash ->
                 if (removedHash == hash) {
                     pictureTrace("STORAGE ignored stale tile after removal")
@@ -3517,34 +3545,52 @@ internal class LiveMsnp18Client(
                 }
                 removedContactTileHashes.remove(contactId, removedHash)
             }
-            if (!force && contactTileHashes[contactId] == hash) return@synchronized true
+            // Only checkpoint thumbnails for accepted pictures. A marker can arrive
+            // alongside the next picture's thumbnail, which must remain eligible.
+            if (cleared || thumbnailHash == null) contactTileThumbnailHashes.remove(contactId)
+            else contactTileThumbnailHashes[contactId] = thumbnailHash
+            if (cleared) contactTileClearTokens[contactId] = Any()
+            if ((!force || cleared) && contactTileHashes[contactId] == hash) return@synchronized true
             contactTileHashes[contactId] = hash
 
             val announcedPicture = contactDisplayPictures[contactId]
-            if (announcedPicture?.matches(bytes) == true) {
+            if (cleared) {
+                contactDisplayPictureJobs.remove(contactId)?.cancel()
+                contactDisplayPictures.remove(contactId)
+                displayedContactDisplayPictureHashes.remove(contactId)
+            } else if (announcedPicture?.matches(bytes) == true) {
                 displayedContactDisplayPictureHashes[contactId] = announcedPicture.sha1d
             }
             pictureTrace("STORAGE tile-updated bytes=${bytes.size}")
-            updateContactAvatar(contactId, bytes.toImageDataUri())
+            updateContactAvatar(contactId, if (cleared) null else bytes.toImageDataUri())
             true
         }
-        if (accepted) {
+        if (!accepted) return false
+        val email = contactEmail(contactId)
+        // Retry a failed eviction without downloading the tile again. Leave the thumbnail
+        // unchecked on failure so the next poll can retry even for an identical marker.
+        repeat(if (cleared) 2 else 1) { attempt ->
+            if (attempt > 0) delay(250L)
             contactDisplayPictureCacheMutex.withLock {
                 val isCurrent = synchronized(contactDisplayPictureStateLock) {
                     signedInEmail == accountEmail && machineGuid == endpointGuid &&
                         contactTileHashes[contactId] == hash
                 }
-                if (isCurrent) {
-                    val email = contactEmail(contactId)
-                    runCatching {
-                        contactDisplayPictureCache.store(
-                            storageAccount, email, MsnDisplayPicture.create(email, bytes), bytes,
-                        )
-                    }
+                if (!isCurrent) return false
+                try {
+                    if (cleared) contactDisplayPictureCache.remove(storageAccount, email)
+                    else contactDisplayPictureCache.store(
+                        storageAccount, email, MsnDisplayPicture.create(email, bytes), bytes,
+                    )
+                    return true
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    pictureTrace("STORAGE contact tile cache update failed")
                 }
             }
         }
-        return accepted
+        return false
     }
 
     /** Called under contactDisplayPictureStateLock; a new MSNObject still permits replacement. */
@@ -4425,6 +4471,7 @@ internal class LiveMsnp18Client(
         contactDisplayPictures.clear()
         displayedContactDisplayPictureHashes.clear()
         removedContactTileHashes.clear()
+        contactTileClearTokens.clear()
         contactStorageIds.clear()
         contactTileThumbnailHashes.clear()
         contactTileHashes.clear()
@@ -4452,10 +4499,6 @@ internal class LiveMsnp18Client(
         notificationServerHost = ""
         storageTicket = ""
         storageProfileResourceId = null
-        storageExpressionProfileResourceId = null
-        storagePhotoResourceId = null
-        storageDisplayPictureAttached = false
-        storageDisplayPictureHash = null
         lastUploadedPictureMapping = null
         localDisplayPicture = null
         lastAdvertisedDisplayPictureHash = null

@@ -7,6 +7,18 @@ import org.aralozkaya.msngr.protocol.MsnBase64
 import org.aralozkaya.msngr.protocol.parseProtocolXml
 import org.w3c.dom.Element
 
+/** A storage-only substitute for services that acknowledge deletion but retain the old tile. */
+internal object ClearedUserTile {
+    // Transparent 96x96 RGBA PNG. The first two transparent pixels spell "Msngr" in RGB
+    // so an ordinary transparent image won't be mistaken for our explicit removal.
+    private val png = checkNotNull(MsnBase64.decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAGAAAABgCAYAAADimHc4AAAARElEQVR4nO3BMREAMAgEsDeIjm4M4P+uHpiTpLbzJgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwN0HTP8CCMbfZuAAAAAASUVORK5CYII=",
+    ))
+
+    fun bytes(): ByteArray = png.copyOf()
+    fun matches(bytes: ByteArray): Boolean = png.contentEquals(bytes)
+}
+
 internal data class StorageProfile(
     val profileResourceId: String? = null,
     val expressionProfileResourceId: String? = null,

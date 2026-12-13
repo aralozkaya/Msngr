@@ -10,6 +10,26 @@ import org.junit.Test
 
 class ContactDisplayPictureCacheTest {
     @Test
+    fun removingAnAbsentRecordSucceedsButAnUnremovableRecordFails() = runBlocking {
+        val root = createTestTempDir("msngr-dp-cache-busy")
+        try {
+            val cache = FileContactDisplayPictureCache(root)
+            val contact = "contact@example.com"
+            val owner = "owner@example.com"
+            cache.remove(owner, contact)
+            val bytes = mockDisplayPictureBytes()
+            cache.store(owner, contact, MsnDisplayPicture.create(contact, bytes), bytes)
+            val record = root.walkTopDown().first { it.extension == "dp" }
+            assertTrue(record.delete())
+            assertTrue(record.mkdir())
+            record.resolve("busy").writeText("busy")
+            assertTrue(runCatching { cache.remove(owner, contact) }.exceptionOrNull() is java.io.IOException)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun storesOriginalLargerThanThePeerTransferLimitAcrossCacheInstances() = runBlocking {
         val root = createTestTempDir("msngr-original-picture")
         try {

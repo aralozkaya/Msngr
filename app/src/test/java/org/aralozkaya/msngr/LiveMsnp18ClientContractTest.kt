@@ -15,6 +15,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
 import org.aralozkaya.msngr.data.AddressBookSnapshot
 import org.aralozkaya.msngr.data.CachedContactDisplayPicture
+import org.aralozkaya.msngr.data.ClearedUserTile
 import org.aralozkaya.msngr.data.ContactDisplayPictureCache
 import org.aralozkaya.msngr.data.InMemoryConversationHistoryStore
 import org.aralozkaya.msngr.data.LiveMsnp18Client
@@ -23,6 +24,7 @@ import org.aralozkaya.msngr.data.MessageAuthor
 import org.aralozkaya.msngr.protocol.MessageNotSubmittedException
 import org.aralozkaya.msngr.data.MessengerEvent
 import org.aralozkaya.msngr.data.MessengerRepository
+import org.aralozkaya.msngr.data.MsgrClientConfig
 import org.aralozkaya.msngr.data.MockServerData
 import org.aralozkaya.msngr.data.MsnpP2pSession
 import org.aralozkaya.msngr.data.NudgeCooldownException
@@ -84,24 +86,279 @@ class LiveMsnp18ClientContractTest {
         } finally { repository.logout() }
     }
 
+    @Test fun reservedUploadIsRejectedAndAnotherTransparentPngUsesTheRefreshedPhotoId() = runBlocking {
+        val notification = ContractNotificationTransport(email)
+        val transparent = java.io.ByteArrayOutputStream().apply {
+            javax.imageio.ImageIO.write(java.awt.image.BufferedImage(96, 96, java.awt.image.BufferedImage.TYPE_INT_ARGB), "png", this)
+        }.toByteArray()
+        var reads = 0
+        var uploaded: ByteArray? = null
+        val client = LiveMsnp18Client(transport = notification,
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList()) },
+            fetchStorageProfile = { _, _ ->
+                if (++reads <= 2) StorageProfile() else StorageProfile(profileResourceId = "profile",
+                    photoResourceId = "existing", displayPictureUrl = "https://example.test/photo")
+            },
+            fetchDisplayPicture = { _, _ -> uploaded ?: mockDisplayPictureBytes() },
+            createStorageDisplayPicture = { _, _, _, _ -> error("Photo already exists") },
+            updateStorageDisplayPicture = { _, _, id, bytes -> assertEquals("existing", id); uploaded = bytes })
+        try {
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            val changes = notification.sent.count { it.verb == "CHG" }
+            val result = runCatching { client.changeDisplayPicture(ClearedUserTile.bytes()) }
+            assertTrue(result.exceptionOrNull() is IllegalArgumentException)
+            assertEquals(1, reads)
+            assertEquals(changes, notification.sent.count { it.verb == "CHG" })
+            client.changeDisplayPicture(transparent)
+            assertArrayEquals(transparent, uploaded)
+            assertEquals(transparent.sha256Hex(), client.syncedDisplayPictureStorageHash(transparent))
+        } finally { client.close() }
+    }
+
+    @Test fun clearReadsTheTileAndBothIdsFromOneRefreshedProfile() = runBlocking {
+        var reads = 0
+        var removed = false
+        val client = LiveMsnp18Client(transport = ContractNotificationTransport(email),
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList()) },
+            fetchStorageProfile = { _, _ -> when (++reads) {
+                2 -> StorageProfile(expressionProfileResourceId = "old", displayPictureUrl = "https://example.test/old")
+                3 -> StorageProfile(expressionProfileResourceId = "new", photoResourceId = "photo",
+                    displayPictureUrl = "https://example.test/new")
+                else -> StorageProfile()
+            } },
+            fetchDisplayPicture = { url, _ ->
+                assertEquals("https://example.test/new", url)
+                mockDisplayPictureBytes()
+            },
+            removeStorageDisplayPicture = { _, _, expression, photo ->
+                assertEquals("new", expression)
+                assertEquals("photo", photo)
+                removed = true
+            })
+        try {
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            client.changeDisplayPicture(null)
+            assertTrue(removed)
+            assertEquals(4, reads)
+        } finally { client.close() }
+    }
+
     @Test fun acknowledgedButUnappliedStorageRemovalPreservesTheAdvertisedPicture() = runBlocking {
         val notification = ContractNotificationTransport(email)
         val bytes = mockDisplayPictureBytes()
         var removals = 0
+        var replacements = 0
         val client = LiveMsnp18Client(transport = notification,
             authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
             fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList()) },
             fetchStorageProfile = { _, _ -> StorageProfile(profileResourceId = "profile", expressionProfileResourceId = "expression",
                 photoResourceId = "photo", displayPictureUrl = "https://example.test/tile") },
             fetchDisplayPicture = { _, _ -> bytes },
+            updateStorageDisplayPicture = { _, _, _, _ -> replacements++ },
             removeStorageDisplayPicture = { _, _, _, _ -> removals++ })
         try {
             client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
             val count = notification.sent.count { it.verb == "CHG" }
             assertTrue(runCatching { client.changeDisplayPicture(null) }.isFailure)
             assertEquals(1, removals)
+            assertEquals(1, replacements)
             assertEquals(count, notification.sent.count { it.verb == "CHG" })
             assertTrue(client.fetchOwnDisplayPicture().bytes!!.contentEquals(bytes))
+        } finally { client.close() }
+    }
+
+    @Test fun storageClearSurvivesPollingAndSignInAndAllowsAnotherUpload() = runBlocking {
+        for (storage in listOf("storage.example.test", "https://custom.example.test:8443/roaming")) {
+            val notification = ContractNotificationTransport(email)
+            val original = mockDisplayPictureBytes()
+            var remote = original
+            var removals = 0
+            var updates = 0
+            var verificationAttempts = 0
+            val request = SignInRequest(email, password, serverConfig.copy(storageServer = storage))
+            val client = LiveMsnp18Client(transport = notification,
+                authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+                fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList()) },
+                fetchStorageProfile = { _, _ -> StorageProfile(profileResourceId = "profile",
+                    expressionProfileResourceId = "expression", photoResourceId = "photo",
+                    displayPictureUrl = "https://example.test/tile") },
+                fetchDisplayPicture = { _, _ ->
+                    if (updates == 1 && ++verificationAttempts == 1) throw IOException("Transient tile failure")
+                    remote.copyOf()
+                },
+                removeStorageDisplayPicture = { _, _, _, _ -> removals++ },
+                updateStorageDisplayPicture = { host, _, id, bytes ->
+                    assertEquals(storage, host)
+                    assertEquals("photo", id)
+                    updates++
+                    remote = bytes
+                })
+            try {
+                client.signIn(request).getOrThrow()
+                client.changeDisplayPicture(null)
+                assertTrue(ClearedUserTile.matches(remote))
+                assertEquals(2, verificationAttempts)
+                assertEquals("0", notification.sent.last { it.verb == "CHG" }.parameters.last())
+                val polled = client.fetchOwnDisplayPicture()
+                assertTrue(polled.fetched)
+                assertNull(polled.bytes)
+                val signedIn = client.signIn(request).getOrThrow()
+                assertTrue(signedIn.displayPictureFetched)
+                assertNull(signedIn.avatarUri)
+                assertEquals("0", notification.sent.last { it.verb == "CHG" }.parameters.last())
+                client.changeDisplayPicture(null)
+                assertEquals(1, removals)
+                assertEquals(1, updates)
+                client.changeDisplayPicture(original)
+                assertEquals(2, updates)
+                assertArrayEquals(original, client.fetchOwnDisplayPicture().bytes)
+            } finally { client.close() }
+        }
+    }
+
+    @Test fun storageDiscoveryOnlyReplacesAnUnconfirmedDefaultEndpoint() = runBlocking {
+        val main = "main.example.test"
+        val discovered = "https://other.example.test/storage"
+        for (hasProfile in listOf(true, false)) {
+            val hosts = mutableListOf<String>()
+            val client = LiveMsnp18Client(transport = ContractNotificationTransport(email),
+                authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+                fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList()) },
+                fetchClientConfig = { MsgrClientConfig(storageServiceUrl = discovered) },
+                fetchStorageProfile = { host, _ ->
+                    hosts += host
+                    if (!hasProfile && host == main) throw IOException("Storage unavailable here")
+                    StorageProfile(profileResourceId = "profile")
+                })
+            try {
+                val config = serverConfig.copy(mainServer = main, storageServer = main)
+                client.signIn(SignInRequest(email, password, config)).getOrThrow()
+                client.refreshPortal(includeAds = false)
+                assertTrue(client.fetchOwnDisplayPicture().fetched)
+                assertEquals(listOf(main, if (hasProfile) main else discovered), hosts)
+            } finally { client.close() }
+        }
+    }
+
+    @Test fun removalFallbackDoesNotOverwriteANewPictureAtTheSameResource() = runBlocking {
+        val notification = ContractNotificationTransport(email)
+        val original = mockDisplayPictureBytes()
+        val replacement = original + byteArrayOf(1)
+        var remote = original
+        var updates = 0
+        val client = LiveMsnp18Client(transport = notification,
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList()) },
+            fetchStorageProfile = { _, _ -> StorageProfile(expressionProfileResourceId = "expression",
+                photoResourceId = "photo", displayPictureUrl = "https://example.test/tile") },
+            fetchDisplayPicture = { _, _ -> remote },
+            removeStorageDisplayPicture = { _, _, _, _ -> remote = replacement },
+            updateStorageDisplayPicture = { _, _, _, _ -> updates++ })
+        try {
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            assertTrue(runCatching { client.changeDisplayPicture(null) }.isFailure)
+            assertEquals(0, updates)
+            assertArrayEquals(replacement, client.fetchOwnDisplayPicture().bytes)
+        } finally { client.close() }
+    }
+
+    @Test fun announcementDuringInitialProfileReadStopsClearButAllowsExplicitRetry() = runBlocking {
+        val notification = ContractNotificationTransport(email)
+        val original = mockDisplayPictureBytes()
+        val replacement = original + byteArrayOf(7)
+        val started = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        var reads = 0
+        var removes = 0
+        var current: ByteArray? = original
+        val client = LiveMsnp18Client(transport = notification,
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList()) },
+            fetchStorageProfile = { _, _ ->
+                if (++reads == 2) {
+                    started.complete(Unit)
+                    resume.await()
+                }
+                StorageProfile(expressionProfileResourceId = "expression", photoResourceId = "photo",
+                    displayPictureUrl = current?.let { "https://example.test/tile" })
+            },
+            fetchDisplayPicture = { _, _ -> current },
+            removeStorageDisplayPicture = { _, _, _, _ -> removes++; current = null })
+        try {
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            val clear = async { runCatching { client.changeDisplayPicture(null) } }
+            withTimeout(2_000) {
+                started.await()
+                val received = async(start = CoroutineStart.UNDISPATCHED) {
+                    client.events.first { it is MessengerEvent.OwnDisplayPictureChanged }
+                }
+                notification.deliver(MsnpCommand("NLN", parameters = listOf(
+                    "NLN", "1:$email", "You", "0:0", MsnDisplayPicture.create(email, replacement).toEncodedValue())))
+                received.await()
+            }
+            current = replacement
+            resume.complete(Unit)
+            assertTrue(clear.await().exceptionOrNull() is IllegalStateException)
+            assertEquals(0, removes)
+            client.changeDisplayPicture(null)
+            assertEquals(1, removes)
+        } finally {
+            resume.complete(Unit)
+            client.close()
+        }
+    }
+
+    @Test fun newAnnouncementDuringFinalTileReadStopsRemovalFallback() =
+        checkAnnouncementDuringClear(markerRead = null)
+
+    @Test fun newAnnouncementDuringInitialMarkerReadStopsClear() =
+        checkAnnouncementDuringClear(markerRead = 1)
+
+    @Test fun newAnnouncementDuringPostDeleteMarkerReadStopsClear() =
+        checkAnnouncementDuringClear(markerRead = 2)
+
+    private fun checkAnnouncementDuringClear(markerRead: Int?) = runBlocking {
+        val notification = ContractNotificationTransport(email)
+        val original = mockDisplayPictureBytes()
+        val replacement = MsnDisplayPicture.create(email, original + byteArrayOf(1))
+        var tileReads = 0
+        var removals = 0
+        var updates = 0
+        lateinit var client: LiveMsnp18Client
+        client = LiveMsnp18Client(transport = notification,
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList()) },
+            fetchStorageProfile = { _, _ -> StorageProfile(expressionProfileResourceId = "expression",
+                photoResourceId = "photo", displayPictureUrl = "https://example.test/tile") },
+            fetchDisplayPicture = { _, _ ->
+                if (tileReads++ == (markerRead ?: 2)) {
+                    withTimeout(2_000) {
+                        val received = async(start = CoroutineStart.UNDISPATCHED) {
+                            client.events.first { it is MessengerEvent.OwnDisplayPictureChanged }
+                        }
+                        notification.deliver(MsnpCommand("NLN", parameters = listOf(
+                            "NLN", "1:$email", "You", "0:0", replacement.toEncodedValue())))
+                        received.await()
+                    }
+                }
+                if (markerRead != null && tileReads > markerRead) ClearedUserTile.bytes() else original
+            },
+            removeStorageDisplayPicture = { _, _, _, _ -> removals++ },
+            updateStorageDisplayPicture = { _, _, _, _ -> updates++ })
+        try {
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            val changes = notification.sent.count { it.verb == "CHG" }
+            assertTrue(runCatching { client.changeDisplayPicture(null) }.exceptionOrNull() is IllegalStateException)
+            assertEquals(changes, notification.sent.count { it.verb == "CHG" })
+            val expectedRemovals = if (markerRead == 1) 0 else 1
+            assertEquals(expectedRemovals, removals)
+            if (markerRead != null) {
+                client.changeDisplayPicture(null)
+                assertEquals(expectedRemovals, removals)
+            }
+            assertEquals(0, updates)
         } finally { client.close() }
     }
 
@@ -1539,7 +1796,7 @@ class LiveMsnp18ClientContractTest {
             assertEquals(animatedUri, client.contacts.value.single().avatarUri)
             client.refreshContactPicture(contact.id)
             assertEquals(animatedUri, client.contacts.value.single().avatarUri)
-            assertEquals(1, storageReads)
+            assertEquals(2, storageReads)
 
             // A newly advertised picture must still replace the GIF normally.
             announce(newPng, "https://images.example/new.png")
@@ -1554,7 +1811,14 @@ class LiveMsnp18ClientContractTest {
     }
 
     @Test
-    fun staticStorageCannotOverwriteTheVerifiedOriginalPngDuringRefresh() = runBlocking {
+    fun staticStorageCannotOverwriteTheVerifiedOriginalPngDuringRefresh() =
+        checkVerifiedAvatarRefresh(mockDisplayPictureBytes(), expectCleared = false)
+
+    @Test
+    fun forcedRefreshAcceptsAClearOnlyWhenTheVerifiedAnnouncementIsUnchanged() =
+        checkVerifiedAvatarRefresh(ClearedUserTile.bytes(), expectCleared = true)
+
+    private fun checkVerifiedAvatarRefresh(tile: ByteArray, expectCleared: Boolean) = runBlocking {
         val notification = ContractNotificationTransport(email)
         val original = mockDisplayPictureBytes() + byteArrayOf(1, 2, 3)
         val storageStarted = CompletableDeferred<Unit>()
@@ -1567,7 +1831,7 @@ class LiveMsnp18ClientContractTest {
             fetchStorageProfile = { _, _ -> StorageProfile() },
             fetchDisplayPicture = { url, _ -> when {
                 url.endsWith("/small") -> byteArrayOf(1)
-                url.endsWith("/static") -> { storageStarted.complete(Unit); releaseStorage.await(); mockDisplayPictureBytes() }
+                url.endsWith("/static") -> { storageStarted.complete(Unit); releaseStorage.await(); tile }
                 url.endsWith("original.png") -> original
                 else -> null
             } },
@@ -1587,7 +1851,7 @@ class LiveMsnp18ClientContractTest {
             releaseStorage.complete(Unit); refresh.await()
             assertEquals(uri, client.contacts.value.single().avatarUri)
             client.refreshContactPicture(contact.id)
-            assertEquals(uri, client.contacts.value.single().avatarUri)
+            assertEquals(if (expectCleared) null else uri, client.contacts.value.single().avatarUri)
         } finally { releaseStorage.complete(Unit); client.close() }
     }
 
@@ -2045,9 +2309,144 @@ class LiveMsnp18ClientContractTest {
             assertTrue(updatedUri.orEmpty().startsWith("data:image/png;base64,"))
             assertTrue(fetchedUrls.any { it.endsWith("/small") })
             assertTrue(fetchedUrls.any { it.endsWith("/static") })
+            storedTile.set(ClearedUserTile.bytes())
+            withTimeout(1_000) { client.contacts.first { it.single().avatarUri == null } }
+            assertNull(client.contacts.value.single().avatarUri)
         } finally {
             client.close()
         }
+    }
+
+    @Test
+    fun clearedStorageTileInvalidatesOlderPollsButAllowsLaterStorageUpdates() = runBlocking {
+        val old = mockDisplayPictureBytes()
+        val replacement = old + byteArrayOf(2)
+        val cache = RecordingContactDisplayPictureCache(
+            CachedContactDisplayPicture(MsnDisplayPicture.create(contact.email, old), old))
+        val started = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        val reads = AtomicInteger()
+        val notification = ContractNotificationTransport(email)
+        val client = LiveMsnp18Client(transport = notification,
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(listOf(contact),
+                contactStorageIds = mapOf(contact.id to "stored-contact")) },
+            fetchStorageProfile = { _, _ -> StorageProfile() },
+            contactDisplayPictureCache = cache,
+            initialContactPictureRefreshDelayMillis = 60_000,
+            contactTilePollIntervalMillis = 30,
+            fetchDisplayPicture = { url, _ ->
+                if (url.endsWith("/small")) replacement else when (reads.incrementAndGet()) {
+                    1 -> {
+                        started.complete(Unit)
+                        resume.await()
+                        old
+                    }
+                    2 -> ClearedUserTile.bytes()
+                    else -> replacement
+                }
+            })
+        try {
+            client.setAppInForeground(false)
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            val older = async { client.refreshContactPicture(contact.id) }
+            withTimeout(2_000) {
+                started.await()
+                client.refreshContactPicture(contact.id)
+            }
+            assertEquals(contact.email, cache.removedContactEmail)
+            resume.complete(Unit)
+            older.await()
+            assertNull(client.contacts.value.single().avatarUri)
+            assertNull(cache.stored)
+            // A periodic poll must not skip the replacement just because its thumbnail
+            // arrived before the clear or alongside the discarded response.
+            notification.deliver(MsnpCommand("NLN", parameters = listOf(
+                "NLN", "1:${contact.email}", "Contact", Msnp18Protocol.CLIENT_IDENTITY)))
+            client.setAppInForeground(true)
+            withTimeout(2_000) { while (cache.stored == null) delay(10) }
+            assertEquals(replacement.displayPictureDataUri(), client.contacts.value.single().avatarUri)
+            assertArrayEquals(replacement, cache.stored?.bytes)
+        } finally {
+            resume.complete(Unit)
+            client.close()
+        }
+    }
+
+    @Test
+    fun failedMarkerEvictionKeepsTheAvatarBlankAndRetriesTheSameTile() = runBlocking {
+        val old = mockDisplayPictureBytes()
+        val cache = RecordingContactDisplayPictureCache(
+            CachedContactDisplayPicture(MsnDisplayPicture.create(contact.email, old), old))
+        var attempts = 0
+        val busyCache = object : ContactDisplayPictureCache by cache {
+            override suspend fun remove(accountEmail: String, contactEmail: String) {
+                if (++attempts <= 2) throw IOException("Cache busy")
+                cache.remove(accountEmail, contactEmail)
+            }
+        }
+        val client = LiveMsnp18Client(transport = ContractNotificationTransport(email),
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(listOf(contact),
+                contactStorageIds = mapOf(contact.id to "stored-contact")) },
+            fetchStorageProfile = { _, _ -> StorageProfile() },
+            contactDisplayPictureCache = busyCache,
+            fetchDisplayPicture = { _, _ -> ClearedUserTile.bytes() })
+        try {
+            client.setAppInForeground(false)
+            val request = SignInRequest(email, password, serverConfig)
+            client.signIn(request).getOrThrow()
+            assertEquals(old.displayPictureDataUri(), client.contacts.value.single().avatarUri)
+            client.refreshContactPicture(contact.id)
+            assertNull(client.contacts.value.single().avatarUri)
+            assertEquals(2, attempts)
+            client.refreshContactPicture(contact.id)
+            assertEquals(contact.email, cache.removedContactEmail)
+            client.signIn(request).getOrThrow()
+            assertNull(client.contacts.value.single().avatarUri)
+        } finally { client.close() }
+    }
+
+    @Test
+    fun clearedStorageTileCancelsOldDownloadButAllowsLaterAnnouncements() = runBlocking {
+        val notification = ContractNotificationTransport(email)
+        val original = mockDisplayPictureBytes()
+        val replacement = original + byteArrayOf(1)
+        val started = CompletableDeferred<Unit>()
+        val cancelled = CompletableDeferred<Unit>()
+        val attempts = AtomicInteger()
+        val client = LiveMsnp18Client(transport = notification,
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(listOf(contact),
+                contactStorageIds = mapOf(contact.id to "stored-contact")) },
+            fetchStorageProfile = { _, _ -> StorageProfile() },
+            fetchDisplayPicture = { url, _ -> when {
+                url.endsWith("/static") -> ClearedUserTile.bytes()
+                url.endsWith("/old.png") -> {
+                    attempts.incrementAndGet()
+                    started.complete(Unit)
+                    try { kotlinx.coroutines.awaitCancellation() } finally { cancelled.complete(Unit) }
+                }
+                url.endsWith("/new.png") -> replacement
+                else -> null
+            } },
+            initialContactPictureRefreshDelayMillis = 60_000)
+        fun announce(bytes: ByteArray, path: String) = notification.deliver(MsnpCommand("NLN",
+            parameters = listOf("NLN", "1:${contact.email}", "Contact", Msnp18Protocol.CLIENT_IDENTITY,
+                MsnDisplayPicture.create(contact.email, bytes).copy(url1 = "https://example.test/$path").toEncodedValue())))
+        try {
+            client.setAppInForeground(false)
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            announce(original, "old.png")
+            withTimeout(2_000) { started.await() }
+            client.refreshContactPicture(contact.id)
+            withTimeout(2_000) { cancelled.await() }
+            assertNull(client.contacts.value.single().avatarUri)
+            announce(replacement, "new.png")
+            withTimeout(2_000) { client.contacts.first { it.single().avatarUri != null } }
+            assertEquals(1, attempts.get())
+            assertEquals(replacement.displayPictureDataUri(), client.contacts.value.single().avatarUri)
+        } finally { client.close() }
     }
 
     @Test
