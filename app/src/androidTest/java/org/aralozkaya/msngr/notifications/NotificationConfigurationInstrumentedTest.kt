@@ -1,6 +1,7 @@
 package org.aralozkaya.msngr.notifications
 
 import android.Manifest
+import android.app.Notification
 import android.app.NotificationManager
 import android.content.ComponentName
 import android.content.pm.PackageManager
@@ -20,6 +21,8 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.runBlocking
 import org.aralozkaya.msngr.R
+import org.aralozkaya.msngr.data.MessageRequest
+import org.aralozkaya.msngr.data.MessageRequestInbox
 import org.aralozkaya.msngr.shortcutAvatarBitmap
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -75,8 +78,7 @@ class NotificationConfigurationInstrumentedTest {
         assertNotNull(manager.getNotificationChannel(NotificationChannels.CONTACT_SIGNED_IN))
     }
 
-    @Test
-    fun eventNotificationsRouteToTheirChannelsAndOfferContactActions() {
+    private fun prepareNotificationAccount(): String {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -103,6 +105,52 @@ class NotificationConfigurationInstrumentedTest {
             customServers = org.aralozkaya.msngr.ServerOverrides(),
             useMockServer = true,
         )
+        return testAccountId
+    }
+
+    @Test
+    fun dismissedMessageRequestsStayDismissedUntilNewActivity() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val manager = context.getSystemService(NotificationManager::class.java)
+        val account = prepareNotificationAccount()
+        var foreground = false
+        val renderer = MsngrNotificationManager(context) { foreground }
+        val id = MsngrNotificationManager.MESSAGE_REQUESTS_NOTIFICATION_ID
+        val request = MessageRequest("stranger@example.test", "Hello", 1L, 1)
+        fun sync(item: MessageRequest) = renderer.syncMessageRequests(MessageRequestInbox(account, listOf(item)))
+        try {
+            sync(request)
+            val notification = awaitNotification(id) { true }
+            assertEquals(0, notification.flags and Notification.FLAG_ONGOING_EVENT)
+            assertTrue(notification.flags and Notification.FLAG_AUTO_CANCEL != 0)
+            manager.cancel(id)
+            for (attempt in 0 until 30) {
+                if (manager.activeNotifications.none { it.id == id }) break
+                SystemClock.sleep(100)
+            }
+            foreground = true
+            sync(request)
+            foreground = false
+            sync(request)
+            sync(request.copy(unreadCount = 0))
+            repeat(10) {
+                SystemClock.sleep(50)
+                assertTrue(manager.activeNotifications.none { it.id == id })
+            }
+
+            sync(request.copy(lastMessagePreview = "Again"))
+            awaitNotification(id) { true }
+        } finally {
+            manager.cancel(id)
+            org.aralozkaya.msngr.SessionPrefs.logout()
+        }
+    }
+
+    @Test
+    fun eventNotificationsRouteToTheirChannelsAndOfferContactActions() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val systemManager = context.getSystemService(NotificationManager::class.java)
+        val testAccountId = prepareNotificationAccount()
         val renderer = MsngrNotificationManager(context)
 
         try {

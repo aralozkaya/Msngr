@@ -175,6 +175,14 @@ internal class MsngrNotificationManager(
                     previous.first < request.timestampMillis ||
                     previous.second < request.unreadCount
             }
+        if (!isNew) {
+            if (versions == messageRequestVersions) return
+            // Reads and removals can update a visible summary, but must not revive a dismissed one.
+            if (systemActiveNotification(MESSAGE_REQUESTS_NOTIFICATION_ID) == null) {
+                messageRequestVersions = versions
+                return
+            }
+        }
         if (messageRequestAccount != inbox.accountId) dismiss(MESSAGE_REQUESTS_NOTIFICATION_ID)
         val count = inbox.requests.size
         val title = context.getString(R.string.message_requests_title_plural)
@@ -213,8 +221,7 @@ internal class MsngrNotificationManager(
                 .setNumber(count)
                 .setBadgeIconType(NotificationCompat.BADGE_ICON_SMALL)
                 .setOnlyAlertOnce(!isNew)
-                .setOngoing(true)
-                .setAutoCancel(false)
+                .setAutoCancel(true)
                 .build(),
         )
         if (posted) {
