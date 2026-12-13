@@ -32,6 +32,7 @@ import org.aralozkaya.msngr.getQuantityNumberSentence
 import org.aralozkaya.msngr.SessionPrefs
 import org.aralozkaya.msngr.appContainer
 import org.aralozkaya.msngr.cachedAvatarBitmap
+import org.aralozkaya.msngr.data.MessageRequestInbox
 import org.aralozkaya.msngr.enums.Presence
 import org.aralozkaya.msngr.loadAvatarBitmap
 import org.aralozkaya.msngr.messengerPlusPlainText
@@ -41,6 +42,11 @@ import java.util.UUID
 
 internal class MsngrNotificationManager(
     internal val context: Context,
+    private val postNotification: (Int, Notification) -> Unit =
+        NotificationManagerCompat.from(context.applicationContext)::notify,
+    private val scheduleRequestCheck: (Runnable, Long) -> Unit = { check, delay ->
+        Handler(Looper.getMainLooper()).postDelayed(check, delay)
+    },
     private val isForeground: () -> Boolean = {
         (context.applicationContext as? MsngrApplication)?.visibilityTracker?.isForeground == true
     },
@@ -53,6 +59,7 @@ internal class MsngrNotificationManager(
     private var groupInvitationKeys = emptySet<String>()
     private var messageRequestAccount: String? = null
     private var messageRequestVersions = emptyMap<String, Pair<Long, Int>>()
+    private var messageRequestPost: Long? = null
 
     internal fun bindPresence(presenceProvider: (() -> Presence)?) {
         attachedPresence = presenceProvider
@@ -151,20 +158,15 @@ internal class MsngrNotificationManager(
     }
 
     @Synchronized
-    fun syncMessageRequests(inbox: org.aralozkaya.msngr.data.MessageRequestInbox) {
+    fun syncMessageRequests(inbox: MessageRequestInbox) {
         val versions = inbox.requests.associate { it.id to (it.timestampMillis to it.unreadCount) }
         val accountKey = inbox.accountId?.sha256Hex()
         if (accountKey != null && context.notificationAccountKey() != accountKey) return
-        if (isForeground()) {
+        if (isForeground() || inbox.accountId == null || accountKey == null || inbox.requests.isEmpty()) {
             dismiss(MESSAGE_REQUESTS_NOTIFICATION_ID)
+            messageRequestPost = null
             messageRequestAccount = inbox.accountId
             messageRequestVersions = versions
-            return
-        }
-        if (inbox.accountId == null || accountKey == null || inbox.requests.isEmpty()) {
-            dismiss(MESSAGE_REQUESTS_NOTIFICATION_ID)
-            messageRequestAccount = inbox.accountId
-            messageRequestVersions = emptyMap()
             return
         }
         if (!canPostNotifications()) return
@@ -175,7 +177,46 @@ internal class MsngrNotificationManager(
                     previous.first < request.timestampMillis ||
                     previous.second < request.unreadCount
             }
+        if (!isNew) {
+            if (versions == messageRequestVersions) return
+            messageRequestVersions = versions
+            reconcileMessageRequests(inbox, accountKey, versions)
+            return
+        }
         if (messageRequestAccount != inbox.accountId) dismiss(MESSAGE_REQUESTS_NOTIFICATION_ID)
+        if (postMessageRequests(inbox, accountKey, isNew = true)) {
+            messageRequestAccount = inbox.accountId
+            messageRequestVersions = versions
+        }
+    }
+
+    // Android may still be publishing the previous summary. Only update that exact post,
+    // and abandon the check if another sync supersedes this inbox snapshot.
+    @Synchronized
+    private fun reconcileMessageRequests(
+        inbox: MessageRequestInbox,
+        accountKey: String,
+        versions: Map<String, Pair<Long, Int>>,
+        delayMillis: Long = 100L,
+    ) {
+        val sequence = messageRequestPost ?: return
+        if (messageRequestVersions !== versions || isForeground() || context.notificationAccountKey() != accountKey) return
+        val active = systemActiveNotification(MESSAGE_REQUESTS_NOTIFICATION_ID)
+        val activeSequence = active?.extras?.getLong(EXTRA_POST_SEQUENCE)
+        if (activeSequence != null && activeSequence > sequence) return
+        if (activeSequence == sequence && postMessageRequests(inbox, accountKey, isNew = false)) return
+        if (delayMillis <= 1_600L) {
+            scheduleRequestCheck(Runnable {
+                reconcileMessageRequests(inbox, accountKey, versions, delayMillis * 2)
+            }, delayMillis)
+        } else {
+            // Cancel any still-queued stale summary without recreating a dismissed one.
+            dismiss(MESSAGE_REQUESTS_NOTIFICATION_ID)
+            messageRequestPost = null
+        }
+    }
+
+    private fun postMessageRequests(inbox: MessageRequestInbox, accountKey: String, isNew: Boolean): Boolean {
         val count = inbox.requests.size
         val title = context.getString(R.string.message_requests_title_plural)
         val text = context.getQuantityNumberSentence(
@@ -188,39 +229,34 @@ internal class MsngrNotificationManager(
         val openRequests = PendingIntent.getActivity(
             context,
             MESSAGE_REQUESTS_NOTIFICATION_ID,
-            LoginActivity.createMessageRequestsNotificationIntent(context, inbox.accountId),
+            LoginActivity.createMessageRequestsNotificationIntent(context, requireNotNull(inbox.accountId)),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val posted = notify(
-            MESSAGE_REQUESTS_NOTIFICATION_ID,
-            NotificationCompat.Builder(context, NotificationChannels.MESSAGE_REQUESTS)
-                .setSilent(isSilentForGeneralNonChat())
-                .setSmallIcon(R.drawable.ic_notification_msngr)
-                .setColor(ContextCompat.getColor(context, R.color.msngr_brand_primary))
-                .setContentTitle(title)
-                .setContentText(text)
-                .setStyle(
-                    NotificationCompat.InboxStyle().also { style ->
-                        inbox.requests.take(5).forEach { style.addLine(it.email) }
-                    },
-                )
-                .setContentIntent(openRequests)
-                .addExtras(Bundle().apply {
-                    putString(NOTIFICATION_ACCOUNT, accountKey)
-                })
-                .setCategory(NotificationCompat.CATEGORY_SOCIAL)
-                .setPriority(NotificationCompat.PRIORITY_DEFAULT)
-                .setNumber(count)
-                .setBadgeIconType(NotificationCompat.BADGE_ICON_SMALL)
-                .setOnlyAlertOnce(!isNew)
-                .setOngoing(true)
-                .setAutoCancel(false)
-                .build(),
-        )
-        if (posted) {
-            messageRequestAccount = inbox.accountId
-            messageRequestVersions = versions
-        }
+        val notification = NotificationCompat.Builder(context, NotificationChannels.MESSAGE_REQUESTS)
+            .setSilent(isSilentForGeneralNonChat())
+            .setSmallIcon(R.drawable.ic_notification_msngr)
+            .setColor(ContextCompat.getColor(context, R.color.msngr_brand_primary))
+            .setContentTitle(title)
+            .setContentText(text)
+            .setStyle(
+                NotificationCompat.InboxStyle().also { style ->
+                    inbox.requests.take(5).forEach { style.addLine(it.email) }
+                },
+            )
+            .setContentIntent(openRequests)
+            .addExtras(Bundle().apply {
+                putString(NOTIFICATION_ACCOUNT, accountKey)
+            })
+            .setCategory(NotificationCompat.CATEGORY_SOCIAL)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setNumber(count)
+            .setBadgeIconType(NotificationCompat.BADGE_ICON_SMALL)
+            .setOnlyAlertOnce(!isNew)
+            .setAutoCancel(true)
+            .build()
+        if (!notify(MESSAGE_REQUESTS_NOTIFICATION_ID, notification)) return false
+        messageRequestPost = notification.extras.getLong(EXTRA_POST_SEQUENCE)
+        return true
     }
 
     fun showOfflineMessagesReceived() {
@@ -1029,7 +1065,7 @@ internal class MsngrNotificationManager(
             notification.extras.putLong(EXTRA_POST_SEQUENCE, SystemClock.elapsedRealtimeNanos())
             recentNotifications.put(notificationId, notification)
             try {
-                systemNotifications.notify(notificationId, notification)
+                postNotification(notificationId, notification)
                 true
             } catch (_: SecurityException) {
                 recentNotifications.remove(notificationId)

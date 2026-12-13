@@ -1,6 +1,7 @@
 package org.aralozkaya.msngr.notifications
 
 import android.Manifest
+import android.app.Notification
 import android.app.NotificationManager
 import android.content.ComponentName
 import android.content.pm.PackageManager
@@ -20,6 +21,8 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.runBlocking
 import org.aralozkaya.msngr.R
+import org.aralozkaya.msngr.data.MessageRequest
+import org.aralozkaya.msngr.data.MessageRequestInbox
 import org.aralozkaya.msngr.shortcutAvatarBitmap
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -75,8 +78,7 @@ class NotificationConfigurationInstrumentedTest {
         assertNotNull(manager.getNotificationChannel(NotificationChannels.CONTACT_SIGNED_IN))
     }
 
-    @Test
-    fun eventNotificationsRouteToTheirChannelsAndOfferContactActions() {
+    private fun prepareNotificationAccount(): String {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -103,6 +105,106 @@ class NotificationConfigurationInstrumentedTest {
             customServers = org.aralozkaya.msngr.ServerOverrides(),
             useMockServer = true,
         )
+        return testAccountId
+    }
+
+    @Test
+    fun dismissedMessageRequestsStayDismissedUntilNewActivity() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val manager = context.getSystemService(NotificationManager::class.java)
+        val account = prepareNotificationAccount()
+        var foreground = false
+        val id = MsngrNotificationManager.MESSAGE_REQUESTS_NOTIFICATION_ID
+        val postKey = "test.messageRequestPost"
+        val checks = ArrayDeque<Runnable>()
+        var posts = 0
+        val renderer = MsngrNotificationManager(
+            context,
+            postNotification = { notificationId, notification ->
+                assertEquals(id, notificationId)
+                notification.extras.putInt(postKey, ++posts)
+                manager.notify(notificationId, notification)
+            },
+            scheduleRequestCheck = { check, _ -> checks.addLast(check) },
+            isForeground = { foreground },
+        )
+        val request = MessageRequest("stranger@example.test", "Hello", 1L, 1)
+        fun sync(item: MessageRequest) = renderer.syncMessageRequests(MessageRequestInbox(account, listOf(item)))
+        try {
+            sync(request)
+            assertEquals(1, posts)
+            val notification = awaitNotification(id) { it.extras.getInt(postKey) == 1 }
+            assertEquals(0, notification.flags and Notification.FLAG_ONGOING_EVENT)
+            assertTrue(notification.flags and Notification.FLAG_AUTO_CANCEL != 0)
+            manager.cancel(id)
+            for (attempt in 0 until 30) {
+                if (manager.activeNotifications.none { it.id == id }) break
+                SystemClock.sleep(100)
+            }
+            assertTrue("Initial notification was not dismissed", manager.activeNotifications.none { it.id == id })
+            sync(request.copy(unreadCount = 0))
+            repeat(10) { checks.removeFirstOrNull()?.run() }
+            assertTrue("Rechecks should stop after dismissal", checks.isEmpty())
+            assertEquals("A recheck revived the dismissed request", 1, posts)
+
+            foreground = true
+            sync(request)
+            foreground = false
+            sync(request)
+            assertEquals("Minimizing reposted the dismissed request", 1, posts)
+            sync(request.copy(unreadCount = 0))
+            assertEquals("Reading reposted the dismissed request", 1, posts)
+
+            sync(request.copy(lastMessagePreview = "Again"))
+            assertEquals(2, posts)
+            awaitNotification(id) { it.extras.getInt(postKey) == 2 }
+        } finally {
+            manager.cancel(id)
+            org.aralozkaya.msngr.SessionPrefs.logout()
+        }
+    }
+
+    @Test
+    fun removalWhileSummaryIsQueuedUpdatesOnlyThePublishedSummary() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val manager = context.getSystemService(NotificationManager::class.java)
+        val account = prepareNotificationAccount()
+        val id = MsngrNotificationManager.MESSAGE_REQUESTS_NOTIFICATION_ID
+        val posts = mutableListOf<Notification>()
+        val checks = ArrayDeque<Runnable>()
+        val renderer = MsngrNotificationManager(
+            context,
+            postNotification = { _, notification -> posts.add(notification) },
+            scheduleRequestCheck = { check, _ -> checks.addLast(check) },
+            isForeground = { false },
+        )
+        val first = MessageRequest("first@example.test")
+        val second = MessageRequest("second@example.test")
+        val reduced = MessageRequestInbox(account, listOf(first))
+        try {
+            renderer.syncMessageRequests(MessageRequestInbox(account, listOf(first, second)))
+            renderer.syncMessageRequests(reduced)
+            assertEquals(2, posts.single().number)
+            assertEquals(1, checks.size)
+
+            manager.notify(id, posts.single())
+            awaitNotification(id) { it.number == 2 }
+            checks.removeFirst().run()
+            renderer.syncMessageRequests(reduced)
+            assertEquals(listOf(2, 1), posts.map { it.number })
+            assertTrue(posts.last().flags and Notification.FLAG_ONLY_ALERT_ONCE != 0)
+            assertTrue(checks.isEmpty())
+        } finally {
+            manager.cancel(id)
+            org.aralozkaya.msngr.SessionPrefs.logout()
+        }
+    }
+
+    @Test
+    fun eventNotificationsRouteToTheirChannelsAndOfferContactActions() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val systemManager = context.getSystemService(NotificationManager::class.java)
+        val testAccountId = prepareNotificationAccount()
         val renderer = MsngrNotificationManager(context)
 
         try {
