@@ -259,7 +259,7 @@
       "artifactSha256": "335a9cd93dcb4afab7c4daa34d5d4e24b38443ccef4ae5fffdfd6cf4f718b01e"
     },
     {
-      "name": "androidx.compose.animation:animation-android:1.14.0-alpha01",
+      "name": "androidx.compose.animation:animation-android:1.14.0-alpha02",
       "license": "Apache-2.0",
       "source": "https://maven.google.com/",
       "notices": [
@@ -271,10 +271,10 @@
         "debug",
         "release"
       ],
-      "artifactSha256": "81074bc71193881540e826a55454f8f7fb15460955ee086c4208733b631e0d1e"
+      "artifactSha256": "2a97d23f5561329b045fee89a5ab277ce998b77bd87150ba922d167f438f516c"
     },
     {
-      "name": "androidx.compose.animation:animation-core-android:1.14.0-alpha01",
+      "name": "androidx.compose.animation:animation-core-android:1.14.0-alpha02",
       "license": "Apache-2.0",
       "source": "https://maven.google.com/",
       "notices": [
@@ -286,10 +286,10 @@
         "debug",
         "release"
       ],
-      "artifactSha256": "24a6880748cdfda0fead20a64414d5640a8953da17ba080430a943b6d180f1e6"
+      "artifactSha256": "c09b6d34ab0dbfd70fae623c9cef42c70d2d7b49a5719c0c1ec022150b0fdfc3"
     },
     {
-      "name": "androidx.compose.foundation:foundation-android:1.14.0-alpha01",
+      "name": "androidx.compose.foundation:foundation-android:1.14.0-alpha02",
       "license": "Apache-2.0",
       "source": "https://maven.google.com/",
       "notices": [
@@ -301,10 +301,10 @@
         "debug",
         "release"
       ],
-      "artifactSha256": "fd98706e6b96c8ac330594e06abee599201b22b0a538950e5cc320b65aff71f2"
+      "artifactSha256": "f9bc739d49a46c43ddc334465418f3ee9aef4df3631e0f425571115ff5750e32"
     },
     {
-      "name": "androidx.compose.foundation:foundation-layout-android:1.14.0-alpha01",
+      "name": "androidx.compose.foundation:foundation-layout-android:1.14.0-alpha02",
       "license": "Apache-2.0",
       "source": "https://maven.google.com/",
       "notices": [
@@ -316,10 +316,10 @@
         "debug",
         "release"
       ],
-      "artifactSha256": "356b9472e677a29a7add8f176d6da12e95b8124642ef0931417310909e556248"
+      "artifactSha256": "03f3af1e8e73e01ed85bf57d16eec7eb164d634e8b38395f3dd2ddf9984293d6"
     },
     {
-      "name": "androidx.compose.material3:material3-android:1.6.0-alpha01",
+      "name": "androidx.compose.material3:material3-android:1.6.0-alpha02",
       "license": "Apache-2.0",
       "source": "https://maven.google.com/",
       "notices": [
@@ -331,10 +331,10 @@
         "debug",
         "release"
       ],
-      "artifactSha256": "3d32c41fffc3e96260099248ab4c297150428af62324717db492bd96bc84e562"
+      "artifactSha256": "57628c852f151e64db09ca6e771fdc7e025a9b3a06ff52f6cea81793526ee73a"
     },
     {
-      "name": "androidx.compose.material3:material3-ripple-android:1.6.0-alpha01",
+      "name": "androidx.compose.material3:material3-ripple-android:1.6.0-alpha02",
       "license": "Apache-2.0",
       "source": "https://maven.google.com/",
       "notices": [
@@ -346,7 +346,7 @@
         "debug",
         "release"
       ],
-      "artifactSha256": "c8d94abb7b697e141240a0e4ae14aeb3ea2f478b05e5c206e8ca2051441b3da1"
+      "artifactSha256": "3952afa9e34b9d0cc43297d4a319b94af14995b274b89665383353471133eb80"
     },
     {
       "name": "androidx.compose.material:material-icons-core-android:1.7.8",
@@ -382,7 +382,7 @@
       "artifactSha256": "64e86269f1106848981dd76f0046f81b46f3bd92efb22645de8fd044c0402b61"
     },
     {
-      "name": "androidx.compose.material:material-ripple-android:1.14.0-alpha01",
+      "name": "androidx.compose.material:material-ripple-android:1.14.0-alpha02",
       "license": "Apache-2.0",
       "source": "https://maven.google.com/",
       "notices": [
@@ -394,10 +394,10 @@
         "debug",
         "release"
       ],
-      "artifactSha256": "2f16b7c095e4c1369789067179a8f23d81ca1745d5e601f97ee4ad2126e1b2c4"
+      "artifactSha256": "7169617e437a3fdfaddfac3844eaa2c1abff7ea8208353b266691277404359af"
     },
     {
-      "name": "androidx.compose.runtime:runtime-android:1.14.0-alpha01",
+      "name": "androidx.compose.runtime:runtime-android:1.14.0-alpha02",
       "license": "Apache-2.0",
       "source": "https://maven.google.com/",
       "notices": [
@@ -409,10 +409,10 @@
         "debug",
         "release"
       ],
-      "artifactSha256": "57ef0329942ca135b56cda63b4851806c5b36c3924cede08a8437ee80266102d"
+      "artifactSha256": "162c039915c75c4c75c789fbd1f777ede640453550dc301bca6c1c5bb3157374"
     },
     {
-      "name": "androidx.compose.runtime:runtime-annotation-android:1.14.0-alpha01",
+      "name": "androidx.compose.runtime:runtime-annotation-android:1.14.0-alpha02",
       "license": "Apache-2.0",
       "source": "https://maven.google.com/",
       "notices": [
@@ -424,10 +424,10 @@
         "debug",
         "release"
       ],
-      "artifactSha256": "a6069da0fb11f5f6c758f37e2676519f7ec3848958c271b771a11998d78af81f"
+      "artifactSha256": "e957d3a843f510cb77cc60013ad19f202defba425dd4551f6ae6f9d8820565ae"
     },
     {
-      "name": "androidx.compose.runtime:runtime-retain-android:1.14.0-alpha01",
+      "name": "androidx.compose.runtime:runtime-retain-android:1.14.0-alpha02",
       "license": "Apache-2.0",
       "source": "https://maven.google.com/",
       "notices": [
@@ -439,10 +439,10 @@
         "debug",
         "release"
       ],
-      "artifactSha256": "f2850f2c600cea871f7da127377624c87eab274a90c8a3b103c336150e9e41e3"
+      "artifactSha256": "10d92b462202a42b0d9b4153d3bc2d988b4ee763613a8f8eb8ace76a1a0f8ad0"
     },
     {
-      "name": "androidx.compose.runtime:runtime-saveable-android:1.14.0-alpha01",
+      "name": "androidx.compose.runtime:runtime-saveable-android:1.14.0-alpha02",
       "license": "Apache-2.0",
       "source": "https://maven.google.com/",
       "notices": [
@@ -454,10 +454,10 @@
         "debug",
         "release"
       ],
-      "artifactSha256": "ea95fda758781c9f618c01e72554092ecf948db4a39cca54ea4dc1d6b8c4d8d1"
+      "artifactSha256": "12acc24720cb2af2300e1db0d62dca8bd78bfafa5082cc057e184abb1a2ef639"
     },
     {
-      "name": "androidx.compose.ui:ui-android:1.14.0-alpha01",
+      "name": "androidx.compose.ui:ui-android:1.14.0-alpha02",
       "license": "Apache-2.0",
       "source": "https://maven.google.com/",
       "notices": [
@@ -469,10 +469,10 @@
         "debug",
         "release"
       ],
-      "artifactSha256": "3dadd34754f8b6f43b74b1d320c4941b8defcdacfa6040976d1273efc6682dab"
+      "artifactSha256": "fb072a22f26753a49738f17ec52bf77b340e5b2d2dd2cff7c80a5e5f4f428eda"
     },
     {
-      "name": "androidx.compose.ui:ui-geometry-android:1.14.0-alpha01",
+      "name": "androidx.compose.ui:ui-geometry-android:1.14.0-alpha02",
       "license": "Apache-2.0",
       "source": "https://maven.google.com/",
       "notices": [
@@ -484,10 +484,10 @@
         "debug",
         "release"
       ],
-      "artifactSha256": "3d58ceef074b7ff1d6ad2bb22cad0b82d8c584c013cb7d41546a29380c986529"
+      "artifactSha256": "c42b59f73f10c479cab72b721708afa9d4d401e86ac0b3ab76b86a75a1599597"
     },
     {
-      "name": "androidx.compose.ui:ui-graphics-android:1.14.0-alpha01",
+      "name": "androidx.compose.ui:ui-graphics-android:1.14.0-alpha02",
       "license": "Apache-2.0",
       "source": "https://maven.google.com/",
       "notices": [
@@ -499,10 +499,10 @@
         "debug",
         "release"
       ],
-      "artifactSha256": "27d97792eae87cdd8d2c4a7e35f6f4fc9a19da96f644e24ec4cc59bdea2c083b"
+      "artifactSha256": "3230cebcce508405cc5404c6a1b655bdd84e397793db8b7adcf90a83d3276d18"
     },
     {
-      "name": "androidx.compose.ui:ui-test-manifest:1.14.0-alpha01",
+      "name": "androidx.compose.ui:ui-test-manifest:1.14.0-alpha02",
       "license": "Apache-2.0",
       "source": "https://maven.google.com/",
       "notices": [
@@ -513,10 +513,10 @@
       "variants": [
         "debug"
       ],
-      "artifactSha256": "ffdb69a17a6ce622dedc5edc373770c699ffc3c5718b0c87d6f7ccb3d6b92b96"
+      "artifactSha256": "4554e711bca84618e50febb470e901ee121d16a5a971d7adf761d785a8e49c5b"
     },
     {
-      "name": "androidx.compose.ui:ui-text-android:1.14.0-alpha01",
+      "name": "androidx.compose.ui:ui-text-android:1.14.0-alpha02",
       "license": "Apache-2.0",
       "source": "https://maven.google.com/",
       "notices": [
@@ -528,10 +528,10 @@
         "debug",
         "release"
       ],
-      "artifactSha256": "706957e483ec7d8d729dd9f05ecec6271f90163a32235ebdf530d6085ae4d5ab"
+      "artifactSha256": "2d103f5c747de1415e1291e65fdfdce2d2e83e8f15849b27a4f575bbb0ed144d"
     },
     {
-      "name": "androidx.compose.ui:ui-tooling-android:1.14.0-alpha01",
+      "name": "androidx.compose.ui:ui-tooling-android:1.14.0-alpha02",
       "license": "Apache-2.0",
       "source": "https://maven.google.com/",
       "notices": [
@@ -542,10 +542,10 @@
       "variants": [
         "debug"
       ],
-      "artifactSha256": "98f312b5a7d1ed9dc9ec8406bc89cadffb4871692dd528a8eed9b48e023963a6"
+      "artifactSha256": "04305863ccbbfc409820553c9f7d816a31e56281078714dd494342024f8a2614"
     },
     {
-      "name": "androidx.compose.ui:ui-tooling-data-android:1.14.0-alpha01",
+      "name": "androidx.compose.ui:ui-tooling-data-android:1.14.0-alpha02",
       "license": "Apache-2.0",
       "source": "https://maven.google.com/",
       "notices": [
@@ -556,10 +556,10 @@
       "variants": [
         "debug"
       ],
-      "artifactSha256": "f7130e171de51cbc9d23a6e75fca5cb0d84b9253c3c54f8117c89f3b245cd86b"
+      "artifactSha256": "4b64140447690a0c60db0d1c2c0c13b83cc21f4805adb58c6f38e6139879a32e"
     },
     {
-      "name": "androidx.compose.ui:ui-tooling-preview-android:1.14.0-alpha01",
+      "name": "androidx.compose.ui:ui-tooling-preview-android:1.14.0-alpha02",
       "license": "Apache-2.0",
       "source": "https://maven.google.com/",
       "notices": [
@@ -571,10 +571,10 @@
         "debug",
         "release"
       ],
-      "artifactSha256": "905cac14efec5e038603c0ec2605179e93815bec456f4089c1a512a67e40c962"
+      "artifactSha256": "ac3b613396962b58c974a38146ff79158ab2abdbcd16b42d857720a7ca60bec4"
     },
     {
-      "name": "androidx.compose.ui:ui-unit-android:1.14.0-alpha01",
+      "name": "androidx.compose.ui:ui-unit-android:1.14.0-alpha02",
       "license": "Apache-2.0",
       "source": "https://maven.google.com/",
       "notices": [
@@ -586,10 +586,10 @@
         "debug",
         "release"
       ],
-      "artifactSha256": "193b59ba225a0f19458ea48873900b228b7f7054aa53b24670aee5d054b5cca7"
+      "artifactSha256": "1a327f7184c5d8e4003ffbe97d0267ecab7d33edcccebd2939baff41823366e9"
     },
     {
-      "name": "androidx.compose.ui:ui-util-android:1.14.0-alpha01",
+      "name": "androidx.compose.ui:ui-util-android:1.14.0-alpha02",
       "license": "Apache-2.0",
       "source": "https://maven.google.com/",
       "notices": [
@@ -601,7 +601,7 @@
         "debug",
         "release"
       ],
-      "artifactSha256": "1210b1b0c8fcaf2f4ce5188dbcc6d1360b2de2c30dff8e9d7c81078742318105"
+      "artifactSha256": "b2ccfbffb2c69b2002c00467ba774996fce8916af96d6d6af1468a77d80fbb01"
     },
     {
       "name": "androidx.concurrent:concurrent-futures-ktx:1.1.0",
@@ -945,7 +945,7 @@
       "artifactSha256": "1761707c1ddee002bd97e1a0889a5016f7cd6bd8e0b6b069bcba8b2523d63723"
     },
     {
-      "name": "androidx.navigation3:navigation3-runtime-android:1.3.0-alpha05",
+      "name": "androidx.navigation3:navigation3-runtime-android:1.3.0-alpha06",
       "license": "Apache-2.0",
       "source": "https://maven.google.com/",
       "notices": [
@@ -957,10 +957,10 @@
         "debug",
         "release"
       ],
-      "artifactSha256": "c1832d0b7166ab15d2386aee5852d4981474b5f60ff38df4dd0fc23188c10688"
+      "artifactSha256": "21bb9d25f805b327f764a88a30bea66db8065c7d039903cae0cdd0d1b04c235f"
     },
     {
-      "name": "androidx.navigation3:navigation3-ui-android:1.3.0-alpha05",
+      "name": "androidx.navigation3:navigation3-ui-android:1.3.0-alpha06",
       "license": "Apache-2.0",
       "source": "https://maven.google.com/",
       "notices": [
@@ -972,10 +972,10 @@
         "debug",
         "release"
       ],
-      "artifactSha256": "39e629cc0f46ac628ecf4b26f1e6d03bd0319d36465adbfe35efc841073d24e9"
+      "artifactSha256": "16d4d8f803cd5252292caf3ba717d13bba9bd81326173f89905b21fe4c5bdfa6"
     },
     {
-      "name": "androidx.navigationevent:navigationevent-android:1.2.0-rc01",
+      "name": "androidx.navigationevent:navigationevent-android:1.2.0",
       "license": "Apache-2.0",
       "source": "https://maven.google.com/",
       "notices": [
@@ -987,10 +987,10 @@
         "debug",
         "release"
       ],
-      "artifactSha256": "1e88819e0486ae56810ff838808d0f3191ea4480bb0c6175ff4f968684170eb1"
+      "artifactSha256": "14fade4ff0637f23fa540b4059e3e847d3882f2cd1015febcf97992bc3dbdc73"
     },
     {
-      "name": "androidx.navigationevent:navigationevent-compose-android:1.2.0-rc01",
+      "name": "androidx.navigationevent:navigationevent-compose-android:1.2.0",
       "license": "Apache-2.0",
       "source": "https://maven.google.com/",
       "notices": [
@@ -1002,7 +1002,7 @@
         "debug",
         "release"
       ],
-      "artifactSha256": "149bbcc37df269c61cc448ea92f283af982be47f9e25ca6ed7ab3ad2166ceb77"
+      "artifactSha256": "e4a00dc4b80ca81aff7e6f4db3222237614b410fe478c10be8d8665445275767"
     },
     {
       "name": "androidx.profileinstaller:profileinstaller:1.4.0",
@@ -1050,7 +1050,7 @@
       "artifactSha256": "8310b9ba101646bd78f9dd65a5c8ae8c82171bcfa8341fc646893c9e8cc9a850"
     },
     {
-      "name": "androidx.savedstate:savedstate-android:1.6.0-alpha06",
+      "name": "androidx.savedstate:savedstate-android:1.6.0-alpha07",
       "license": "Apache-2.0",
       "source": "https://maven.google.com/",
       "notices": [
@@ -1062,10 +1062,10 @@
         "debug",
         "release"
       ],
-      "artifactSha256": "fa0df422fa1c61395ebe0a7261ba8dfe9090aa8eaedd9df891fbcd7e1a958a78"
+      "artifactSha256": "ee2382bb919bb45c32d80d91635ab830851c98a08007ba8d36500442a9cd021f"
     },
     {
-      "name": "androidx.savedstate:savedstate-compose-android:1.6.0-alpha06",
+      "name": "androidx.savedstate:savedstate-compose-android:1.6.0-alpha07",
       "license": "Apache-2.0",
       "source": "https://maven.google.com/",
       "notices": [
@@ -1077,10 +1077,10 @@
         "debug",
         "release"
       ],
-      "artifactSha256": "83149aa8b9f36378aead71a019e8db8efe8f50d4d5246a291e5934d936099971"
+      "artifactSha256": "dc435e66a7cf38ebbb3ff9f94ef7b624ac4c04bff482efb83c761c810739ffdd"
     },
     {
-      "name": "androidx.savedstate:savedstate-ktx:1.6.0-alpha06",
+      "name": "androidx.savedstate:savedstate-ktx:1.6.0-alpha07",
       "license": "Apache-2.0",
       "source": "https://maven.google.com/",
       "notices": [
@@ -1092,7 +1092,7 @@
         "debug",
         "release"
       ],
-      "artifactSha256": "9c2b70c75c3ef5ba1060181e8446d5529b3a7c7cef77df659df4138fbec2cdbb"
+      "artifactSha256": "6cf57e50af4079ceccda361f0a3032a065c633e24474c372d70022cfaca8df46"
     },
     {
       "name": "androidx.sqlite:sqlite-android:2.5.0",
@@ -5659,8 +5659,8 @@
     }
   ],
   "files": {
-    "index.html": "5c0b392e2c182c09f723bb060f7999492c780589b7d26320626f909b3fbda3f1",
+    "index.html": "a5b33151bd3e09eafd7ba205fa74ef525b4f06519a34d8e961a3aeace766b942",
     "library-sources.zip": "d2129bf5bde3bcdfd99b59c6f9c24bf239fe020004ae91426d6a2157ea08f9d1",
-    "THIRD_PARTY_NOTICES.txt": "79bd9727c0f5c39fc9da9a69d98c97219dec9836ed8d6b3985a8568eeb6aefc3"
+    "THIRD_PARTY_NOTICES.txt": "f3431d34a052367dd04f2f3594104b1c92b7a08a42ecb907093513994fb148e8"
   }
 }
