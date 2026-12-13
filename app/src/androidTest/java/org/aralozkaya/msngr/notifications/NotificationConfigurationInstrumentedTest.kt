@@ -116,6 +116,7 @@ class NotificationConfigurationInstrumentedTest {
         var foreground = false
         val id = MsngrNotificationManager.MESSAGE_REQUESTS_NOTIFICATION_ID
         val postKey = "test.messageRequestPost"
+        val checks = ArrayDeque<Runnable>()
         var posts = 0
         val renderer = MsngrNotificationManager(
             context,
@@ -124,6 +125,7 @@ class NotificationConfigurationInstrumentedTest {
                 notification.extras.putInt(postKey, ++posts)
                 manager.notify(notificationId, notification)
             },
+            scheduleRequestCheck = { check, _ -> checks.addLast(check) },
             isForeground = { foreground },
         )
         val request = MessageRequest("stranger@example.test", "Hello", 1L, 1)
@@ -140,6 +142,11 @@ class NotificationConfigurationInstrumentedTest {
                 SystemClock.sleep(100)
             }
             assertTrue("Initial notification was not dismissed", manager.activeNotifications.none { it.id == id })
+            sync(request.copy(unreadCount = 0))
+            repeat(10) { checks.removeFirstOrNull()?.run() }
+            assertTrue("Rechecks should stop after dismissal", checks.isEmpty())
+            assertEquals("A recheck revived the dismissed request", 1, posts)
+
             foreground = true
             sync(request)
             foreground = false
@@ -151,6 +158,42 @@ class NotificationConfigurationInstrumentedTest {
             sync(request.copy(lastMessagePreview = "Again"))
             assertEquals(2, posts)
             awaitNotification(id) { it.extras.getInt(postKey) == 2 }
+        } finally {
+            manager.cancel(id)
+            org.aralozkaya.msngr.SessionPrefs.logout()
+        }
+    }
+
+    @Test
+    fun removalWhileSummaryIsQueuedUpdatesOnlyThePublishedSummary() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val manager = context.getSystemService(NotificationManager::class.java)
+        val account = prepareNotificationAccount()
+        val id = MsngrNotificationManager.MESSAGE_REQUESTS_NOTIFICATION_ID
+        val posts = mutableListOf<Notification>()
+        val checks = ArrayDeque<Runnable>()
+        val renderer = MsngrNotificationManager(
+            context,
+            postNotification = { _, notification -> posts.add(notification) },
+            scheduleRequestCheck = { check, _ -> checks.addLast(check) },
+            isForeground = { false },
+        )
+        val first = MessageRequest("first@example.test")
+        val second = MessageRequest("second@example.test")
+        val reduced = MessageRequestInbox(account, listOf(first))
+        try {
+            renderer.syncMessageRequests(MessageRequestInbox(account, listOf(first, second)))
+            renderer.syncMessageRequests(reduced)
+            assertEquals(2, posts.single().number)
+            assertEquals(1, checks.size)
+
+            manager.notify(id, posts.single())
+            awaitNotification(id) { it.number == 2 }
+            checks.removeFirst().run()
+            renderer.syncMessageRequests(reduced)
+            assertEquals(listOf(2, 1), posts.map { it.number })
+            assertTrue(posts.last().flags and Notification.FLAG_ONLY_ALERT_ONCE != 0)
+            assertTrue(checks.isEmpty())
         } finally {
             manager.cancel(id)
             org.aralozkaya.msngr.SessionPrefs.logout()
