@@ -114,13 +114,24 @@ class NotificationConfigurationInstrumentedTest {
         val manager = context.getSystemService(NotificationManager::class.java)
         val account = prepareNotificationAccount()
         var foreground = false
-        val renderer = MsngrNotificationManager(context) { foreground }
         val id = MsngrNotificationManager.MESSAGE_REQUESTS_NOTIFICATION_ID
+        val postKey = "test.messageRequestPost"
+        var posts = 0
+        val renderer = MsngrNotificationManager(
+            context,
+            postNotification = { notificationId, notification ->
+                assertEquals(id, notificationId)
+                notification.extras.putInt(postKey, ++posts)
+                manager.notify(notificationId, notification)
+            },
+            isForeground = { foreground },
+        )
         val request = MessageRequest("stranger@example.test", "Hello", 1L, 1)
         fun sync(item: MessageRequest) = renderer.syncMessageRequests(MessageRequestInbox(account, listOf(item)))
         try {
             sync(request)
-            val notification = awaitNotification(id) { true }
+            assertEquals(1, posts)
+            val notification = awaitNotification(id) { it.extras.getInt(postKey) == 1 }
             assertEquals(0, notification.flags and Notification.FLAG_ONGOING_EVENT)
             assertTrue(notification.flags and Notification.FLAG_AUTO_CANCEL != 0)
             manager.cancel(id)
@@ -133,13 +144,13 @@ class NotificationConfigurationInstrumentedTest {
             sync(request)
             foreground = false
             sync(request)
+            assertEquals("Minimizing reposted the dismissed request", 1, posts)
             sync(request.copy(unreadCount = 0))
-            // Allow Android to finish processing any queued notification updates.
-            SystemClock.sleep(600)
-            assertTrue(manager.activeNotifications.none { it.id == id })
+            assertEquals("Reading reposted the dismissed request", 1, posts)
 
             sync(request.copy(lastMessagePreview = "Again"))
-            awaitNotification(id) { true }
+            assertEquals(2, posts)
+            awaitNotification(id) { it.extras.getInt(postKey) == 2 }
         } finally {
             manager.cancel(id)
             org.aralozkaya.msngr.SessionPrefs.logout()

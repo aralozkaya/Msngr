@@ -41,6 +41,8 @@ import java.util.UUID
 
 internal class MsngrNotificationManager(
     internal val context: Context,
+    private val postNotification: (Int, Notification) -> Unit =
+        NotificationManagerCompat.from(context.applicationContext)::notify,
     private val isForeground: () -> Boolean = {
         (context.applicationContext as? MsngrApplication)?.visibilityTracker?.isForeground == true
     },
@@ -1036,7 +1038,7 @@ internal class MsngrNotificationManager(
             notification.extras.putLong(EXTRA_POST_SEQUENCE, SystemClock.elapsedRealtimeNanos())
             recentNotifications.put(notificationId, notification)
             try {
-                systemNotifications.notify(notificationId, notification)
+                postNotification(notificationId, notification)
                 true
             } catch (_: SecurityException) {
                 recentNotifications.remove(notificationId)
