@@ -24,6 +24,7 @@ import org.aralozkaya.msngr.data.MessageAuthor
 import org.aralozkaya.msngr.protocol.MessageNotSubmittedException
 import org.aralozkaya.msngr.data.MessengerEvent
 import org.aralozkaya.msngr.data.MessengerRepository
+import org.aralozkaya.msngr.data.MsgrClientConfig
 import org.aralozkaya.msngr.data.MockServerData
 import org.aralozkaya.msngr.data.MsnpP2pSession
 import org.aralozkaya.msngr.data.NudgeCooldownException
@@ -109,14 +110,14 @@ class LiveMsnp18ClientContractTest {
         } finally { client.close() }
     }
 
-    @Test fun communityStorageClearSurvivesPollingAndSignInAndAllowsAnotherUpload() = runBlocking {
-        for (provider in listOf(ProviderOptions.CROSSTALK, ProviderOptions.ESCARGOT)) {
+    @Test fun storageClearSurvivesPollingAndSignInAndAllowsAnotherUpload() = runBlocking {
+        for (storage in listOf("storage.example.test", "https://custom.example.test:8443/roaming")) {
             val notification = ContractNotificationTransport(email)
             val original = mockDisplayPictureBytes()
             var remote = original
             var removals = 0
             var updates = 0
-            val request = SignInRequest(email, password, ServerPresets.resolveForProvider(provider, ServerOverrides()))
+            val request = SignInRequest(email, password, serverConfig.copy(storageServer = storage))
             val client = LiveMsnp18Client(transport = notification,
                 authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
                 fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList()) },
@@ -125,7 +126,8 @@ class LiveMsnp18ClientContractTest {
                     displayPictureUrl = "https://example.test/tile") },
                 fetchDisplayPicture = { _, _ -> remote.copyOf() },
                 removeStorageDisplayPicture = { _, _, _, _ -> removals++ },
-                updateStorageDisplayPicture = { _, _, id, bytes ->
+                updateStorageDisplayPicture = { host, _, id, bytes ->
+                    assertEquals(storage, host)
                     assertEquals("photo", id)
                     updates++
                     remote = bytes
@@ -148,6 +150,30 @@ class LiveMsnp18ClientContractTest {
                 client.changeDisplayPicture(original)
                 assertEquals(2, updates)
                 assertArrayEquals(original, client.fetchOwnDisplayPicture().bytes)
+            } finally { client.close() }
+        }
+    }
+
+    @Test fun storageDiscoveryOnlyReplacesAnUnconfirmedDefaultEndpoint() = runBlocking {
+        val main = "main.example.test"
+        val discovered = "https://other.example.test/storage"
+        for (hasProfile in listOf(true, false)) {
+            val hosts = mutableListOf<String>()
+            val client = LiveMsnp18Client(transport = ContractNotificationTransport(email),
+                authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+                fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList()) },
+                fetchClientConfig = { MsgrClientConfig(storageServiceUrl = discovered) },
+                fetchStorageProfile = { host, _ ->
+                    hosts += host
+                    if (!hasProfile && host == main) throw IOException("Storage unavailable here")
+                    StorageProfile(profileResourceId = "profile")
+                })
+            try {
+                val config = serverConfig.copy(mainServer = main, storageServer = main)
+                client.signIn(SignInRequest(email, password, config)).getOrThrow()
+                client.refreshPortal(includeAds = false)
+                assertTrue(client.fetchOwnDisplayPicture().fetched)
+                assertEquals(listOf(main, if (hasProfile) main else discovered), hosts)
             } finally { client.close() }
         }
     }

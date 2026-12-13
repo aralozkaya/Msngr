@@ -702,9 +702,10 @@ internal class LiveMsnp18Client(
                 }
             }
             resolvedConfig.storageServiceUrl?.let { discoveredUrl ->
-                if (serverConfig.storageServer.isBlank() ||
+                // Contact-card discovery is a fallback. Keep the endpoint that supplied the profile.
+                val usesDefault = serverConfig.storageServer.isBlank() ||
                     serverConfig.storageServer.equals(serverConfig.mainServer, ignoreCase = true)
-                ) {
+                if (usesDefault && storageProfileResourceId == null) {
                     storageServer = discoveredUrl
                 }
             }
@@ -900,8 +901,8 @@ internal class LiveMsnp18Client(
         val host = storageServer
         removeStorageDisplayPicture(host, storageTicket, expressionId, photoId)
 
-        // CrossTalk and Escargot acknowledge DeleteRelationships without detaching the photo.
-        // Give real deletes time to propagate. Never overwrite a different endpoint's new photo.
+        // Some services acknowledge DeleteRelationships without detaching the photo.
+        // Allow time for deletion to propagate before checking for an unchanged tile.
         val failed = "The service did not remove the roaming picture. Your local picture was kept. Try again."
         fun checkSession() {
             check(endpoint == machineGuid && host == storageServer) { "The signed-in session changed. Please try again." }
@@ -924,7 +925,7 @@ internal class LiveMsnp18Client(
         }
 
         val remaining = readBack(expectBlank = false) ?: return
-        check(ClearedUserTile.supportedBy(host) && remaining.displayPictureStateKnown &&
+        check(remaining.displayPictureStateKnown &&
             remaining.photoResourceId == photoId && remaining.expressionProfileResourceId == expressionId) { failed }
         val current = fetchDisplayPicture(checkNotNull(remaining.displayPictureUrl), MAX_DISPLAY_PICTURE_BYTES)
             ?: error(failed)

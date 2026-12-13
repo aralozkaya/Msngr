@@ -83,18 +83,17 @@ object MsnpClientConfigService {
             hostOrUrl = serverConfig.configServer,
             defaultPath = "/Config/MsgrConfig.asmx",
         )
-        var succeededEndpoint: String? = null
-        val rawXml = runCatching {
+        val (rawXml, succeededEndpoint) = runCatching {
             withServiceEndpointFallback(getEndpoints) { url ->
-                getText(url).also { succeededEndpoint = url }
+                getText(url) to url
             }
         }.getOrElse {
             withServiceEndpointFallback(soapEndpoints) { url ->
-                postGetClientConfigSoap(url).also { succeededEndpoint = url }
+                postGetClientConfigSoap(url) to url
             }
         }
 
-        val parsed = parseMsgrConfig(rawXml)
+        val parsed = parseMsgrConfig(rawXml, source = URL(succeededEndpoint))
         val resolvedTabs = if (parsed.slotUrls.isNotEmpty()) {
             val slotTabs = coroutineScope {
                 parsed.slotUrls.map { (slotId, slotUrl) ->
@@ -176,7 +175,7 @@ object MsnpClientConfigService {
             }
         }
 
-    internal fun parseMsgrConfig(xml: String): ParsedMsgrConfig {
+    internal fun parseMsgrConfig(xml: String, source: URL? = null): ParsedMsgrConfig {
         val root = parseXmlDocument(xml).documentElement
         val innerResult = root.getElementsByTagNameNS("*", "GetClientConfigResult")
             .item(0)
@@ -250,10 +249,10 @@ object MsnpClientConfigService {
             sequenceOf("GetItemVerUrl", "StorageServiceUrl", "GetItemUrl")
                 .mapNotNull { tag -> el.firstDescendantText(tag).takeIf { it.isNotEmpty() } }
                 .mapNotNull(::normalizeWebUrl)
-                // Escargot still lists the original MSN contact-card URL. Never send a
-                // community storage ticket there or replace the working sign-in endpoint.
-                .filterNot { URL(it).host.trimEnd('.').equals("storage.msn.com", ignoreCase = true) }
-                .firstOrNull()
+                // A contact-card hint must not send storage tickets to another origin over HTTP.
+                .firstOrNull { url ->
+                    url.startsWith("https://", ignoreCase = true) || source?.canRepeatSoapAt(URL(url)) == true
+                }
         }
 
         return ParsedMsgrConfig(

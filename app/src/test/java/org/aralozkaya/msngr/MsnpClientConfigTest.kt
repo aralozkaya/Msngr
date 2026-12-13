@@ -10,6 +10,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
+import java.net.URL
 
 class MsnpClientConfigTest {
     @Test
@@ -166,13 +167,17 @@ class MsnpClientConfigTest {
     }
 
     @Test
-    fun escargotContactCardDoesNotRedirectStorageToLegacyMsn() {
+    fun discoverySkipsCrossOriginHttpStorageHintsAndKeepsSecureAlternatives() {
         val config = """
             <MsgrConfig><LocalizedConfig><ContactCard>
-                <GetItemVerUrl>http://storage.msn.com/storageservice/schematizedstore.asmx</GetItemVerUrl>
+                <GetItemVerUrl>http://other.example.test/storage</GetItemVerUrl>
             </ContactCard></LocalizedConfig></MsgrConfig>
         """.trimIndent()
-        assertEquals(null, MsnpClientConfigService.parseMsgrConfig(config).storageServiceUrl)
+        val source = URL("https://config.example.test/config")
+        assertNull(MsnpClientConfigService.parseMsgrConfig(config, source).storageServiceUrl)
+        val secure = "https://storage.example.test/service"
+        val alternatives = config.replace("</ContactCard>", "<StorageServiceUrl>$secure</StorageServiceUrl></ContactCard>")
+        assertEquals(secure, MsnpClientConfigService.parseMsgrConfig(alternatives, source).storageServiceUrl)
     }
 
     @Test
@@ -224,7 +229,7 @@ class MsnpClientConfigTest {
                 </ContactCard>
             </MsgrConfig>
         """.trimIndent()
-        val parsedCustom = MsnpClientConfigService.parseMsgrConfig(customXml)
+        val parsedCustom = MsnpClientConfigService.parseMsgrConfig(customXml, URL("http://127.0.0.1:18080/config"))
         assertEquals(
             "http://127.0.0.1:18080/abservice/abservice.asmx",
             parsedCustom.addressBookUrl,

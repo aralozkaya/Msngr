@@ -144,7 +144,6 @@ class MsnpStorageServiceTest {
         assertTrue(image.getRGB(0, 0, 96, 96, null, 0, 96).all { it ushr 24 == 0 })
         assertTrue(ClearedUserTile.matches(bytes))
         assertFalse(ClearedUserTile.matches(bytes.copyOf(bytes.size - 1)))
-        assertFalse(ClearedUserTile.supportedBy("storage.example.org"))
     }
 
     @Test

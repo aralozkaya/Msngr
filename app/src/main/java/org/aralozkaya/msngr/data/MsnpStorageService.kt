@@ -2,8 +2,6 @@ package org.aralozkaya.msngr.data
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import org.aralozkaya.msngr.ProviderOptions
-import org.aralozkaya.msngr.ServerPresets
 import org.aralozkaya.msngr.protocol.DisplayPictureFormat
 import org.aralozkaya.msngr.protocol.MsnBase64
 import org.aralozkaya.msngr.protocol.parseProtocolXml
@@ -19,10 +17,6 @@ internal object ClearedUserTile {
 
     fun bytes(): ByteArray = png.copyOf()
     fun matches(bytes: ByteArray): Boolean = png.contentEquals(bytes)
-
-    fun supportedBy(host: String): Boolean =
-        host.equals(ServerPresets.presetFor(ProviderOptions.CROSSTALK).storageServer, ignoreCase = true) ||
-            host.equals(ServerPresets.presetFor(ProviderOptions.ESCARGOT).mainServer, ignoreCase = true)
 }
 
 internal data class StorageProfile(

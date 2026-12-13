@@ -60,13 +60,15 @@ original and reports an error.
 
 On December 13, 2026, both CrossTalk and Escargot accepted `DeleteRelationships`
 but continued returning the old picture. The [CrossTalk Azul storage handler](https://git.ugnet.xyz/CrossTalk/azul/src/commit/b89e1932bbbc222b00f066c93efd18c5d987ebc2/front/msn/http/schematizedstore.py)
-returns a response without deleting the relationship. Escargot also advertises the
-legacy `storage.msn.com` contact-card URL. Msngr ignores that URL so the working
-storage endpoint used at sign-in remains in use.
+returns a response without deleting the relationship. Escargot also advertised a
+legacy HTTP contact-card URL on another host. Msngr keeps the storage endpoint
+that supplied the profile ID. If discovery is needed, it accepts HTTPS storage
+URLs or HTTP URLs from the same origin as the configuration.
 
-Msngr first requests deletion and checks `GetProfile` up to three times. On the two
-built-in storage hosts, if the same photo is still attached with unchanged resource
-IDs and bytes, Msngr uses `UpdateDocument` to replace it with a transparent 96×96 PNG.
+Msngr first requests deletion and checks `GetProfile` up to three times. If the same
+photo is still attached with unchanged resource IDs and bytes, Msngr uses
+`UpdateDocument` to replace it with a transparent 96×96 PNG. This check also
+applies to custom servers.
 It verifies the result before advertising `CHG` with `0`. Only the exact marker
 bytes count as a cleared tile on sign-in, refresh and contact tile downloads.
 Other clients may show a blank tile. This changes the active picture and cannot
