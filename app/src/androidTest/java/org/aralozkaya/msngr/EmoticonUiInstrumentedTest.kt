@@ -1,6 +1,8 @@
 package org.aralozkaya.msngr
 
+import android.graphics.Bitmap
 import android.graphics.Typeface
+import android.os.Build
 import android.text.InputType
 import android.text.style.ReplacementSpan
 import android.text.style.StyleSpan
@@ -12,7 +14,9 @@ import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Column
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.assertTextEquals
+import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.assertCountEquals
@@ -25,6 +29,7 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.test.espresso.Espresso.onView
 import androidx.test.espresso.matcher.ViewMatchers.withContentDescription
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.filters.SdkSuppress
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -225,6 +230,37 @@ class EmoticonUiInstrumentedTest {
 
         compose.runOnIdle { emoticonStyle.value = EmoticonStyle.AndroidEmoji }
         assertSingleSpanNamed("UnicodeMsnGlyphSpan")
+    }
+
+    @Test
+    @SdkSuppress(minSdkVersion = Build.VERSION_CODES.O)
+    fun pickerEmoticonKeepsAnimatingInIdleEditor() {
+        showEditor()
+        val party = MSN_EMOTICON_SHORTCUTS.first { it.name == "Party" }
+        compose.runOnIdle {
+            convertTypedShortcuts.value = false
+            assertTrue(formattingController.insert(party.menuToken.toString()))
+        }
+        // Only the emoticon should change between captures, never a blinking caret.
+        onView(withContentDescription("Message input")).check { view, error ->
+            if (error != null) throw error
+            (view as EditText).isCursorVisible = false
+        }
+        val editor = compose.onNode(hasSetTextAction())
+        for (style in listOf(EmoticonStyle.Wlm2009, EmoticonStyle.Wlm2012)) {
+            val draft = compose.runOnIdle {
+                emoticonStyle.value = style
+                formattingController.snapshot()
+            }
+            assertSingleSpanNamed("OriginalMsnGlyphSpan")
+            val frames = mutableListOf<Bitmap>()
+            compose.waitUntil(timeoutMillis = 4_000) {
+                val frame = editor.captureToImage().asAndroidBitmap()
+                if (frames.none { it.sameAs(frame) }) frames += frame
+                frames.size >= 3
+            }
+            compose.runOnIdle { assertEquals(draft, formattingController.snapshot()) }
+        }
     }
 
     @Test
