@@ -5,6 +5,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -49,6 +50,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.Executors
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
@@ -3879,6 +3881,179 @@ class LiveMsnp18ClientContractTest {
             assertEquals(desktopTrack, repository.profile.value.currentMedia)
         } finally {
             repository.logout()
+        }
+    }
+
+    @Test fun multiClientCurrentMediaPreservesDesktopTrackAcrossPsmPictureEditsAndControllerSequence(): Unit = runBlocking {
+        val executor = Executors.newSingleThreadExecutor()
+        val dispatcher = executor.asCoroutineDispatcher()
+        val notification = ContractNotificationTransport(email)
+        val client = LiveMsnp18Client(
+            transport = notification,
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList()) },
+            fetchStorageProfile = { _, _ ->
+                StorageProfile(
+                    profileResourceId = "123!101",
+                    photoResourceId = "photo-1",
+                    personalStatus = "Initial PSM",
+                )
+            },
+            updateStorageDisplayPicture = { _, _, _, _ -> },
+            updateStoragePersonalStatus = { _, _, _, _ -> },
+        )
+        val repository = MessengerRepository(client)
+        val account = AccountIdentity.forServer(email, serverConfig, false)
+        val settingsByAccount = mutableMapOf(
+            account to NowPlayingSettings(
+                enabled = true,
+                sourceMode = NowPlayingSourceMode.SelectedAppsOnly,
+                selectedPackages = setOf("com.spotify.music"),
+            ),
+        )
+        var sessionsCallback: ((List<MediaSessionSnapshot>) -> Unit)? = null
+        val browserTrack = MsnCurrentMedia.music("Browser Video", "Channel")!!
+        val phoneTrackA = MsnCurrentMedia.music("Phone Track A", "Artist A")!!
+        val desktopTrackB = MsnCurrentMedia.music("Desktop Track B", "Artist B")!!
+        val desktopTrackC = MsnCurrentMedia.music("Desktop Track C", "Artist C")!!
+        val initialSessions = listOf(
+            MediaSessionSnapshot("com.android.chrome", MediaPlaybackCategory.Playing, browserTrack.title, browserTrack.artist, null, "chrome#1"),
+            MediaSessionSnapshot("com.spotify.music", MediaPlaybackCategory.Playing, phoneTrackA.title, phoneTrackA.artist, null, "spotify#1"),
+        )
+        val sessionSource = object : NowPlayingSessionSource {
+            override fun start(
+                onSessionsChanged: (List<MediaSessionSnapshot>) -> Unit,
+                onAccessLost: () -> Unit,
+            ): Boolean {
+                sessionsCallback = onSessionsChanged
+                onSessionsChanged(initialSessions)
+                return true
+            }
+            override fun stop() {
+                sessionsCallback = null
+            }
+        }
+        val controller = NowPlayingController(
+            readSettings = { settingsByAccount[it] ?: NowPlayingSettings() },
+            writeSettings = { acc, settings -> settingsByAccount[acc] = settings },
+            checkNotificationAccess = { true },
+            sessionSource = sessionSource,
+            expectsLocalMediaEcho = true,
+            debounceMillis = 30L,
+            dispatcher = dispatcher,
+        )
+        try {
+            repository.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            controller.attach(repository)
+
+            // 1. Outgoing UUX publishes Spotify track A (not browser track).
+            withTimeout(2_000) {
+                while (notification.sent.none {
+                    it.verb == "UUX" && it.payload?.let(Msnp18Protocol::parseCurrentMedia) == phoneTrackA
+                }) {
+                    delay(10)
+                }
+            }
+            assertFalse(notification.sent.any {
+                it.verb == "UUX" && it.payload?.let(Msnp18Protocol::parseCurrentMedia) == browserTrack
+            })
+            // Simulate Escargot echoing Phone's UUX(A).
+            notification.deliver(
+                MsnpCommand(
+                    verb = "UBX",
+                    parameters = listOf("1:$email"),
+                    payload = "<Data><PSM>Initial PSM</PSM><CurrentMedia>${MsnCurrentMedia.encode(phoneTrackA)}</CurrentMedia></Data>".toByteArray(),
+                ),
+            )
+            delay(30)
+
+            // 2. Desktop sends UBX(B).
+            notification.deliver(
+                MsnpCommand(
+                    verb = "UBX",
+                    parameters = listOf("1:$email"),
+                    payload = "<Data><PSM>Initial PSM</PSM><CurrentMedia>${MsnCurrentMedia.encode(desktopTrackB)}</CurrentMedia></Data>".toByteArray(),
+                ),
+            )
+            withTimeout(2_000) {
+                repository.observedAccountMedia.first { it?.media == desktopTrackB }
+            }
+
+            // 3. Updating PSM and display picture preserves Desktop's track B in outgoing UUX payloads.
+            repository.updateStatusMessage("Editing PSM").getOrThrow()
+            val psmUux = notification.sent.last { it.verb == "UUX" }.payload!!
+            assertEquals("Editing PSM", Msnp18Protocol.parsePersonalMessage(psmUux))
+            assertEquals(desktopTrackB, Msnp18Protocol.parseCurrentMedia(psmUux))
+
+            val uuxCountBeforePicture = notification.sent.count { it.verb == "UUX" }
+            client.changeDisplayPicture(mockDisplayPictureBytes())
+            assertTrue(notification.sent.count { it.verb == "UUX" } > uuxCountBeforePicture)
+            val pictureUux = notification.sent.last { it.verb == "UUX" }.payload!!
+            assertEquals(desktopTrackB, Msnp18Protocol.parseCurrentMedia(pictureUux))
+
+            // 4. Phone pauses A -> no outgoing UUX clear is sent.
+            val uuxCountBeforePause = notification.sent.count { it.verb == "UUX" }
+            sessionsCallback?.invoke(
+                listOf(
+                    MediaSessionSnapshot("com.android.chrome", MediaPlaybackCategory.Playing, browserTrack.title, browserTrack.artist, null, "chrome#1"),
+                    MediaSessionSnapshot("com.spotify.music", MediaPlaybackCategory.Inactive, phoneTrackA.title, phoneTrackA.artist, null, "spotify#1"),
+                ),
+            )
+            delay(80)
+            assertEquals(uuxCountBeforePause, notification.sent.count { it.verb == "UUX" })
+
+            // 5. Phone resumes A -> outgoing UUX publishes A.
+            sessionsCallback?.invoke(initialSessions)
+            withTimeout(2_000) {
+                while (notification.sent.count { it.verb == "UUX" } <= uuxCountBeforePause) delay(10)
+            }
+            assertEquals(
+                phoneTrackA,
+                Msnp18Protocol.parseCurrentMedia(notification.sent.last { it.verb == "UUX" }.payload!!),
+            )
+
+            // 6. Changing filter to empty selection clears CurrentMedia while preserving PSM.
+            controller.updateSourceSelection(NowPlayingSourceMode.SelectedAppsOnly, emptySet())
+            withTimeout(2_000) {
+                while (notification.sent.last { it.verb == "UUX" }.payload?.let(Msnp18Protocol::parseCurrentMedia) != null) {
+                    delay(10)
+                }
+            }
+            val clearedUux = notification.sent.last { it.verb == "UUX" }.payload!!
+            assertEquals("Editing PSM", Msnp18Protocol.parsePersonalMessage(clearedUux))
+            assertNull(Msnp18Protocol.parseCurrentMedia(clearedUux))
+
+            // 7. Desktop starts C -> Phone disables sharing -> no outgoing UUX clear is sent.
+            notification.deliver(
+                MsnpCommand(
+                    verb = "UBX",
+                    parameters = listOf("1:$email"),
+                    payload = "<Data><PSM>Editing PSM</PSM><CurrentMedia>${MsnCurrentMedia.encode(desktopTrackC)}</CurrentMedia></Data>".toByteArray(),
+                ),
+            )
+            withTimeout(2_000) {
+                controller.uiState.first { it.isAccountMediaFromOtherClient && it.accountMedia == desktopTrackC }
+            }
+            val uuxCountBeforeDisable = notification.sent.count { it.verb == "UUX" }
+            controller.setEnabled(false)
+            withTimeout(2_000) {
+                controller.uiState.first { !it.enabled }
+            }
+            delay(80)
+            assertEquals(uuxCountBeforeDisable, notification.sent.count { it.verb == "UUX" })
+
+            // LiveMsnp18Client.changeCurrentMediaIfMatches rejects mismatched expectation without sending UUX.
+            assertFalse(client.changeCurrentMediaIfMatches(null, phoneTrackA))
+            assertEquals(uuxCountBeforeDisable, notification.sent.count { it.verb == "UUX" })
+            assertTrue(client.changeCurrentMediaIfMatches(null, desktopTrackC))
+            val explicitClearPayload = notification.sent.last { it.verb == "UUX" }.payload!!
+            assertTrue(notification.sent.count { it.verb == "UUX" } > uuxCountBeforeDisable)
+            assertTrue(Msnp18Protocol.hasCurrentMediaElement(explicitClearPayload))
+            assertNull(Msnp18Protocol.parseCurrentMedia(explicitClearPayload))
+        } finally {
+            controller.close()
+            repository.logout()
+            executor.shutdownNow()
         }
     }
 }

@@ -290,6 +290,7 @@ internal class LiveMsnp18Client(
     private val contactDisplayPictureCacheMutex = Mutex()
     private val ownDisplayPictureMutex = Mutex()
     private val personalMessageMutex = Mutex()
+    private val mediaStateLock = Any()
     private val personalMessageVersion = AtomicLong(0L)
     private val mutablePictureStorageIssue = MutableStateFlow<String?>(null)
     private val mutablePortalState = MutableStateFlow(PortalState())
@@ -322,7 +323,8 @@ internal class LiveMsnp18Client(
     private var switchboardFallbackPort = DEFAULT_SWITCHBOARD_PORT
     @Volatile private var currentPresence = Presence.Online
     private var currentPersonalMessage = ""
-    private var currentMedia: CurrentMedia? = null
+    @Volatile private var currentMedia: CurrentMedia? = null
+    private var mediaStateVersion: Long = 0L
     private var storagePersonalStatus: String? = null
     private var storagePersonalStatusConfirmed = false
     private var receivedLivePersonalMessage = false
@@ -665,7 +667,7 @@ internal class LiveMsnp18Client(
             statusMessage = if (receivedLivePersonalMessage) currentPersonalMessage else storagePersonalStatus.orEmpty(),
             displayPictureFetched = signInData.storage.available && storageProfile != null && storageProfile.displayPictureStateKnown &&
                 (storageProfile.displayPictureUrl == null || signInData.storage.picture?.isNotEmpty() == true),
-            currentMedia = currentMedia,
+            currentMedia = synchronized(mediaStateLock) { currentMedia },
         )
     }.onFailure {
         val accountId = AccountIdentity.forServer(request.email, request.serverConfig, false).storageId
@@ -717,9 +719,31 @@ internal class LiveMsnp18Client(
         if (signedInEmail.isEmpty()) return
         personalMessageMutex.withLock {
             if (signedInEmail.isEmpty()) return@withLock
-            if (currentMedia == media) return@withLock
-            currentMedia = media
-            sendCurrentPersonalMessage()
+            val mediaEpoch = synchronized(mediaStateLock) {
+                if (currentMedia == media) return@withLock
+                mediaStateVersion
+            }
+            if (!sendCurrentPersonalMessageIfMediaUnchanged(media = media, expectedEpoch = mediaEpoch)) {
+                throw SessionUnavailableException("Account media changed before sending.")
+            }
+        }
+    }
+
+    override suspend fun changeCurrentMediaIfMatches(
+        media: CurrentMedia?,
+        expectedCurrent: CurrentMedia?,
+    ): Boolean {
+        if (signedInEmail.isEmpty()) return false
+        return personalMessageMutex.withLock {
+            if (signedInEmail.isEmpty()) return@withLock false
+            var changed = false
+            val mediaEpoch = synchronized(mediaStateLock) {
+                if (currentMedia != expectedCurrent) return@withLock false
+                changed = currentMedia != media
+                mediaStateVersion
+            }
+            if (!changed) return@withLock true
+            sendCurrentPersonalMessageIfMediaUnchanged(media = media, expectedEpoch = mediaEpoch)
         }
     }
 
@@ -1274,7 +1298,11 @@ internal class LiveMsnp18Client(
         lastAdvertisedDisplayPictureHash = advertisedHash
         if (pictureContentChanged) {
             // Re-publish the rest of the presence data as the Messenger-era clients did.
-            sendCurrentPersonalMessage()
+            personalMessageMutex.withLock {
+                if (signedInEmail.isNotEmpty()) {
+                    sendCurrentPersonalMessage()
+                }
+            }
         }
     }
 
@@ -1297,14 +1325,55 @@ internal class LiveMsnp18Client(
     }
 
     private suspend fun sendCurrentPersonalMessage() {
-        send(
-            Msnp18Protocol.personalMessage(
-                transactionId = nextTransactionId(),
-                statusMessage = currentPersonalMessage,
-                machineGuid = machineGuid,
-                currentMedia = currentMedia,
-            ),
-        )
+        try {
+            sendMutex.withLock {
+                if (signedInEmail.isEmpty()) return@withLock
+                val activeMedia = synchronized(mediaStateLock) { currentMedia }
+                transport.send(
+                    Msnp18Protocol.personalMessage(
+                        transactionId = nextTransactionId(),
+                        statusMessage = currentPersonalMessage,
+                        machineGuid = machineGuid,
+                        currentMedia = activeMedia,
+                    ),
+                )
+            }
+        } catch (error: Exception) {
+            reportConnectionLoss(error)
+            throw error
+        }
+    }
+
+    private suspend fun sendCurrentPersonalMessageIfMediaUnchanged(
+        media: CurrentMedia?,
+        expectedEpoch: Long,
+    ): Boolean {
+        try {
+            return sendMutex.withLock {
+                val shouldSend = synchronized(mediaStateLock) {
+                    signedInEmail.isNotEmpty() && mediaStateVersion == expectedEpoch
+                }
+                if (!shouldSend) return@withLock false
+                transport.send(
+                    Msnp18Protocol.personalMessage(
+                        transactionId = nextTransactionId(),
+                        statusMessage = currentPersonalMessage,
+                        machineGuid = machineGuid,
+                        currentMedia = media,
+                    ),
+                )
+                synchronized(mediaStateLock) {
+                    if (mediaStateVersion == expectedEpoch) {
+                        currentMedia = media
+                        mediaStateVersion++
+                    }
+                }
+                true
+            }
+        } catch (error: Exception) {
+            reportConnectionLoss(error)
+            throw error
+        }
     }
 
     override suspend fun sendMessage(
@@ -3458,7 +3527,7 @@ internal class LiveMsnp18Client(
         }
     }
 
-    private fun updateContactPersonalMessage(command: MsnpCommand) {
+    private suspend fun updateContactPersonalMessage(command: MsnpCommand) {
         val email = command.parameters.firstOrNull()?.normalizedIdentity().orEmpty()
         val payload = command.payload ?: return
         if (email.isEmpty()) return
@@ -3484,9 +3553,14 @@ internal class LiveMsnp18Client(
             ownPresencePicturePending = false
             if (Msnp18Protocol.hasCurrentMediaElement(payload)) {
                 val incomingMedia = Msnp18Protocol.parseCurrentMedia(payload)
-                currentMedia = incomingMedia
-                signedInIdentity?.let {
-                    mutableEvents.tryEmit(MessengerEvent.OwnCurrentMediaChanged(it, incomingMedia))
+                sendMutex.withLock {
+                    synchronized(mediaStateLock) {
+                        currentMedia = incomingMedia
+                        mediaStateVersion++
+                    }
+                    signedInIdentity?.let {
+                        mutableEvents.tryEmit(MessengerEvent.OwnCurrentMediaChanged(it, incomingMedia))
+                    }
                 }
             }
             // PSM is account-wide when roaming is enabled. Retain a change from another place
@@ -4732,7 +4806,10 @@ internal class LiveMsnp18Client(
         mutableSessions.value = emptyList()
         currentPresence = Presence.Online
         currentPersonalMessage = ""
-        currentMedia = null
+        synchronized(mediaStateLock) {
+            currentMedia = null
+            mediaStateVersion++
+        }
         storagePersonalStatus = null
         storagePersonalStatusConfirmed = false
         receivedLivePersonalMessage = false
