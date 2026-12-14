@@ -105,6 +105,30 @@ server hash keep and advertise the local original (preserving full quality and G
 animation) without raising a conflict or re-uploading, while genuine remote changes or
 removals still reconcile normally.
 
+Escargot's storage handler (`front/msn/http/other.py`) stores uploads as `{uuid}.{mime}`
+without deleting earlier extensions and resolves `GetProfile` and `/storage/usertile`
+readbacks from the first directory entry (typically `.png`, especially after a removal
+writes the clear marker as `.png`). When a non-PNG upload (JPEG or GIF) cannot be
+confirmed on readback—because storage either fails to return the non-PNG tile or keeps
+serving the unchanged prior `.png` / clear marker without an intervening remote change—Msngr
+uploads a PNG fallback copy within WLM's size and pixel limits, confirms its SHA-256 on
+readback, and records that confirmed server hash alongside the original JPEG or animated GIF
+in `OwnDisplayPictureStore`. The original bytes remain local, advertised via `CHG`, and
+served over P2P, preventing conflict loops on subsequent refreshes and sign-ins.
+
+When signing in as a secondary client on services whose roaming storage flattens animated
+GIFs into static PNGs (such as CrossTalk):
+- If `OwnDisplayPictureStore` already holds a saved original whose bytes, `synced_server` hash,
+  or visual first frame match the fetched storage tile, Msngr advertises the saved original in
+  the initial `CHG` rather than broadcasting storage's flattened static PNG over the account.
+- Otherwise, when another active session may be advertising the full animated original over P2P,
+  Msngr omits the MSNObject from its initial `CHG`, waits briefly for `UBX`/`NLN` session
+  discovery, and inspects all announced remote endpoints (prioritizing online endpoints and
+  fast-failing past `603 Decline` responses via P2P) before advertising the resolved picture.
+- Echoes of Msngr's own advertised MSNObject are ignored, and adopting a sibling endpoint's
+  animated GIF whose flattened static copy matches roaming storage persists `synced_server`
+  so later storage polls after the sibling logs out do not raise a static-picture conflict.
+
 On October 24, 2026, native WLM 2009 and the Android emulator were checked with the
 same account. Roaming `GetProfile` returned HTTP 404 despite successful Messenger
 authentication. With that real failure present, Android fetched the desktop's

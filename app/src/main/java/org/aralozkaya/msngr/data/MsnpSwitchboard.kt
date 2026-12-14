@@ -46,6 +46,7 @@ internal sealed interface SwitchboardEvent {
     data class Typing(val senderEmail: String) : SwitchboardEvent
     data class Nudge(val senderEmail: String) : SwitchboardEvent
     data class DisplayPicture(val senderEmail: String, val bytes: ByteArray) : SwitchboardEvent
+    data class DisplayPictureDeclined(val senderEmail: String, val picture: MsnDisplayPicture) : SwitchboardEvent
     data object Closed : SwitchboardEvent
 }
 
@@ -119,6 +120,9 @@ internal class MsnpSwitchboardSession(
             onWink = { metadata, bytes -> eventSink(SwitchboardEvent.WinkReceived(this.contactEmail, metadata, bytes)) },
             onVoiceClip = { metadata, bytes -> eventSink(SwitchboardEvent.VoiceClipReceived(this.contactEmail, metadata, bytes)) },
             onPhotoObjectProgress = onPhotoObjectProgress,
+            onDisplayPictureDeclined = { picture ->
+                eventSink(SwitchboardEvent.DisplayPictureDeclined(this.contactEmail, picture))
+            },
         ) }
         val identity = remoteEndpointId?.let { "${this.contactEmail};{${normalizeEndpointId(it)}}" } ?: this.contactEmail
         (sharedP2pPeers?.computeIfAbsent(identity) { create() } ?: create()).also { peer ->
@@ -459,7 +463,11 @@ internal class MsnpSwitchboardSession(
                 localWink = { hash -> if (sender == contactEmail || sender.equals(signedInEmail, true)) localWink(hash) else null },
                 onWink = { metadata, bytes -> eventSink(SwitchboardEvent.WinkReceived(sender, metadata, bytes)) },
                 onVoiceClip = { metadata, bytes -> eventSink(SwitchboardEvent.VoiceClipReceived(sender, metadata, bytes)) },
-                onPhotoObjectProgress = onPhotoObjectProgress) }
+                onPhotoObjectProgress = onPhotoObjectProgress,
+                onDisplayPictureDeclined = { picture ->
+                    eventSink(SwitchboardEvent.DisplayPictureDeclined(sender, picture))
+                },
+            ) }
             sharedP2pPeers?.computeIfAbsent(identity) { create() } ?: create()
         }.also { peer -> peer.bindPacketSender { queueP2pPacket(identity, it) } }
     }

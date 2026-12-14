@@ -88,6 +88,10 @@ class MsngrApplication : Application() {
                         useRoamingProfile = { account ->
                             DisplayPictureSyncPrefs.usesSamePictureAndStatusEverywhere(this, account)
                         },
+                        savedLocalDisplayPicture = { account ->
+                            OwnDisplayPictureStore.read(this, account)
+                        },
+                        signInSiblingPresenceWaitMillis = 1_500L,
                     )
                 }
             },

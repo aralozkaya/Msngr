@@ -36,6 +36,7 @@ internal class MsnpP2pV2Session(
     private val publishOriginal: (String, OriginalPhoto) -> Unit = { _, _ -> },
     private val onGameSession: (GameSession) -> Unit = {},
     private val onPhotoObjectProgress: (String, Long, Long) -> Unit = { _, _, _ -> },
+    private val onDisplayPictureDeclined: (MsnDisplayPicture) -> Unit = {},
 ) {
     val destination = "$remoteEmail;${remoteEndpointId.asP2pGuid()}"
     private val source = "$localEmail;${localEndpointId.asP2pGuid()}"
@@ -203,7 +204,15 @@ internal class MsnpP2pV2Session(
         val message = SlpMessage.parse(bytes) ?: return
         runCatching { if (org.aralozkaya.msngr.BuildConfig.DEBUG) android.util.Log.i("MsnpP2p",
             "V2 SLP app=${message.body.field("AppID")?.toIntOrNull()} session=${message.body.field("SessionID")?.toLongOrNull()} type=${when(message.contentType) { MsnpP2pUtil.SESSION_REQUEST_CONTENT_TYPE -> "session"; MsnpP2pUtil.TRANSPORT_REQUEST_CONTENT_TYPE -> "transport-request"; MsnpP2pUtil.TRANSPORT_RESPONSE_CONTENT_TYPE -> "transport-response"; else -> "other" }} response=${message.firstLine.startsWith("MSNSLP/1.0 200")}") }
-        MsnpP2pUtil.dispatchSlp(message, photoApplicationLazy, gameApplicationLazy, fileApplicationLazy, pendingCalls, ::handleInvite)
+        MsnpP2pUtil.dispatchSlp(
+            message = message,
+            photos = photoApplicationLazy,
+            games = gameApplicationLazy,
+            files = fileApplicationLazy,
+            pendingCalls = pendingCalls,
+            handleInvite = ::handleInvite,
+            onObjectDeclined = { if (it.objectType == 3) onDisplayPictureDeclined(it) },
+        )
     }
 
     private suspend fun handleInvite(message: SlpMessage) {

@@ -87,6 +87,7 @@ internal object MsnpP2pUtil {
         files: Lazy<MsnpFileSession>,
         pendingCalls: ConcurrentHashMap<K, PendingObjectRequest>,
         handleInvite: suspend (SlpMessage) -> Unit,
+        onObjectDeclined: (MsnDisplayPicture) -> Unit = {},
     ) {
         val guid = message.body.field("EUF-GUID")?.trim('{', '}')?.uppercase()
         if ((photos.isInitialized() || guid == MsnpPhotoSession.GUID) && photos.value.handle(message)) return
@@ -96,8 +97,11 @@ internal object MsnpP2pUtil {
         when {
             message.firstLine.startsWith("INVITE ", true) -> handleInvite(message)
             message.firstLine.startsWith("MSNSLP/1.0 603", true) -> {
-                for ((session, request) in pendingCalls)
-                    if (request.callId == message.callId) pendingCalls.remove(session, request)
+                for ((session, request) in pendingCalls) {
+                    if (request.callId == message.callId && pendingCalls.remove(session, request)) {
+                        onObjectDeclined(request.picture)
+                    }
+                }
             }
         }
     }

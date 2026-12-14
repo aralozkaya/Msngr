@@ -401,8 +401,8 @@ internal class DisplayPictureSync(private val context: Context, private val poll
         val existing = OwnDisplayPictureStore.read(context, account)
         val syncedServerHash = when {
             publish -> repository.syncedDisplayPictureStorageHash(bytes)
-            existing.initialized && samePicture(existing.bytes, bytes) -> existing.syncedServerHash
-            else -> null
+            else -> repository.syncedDisplayPictureStorageHash(bytes)
+                ?: existing.takeIf { it.initialized && samePicture(it.bytes, bytes) }?.syncedServerHash
         }
         val saved = OwnDisplayPictureStore.write(context, account, bytes, syncedServerHash)
         showLocal(repository, account, saved)
