@@ -33,14 +33,24 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import org.aralozkaya.msngr.data.AddressBookSnapshot
+import org.aralozkaya.msngr.data.ClearedUserTile
+import org.aralozkaya.msngr.data.LiveMsnp18Client
 import org.aralozkaya.msngr.data.MessengerEvent
 import org.aralozkaya.msngr.data.MessengerRepository
 import org.aralozkaya.msngr.data.MockMsnp18Client
 import org.aralozkaya.msngr.data.MsnpClient
 import org.aralozkaya.msngr.data.SignInRequest
+import org.aralozkaya.msngr.data.SsoToken
+import org.aralozkaya.msngr.data.StorageProfile
 import org.aralozkaya.msngr.enums.Presence
 import org.aralozkaya.msngr.pages.ConnectionSettingsScreen
 import org.aralozkaya.msngr.pages.DisplayPictureConflictDialog
+import org.aralozkaya.msngr.protocol.DisplayPictureFormat
+import org.aralozkaya.msngr.protocol.DisplayPictureLimits
+import org.aralozkaya.msngr.protocol.Msnp18Protocol
+import org.aralozkaya.msngr.protocol.MsnpCommand
+import org.aralozkaya.msngr.protocol.MsnpTransport
 import org.aralozkaya.msngr.ui.theme.MsngrTheme
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
@@ -665,6 +675,131 @@ class DisplayPictureSyncInstrumentedTest {
         assertFalse(matchesUploadedDisplayPicture(beachChairs, byteArrayOf(1, 2, 3, 4)))
     }
 
+    @Test fun encodeRoamingDisplayPicturePngHandlesAnimatedGifAndOversizedJpeg() {
+        val animatedGif = context.assets.open("display_pictures/animatedusertile1.gif").use { it.readBytes() }
+        val gifPng = requireNotNull(encodeRoamingDisplayPicturePng(animatedGif))
+        assertEquals(DisplayPictureFormat.PNG, DisplayPictureFormat.detect(gifPng))
+        assertTrue(gifPng.size <= DisplayPictureLimits.MAX_BYTES)
+        assertFalse(ClearedUserTile.matches(gifPng))
+        assertTrue(matchesUploadedDisplayPicture(animatedGif, gifPng))
+
+        // Build a 512x512 photo-like textured JPEG <= 200 KB whose full-res PNG exceeds 200 KB.
+        val width = 512
+        val height = 512
+        val texturedBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val pixels = IntArray(width * height)
+        var state = 0x12345678
+        for (y in 0 until height) {
+            for (x in 0 until width) {
+                state = state * 1664525 + 1013904223
+                val grain = ((state ushr 24) and 0x1F) - 16
+                val r = ((x * 255 / width) + grain).coerceIn(0, 255)
+                val g = ((y * 255 / height) + grain).coerceIn(0, 255)
+                val b = ((((x xor y) * 255) / width) + grain).coerceIn(0, 255)
+                pixels[y * width + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            }
+        }
+        texturedBitmap.setPixels(pixels, 0, width, 0, 0, width, height)
+        val jpegBytes = java.io.ByteArrayOutputStream().apply {
+            texturedBitmap.compress(Bitmap.CompressFormat.JPEG, 70, this)
+        }.toByteArray()
+        val fullResPng = java.io.ByteArrayOutputStream().apply {
+            texturedBitmap.compress(Bitmap.CompressFormat.PNG, 100, this)
+        }.toByteArray()
+        texturedBitmap.recycle()
+        assertTrue(jpegBytes.size <= DisplayPictureLimits.MAX_BYTES)
+        assertTrue(fullResPng.size > DisplayPictureLimits.MAX_BYTES)
+
+        val resizedPng = requireNotNull(encodeRoamingDisplayPicturePng(jpegBytes))
+        assertEquals(DisplayPictureFormat.PNG, DisplayPictureFormat.detect(resizedPng))
+        assertTrue(resizedPng.size <= DisplayPictureLimits.MAX_BYTES)
+        assertFalse(ClearedUserTile.matches(resizedPng))
+        assertTrue(matchesUploadedDisplayPicture(jpegBytes, resizedPng))
+    }
+
+    @Test fun escargotStylePngFallbackPreservesOriginalGifAndAvoidsConflictLoop() = runBlocking {
+        val escargotAccount = AccountIdentity.forLogin(email, ProviderOptions.ESCARGOT, useMockServer = false)
+        SessionPrefs.logout()
+        SessionPrefs.completeLogin(context, email, "password", true, ProviderOptions.ESCARGOT,
+            ServerOverrides(), useMockServer = false)
+        DisplayPictureSyncPrefs.setBehavior(context, DisplayPictureSyncBehavior.AskEveryTime)
+        val slots = linkedMapOf<String, ByteArray>("png" to ClearedUserTile.bytes())
+        val transport = FakeEscargotTransport(email)
+        val liveClient = LiveMsnp18Client(
+            transport = transport,
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList()) },
+            fetchStorageProfile = { _, _ ->
+                StorageProfile(
+                    profileResourceId = "profile",
+                    expressionProfileResourceId = "expr",
+                    photoResourceId = "photo",
+                    displayPictureUrl = if (slots.isEmpty()) null else "https://example.test/usertile/static",
+                )
+            },
+            fetchDisplayPicture = { _, _ -> slots["png"]?.copyOf() },
+            updateStorageDisplayPicture = { _, _, _, bytes ->
+                val format = requireNotNull(DisplayPictureFormat.detect(bytes))
+                slots[format.extension] = bytes.copyOf()
+            },
+            removeStorageDisplayPicture = { _, _, _, _ -> },
+        )
+        val liveRepo = MessengerRepository(liveClient, useMockServer = false)
+        val liveSync = DisplayPictureSync(context)
+        try {
+            val serverConfig = ServerPresets.resolveForProvider(ProviderOptions.ESCARGOT, ServerOverrides())
+            val signInProfile = liveRepo.signIn(SignInRequest(email, "password", serverConfig)).getOrThrow()
+            liveSync.restore(liveRepo, signInProfile, expected = escargotAccount)
+
+            // Simulate Escargot state after removal (ClearedUserTile in .png slot).
+            liveSync.saveProfile(liveRepo, "You", null, null, pictureChanged = true, statusMessage = "").getOrThrow()
+            assertTrue(ClearedUserTile.matches(requireNotNull(slots["png"])))
+
+            // Upload animated GIF -> fallback updates .png slot while local keeps exact GIF.
+            val gifBytes = new
+            liveSync.saveProfile(liveRepo, "You", gifBytes.displayPictureDataUri(), gifBytes,
+                pictureChanged = true, statusMessage = "").getOrThrow()
+            val storedGif = OwnDisplayPictureStore.read(context, escargotAccount)
+            assertArrayEquals(gifBytes, storedGif.bytes)
+            assertEquals(slots["png"]!!.sha256Hex(), storedGif.syncedServerHash)
+            assertNull(liveSync.state.value.conflict)
+
+            liveSync.refresh(liveRepo)
+            assertNull(liveSync.state.value.conflict)
+            assertArrayEquals(gifBytes, OwnDisplayPictureStore.read(context, escargotAccount).bytes)
+
+            val relaunchedSync = DisplayPictureSync(context)
+            try {
+                val restoredProfile = liveRepo.signIn(SignInRequest(email, "password", serverConfig)).getOrThrow()
+                relaunchedSync.restore(liveRepo, restoredProfile, expected = escargotAccount)
+                relaunchedSync.refresh(liveRepo)
+                assertNull(relaunchedSync.state.value.conflict)
+                assertArrayEquals(gifBytes, OwnDisplayPictureStore.read(context, escargotAccount).bytes)
+            } finally {
+                relaunchedSync.close()
+            }
+
+            // Also upload JPEG -> fallback updates .png slot while local keeps exact JPEG.
+            val decoded = requireNotNull(BitmapFactory.decodeByteArray(old, 0, old.size))
+            val jpegBytes = java.io.ByteArrayOutputStream().apply {
+                decoded.compress(Bitmap.CompressFormat.JPEG, 85, this)
+            }.toByteArray()
+            decoded.recycle()
+            liveSync.saveProfile(liveRepo, "You", jpegBytes.displayPictureDataUri(), jpegBytes,
+                pictureChanged = true, statusMessage = "").getOrThrow()
+            val storedJpeg = OwnDisplayPictureStore.read(context, escargotAccount)
+            assertArrayEquals(jpegBytes, storedJpeg.bytes)
+            assertEquals(slots["png"]!!.sha256Hex(), storedJpeg.syncedServerHash)
+            liveSync.refresh(liveRepo)
+            assertNull(liveSync.state.value.conflict)
+            assertArrayEquals(jpegBytes, OwnDisplayPictureStore.read(context, escargotAccount).bytes)
+        } finally {
+            liveSync.close()
+            liveRepo.logout()
+            OwnDisplayPictureStore.clear(context, escargotAccount)
+        }
+    }
+
     private fun login() = SessionPrefs.completeLogin(context, email, "password", true, ProviderOptions.ESCARGOT,
         ServerOverrides(), useMockServer = true)
 
@@ -727,6 +862,28 @@ class DisplayPictureSyncInstrumentedTest {
             statusFailure?.let { throw it }
             publishedStatuses += statusMessage
         }
+    }
+
+    private class FakeEscargotTransport(private val signedInEmail: String) : MsnpTransport {
+        private var incoming = kotlinx.coroutines.channels.Channel<MsnpCommand>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+        override suspend fun connect(host: String, port: Int, timeoutMillis: Int) {
+            incoming = kotlinx.coroutines.channels.Channel(kotlinx.coroutines.channels.Channel.UNLIMITED)
+        }
+        override suspend fun send(command: MsnpCommand) {
+            when (command.verb) {
+                "VER" -> incoming.trySend(MsnpCommand("VER", command.transactionId, listOf(Msnp18Protocol.VERSION, "CVR0")))
+                "CVR" -> incoming.trySend(MsnpCommand("CVR", command.transactionId, listOf("14.0.8117.0416")))
+                "USR" -> if (command.parameters.getOrNull(1) == "I") {
+                    incoming.trySend(MsnpCommand("USR", command.transactionId, listOf("SSO", "S", "MBI_KEY_OLD", "mock-nonce")))
+                } else {
+                    incoming.trySend(MsnpCommand("USR", command.transactionId, listOf("OK", signedInEmail, "1", "0")))
+                }
+                "ADL", "RML" -> incoming.trySend(MsnpCommand(command.verb, command.transactionId, listOf("OK")))
+            }
+        }
+        override suspend fun receive(): MsnpCommand = incoming.receive()
+        override fun setReadTimeout(timeoutMillis: Int) = Unit
+        override fun close() { incoming.close() }
     }
 
     private fun screenshot(name: String) {

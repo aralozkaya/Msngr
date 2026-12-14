@@ -36,6 +36,7 @@ import org.aralozkaya.msngr.data.StorageProfile
 import org.aralozkaya.msngr.data.SwitchboardMimeMessage
 import org.aralozkaya.msngr.data.parseSwitchboardMime
 import org.aralozkaya.msngr.enums.Presence
+import org.aralozkaya.msngr.protocol.DisplayPictureFormat
 import org.aralozkaya.msngr.protocol.MsnBase64
 import org.aralozkaya.msngr.protocol.MsnCurrentMedia
 import org.aralozkaya.msngr.protocol.MsnDisplayPicture
@@ -1027,6 +1028,210 @@ class LiveMsnp18ClientContractTest {
             client.changeDisplayPicture(newUpload)
             assertNull(client.syncedDisplayPictureStorageHash(newUpload))
             assertTrue(profileReads >= 5) // signIn (1) + pre-upload (1) + 3 confirmation retries
+        } finally { client.close() }
+    }
+
+    @Test fun nonPngUploadFallsBackToPngRoamingCopyWhenStorageKeepsServingPngSlot() = runBlocking {
+        val notification = ContractNotificationTransport(email)
+        val gif = "GIF89a".toByteArray() + byteArrayOf(1, 0, 1, 0, 0)
+        val gifFallbackPng = mockDisplayPictureBytes() + byteArrayOf(0x61)
+        val jpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0x11)
+        val jpegFallbackPng = mockDisplayPictureBytes() + byteArrayOf(0x62)
+        val existingPng = mockDisplayPictureBytes() + byteArrayOf(0x63)
+        val slots = linkedMapOf<String, ByteArray>("png" to ClearedUserTile.bytes())
+        val uploads = mutableListOf<Pair<String, ByteArray>>()
+        val client = LiveMsnp18Client(
+            transport = notification,
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList()) },
+            fetchStorageProfile = { _, _ ->
+                StorageProfile(
+                    profileResourceId = "profile",
+                    expressionProfileResourceId = "expr",
+                    photoResourceId = "photo",
+                    displayPictureUrl = if (slots.isEmpty()) null else "https://example.test/usertile/static",
+                )
+            },
+            fetchDisplayPicture = { _, _ -> slots["png"]?.copyOf() },
+            updateStorageDisplayPicture = { _, _, _, bytes ->
+                val format = requireNotNull(DisplayPictureFormat.detect(bytes))
+                slots[format.extension] = bytes.copyOf()
+                uploads += format.extension to bytes.copyOf()
+            },
+            matchesUploadedDisplayPicture = { _, _ -> false },
+            encodeDisplayPictureAsPng = { bytes ->
+                when {
+                    bytes.contentEquals(gif) -> gifFallbackPng.copyOf()
+                    bytes.contentEquals(jpeg) -> jpegFallbackPng.copyOf()
+                    else -> null
+                }
+            },
+        )
+        try {
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            client.changeDisplayPicture(gif)
+            assertEquals(listOf("gif", "png"), uploads.map { it.first })
+            assertEquals(gifFallbackPng.sha256Hex(), client.syncedDisplayPictureStorageHash(gif))
+            val advertisedGif = MsnDisplayPicture.parse(notification.sent.last { it.verb == "CHG" }.parameters.last())
+            assertTrue(requireNotNull(advertisedGif).matches(gif))
+            assertArrayEquals(gifFallbackPng, client.fetchOwnDisplayPicture().bytes)
+
+            slots["png"] = existingPng.copyOf()
+            uploads.clear()
+            client.changeDisplayPicture(jpeg)
+            assertEquals(listOf("jpg", "png"), uploads.map { it.first })
+            assertEquals(jpegFallbackPng.sha256Hex(), client.syncedDisplayPictureStorageHash(jpeg))
+            val advertisedJpeg = MsnDisplayPicture.parse(notification.sent.last { it.verb == "CHG" }.parameters.last())
+            assertTrue(requireNotNull(advertisedJpeg).matches(jpeg))
+            assertArrayEquals(jpegFallbackPng, client.fetchOwnDisplayPicture().bytes)
+        } finally { client.close() }
+    }
+
+    @Test fun nonPngUploadFallsBackToPngWhenInitialReadbackFails() = runBlocking {
+        val notification = ContractNotificationTransport(email)
+        val jpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0x22)
+        val fallbackPng = mockDisplayPictureBytes() + byteArrayOf(0x71)
+        val slots = linkedMapOf<String, ByteArray>()
+        val uploads = mutableListOf<String>()
+        val client = LiveMsnp18Client(
+            transport = notification,
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList()) },
+            fetchStorageProfile = { _, _ ->
+                StorageProfile(
+                    profileResourceId = "profile",
+                    photoResourceId = if (slots.isEmpty()) null else "photo",
+                    displayPictureUrl = if (slots.isEmpty()) null else "https://example.test/usertile/static",
+                )
+            },
+            fetchDisplayPicture = { _, _ -> slots["png"]?.copyOf() },
+            createStorageDisplayPicture = { _, _, _, bytes ->
+                val format = requireNotNull(DisplayPictureFormat.detect(bytes))
+                slots[format.extension] = bytes.copyOf()
+                uploads += "create:${format.extension}"
+                "photo"
+            },
+            updateStorageDisplayPicture = { _, _, _, bytes ->
+                val format = requireNotNull(DisplayPictureFormat.detect(bytes))
+                slots[format.extension] = bytes.copyOf()
+                uploads += "update:${format.extension}"
+            },
+            matchesUploadedDisplayPicture = { _, _ -> false },
+            encodeDisplayPictureAsPng = { fallbackPng.copyOf() },
+        )
+        try {
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            client.changeDisplayPicture(jpeg)
+            assertEquals(listOf("create:jpg", "update:png"), uploads)
+            assertEquals(fallbackPng.sha256Hex(), client.syncedDisplayPictureStorageHash(jpeg))
+            assertArrayEquals(fallbackPng, client.fetchOwnDisplayPicture().bytes)
+        } finally { client.close() }
+    }
+
+    @Test fun nonPngUploadDoesNotRunPngFallbackOnConcurrentRemoteChange() = runBlocking {
+        val notificationA = ContractNotificationTransport(email)
+        val gif = "GIF89a".toByteArray() + byteArrayOf(1, 0, 1, 0, 0)
+        val remoteC = mockDisplayPictureBytes() + byteArrayOf(0x81.toByte())
+        var uploaded = 0
+        var encodeCalls = 0
+        val clientA = LiveMsnp18Client(
+            transport = notificationA,
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList()) },
+            fetchStorageProfile = { _, _ ->
+                StorageProfile(
+                    profileResourceId = "profile",
+                    photoResourceId = "photo",
+                    displayPictureUrl = if (uploaded > 0) "https://example.test/remote-c.png" else null,
+                )
+            },
+            fetchDisplayPicture = { _, _ -> remoteC.copyOf() },
+            updateStorageDisplayPicture = { _, _, _, _ -> uploaded++ },
+            matchesUploadedDisplayPicture = { _, _ -> false },
+            encodeDisplayPictureAsPng = { encodeCalls++; mockDisplayPictureBytes() },
+        )
+        try {
+            clientA.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            clientA.changeDisplayPicture(gif)
+            assertEquals(1, uploaded)
+            assertEquals(0, encodeCalls)
+            assertNull(clientA.syncedDisplayPictureStorageHash(gif))
+        } finally { clientA.close() }
+
+        val notificationB = ContractNotificationTransport(email)
+        val remoteAnnouncement = MsnDisplayPicture.create(email, remoteC).toEncodedValue()
+        val fetchStarted = CompletableDeferred<Unit>()
+        val releaseFetch = CompletableDeferred<Unit>()
+        var uploadsB = 0
+        var encodeCallsB = 0
+        val clientB = LiveMsnp18Client(
+            transport = notificationB,
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList()) },
+            fetchStorageProfile = { _, _ ->
+                StorageProfile(
+                    profileResourceId = "profile",
+                    photoResourceId = "photo",
+                    displayPictureUrl = if (uploadsB > 0) "https://example.test/tile.png" else null,
+                )
+            },
+            fetchDisplayPicture = { _, _ ->
+                fetchStarted.complete(Unit)
+                releaseFetch.await()
+                ClearedUserTile.bytes()
+            },
+            updateStorageDisplayPicture = { _, _, _, _ -> uploadsB++ },
+            matchesUploadedDisplayPicture = { _, _ -> false },
+            encodeDisplayPictureAsPng = { encodeCallsB++; mockDisplayPictureBytes() },
+        )
+        try {
+            clientB.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            val job = async { clientB.changeDisplayPicture(gif) }
+            withTimeout(2_000) { fetchStarted.await() }
+            val announced = async(start = CoroutineStart.UNDISPATCHED) {
+                clientB.events.first { it is MessengerEvent.OwnDisplayPictureChanged }
+            }
+            notificationB.deliver(MsnpCommand("NLN", parameters = listOf("NLN", "1:$email", "You", "0:0", remoteAnnouncement)))
+            withTimeout(2_000) { announced.await() }
+            releaseFetch.complete(Unit)
+            job.await()
+            assertEquals(1, uploadsB)
+            assertEquals(0, encodeCallsB)
+            assertNull(clientB.syncedDisplayPictureStorageHash(gif))
+        } finally {
+            releaseFetch.complete(Unit)
+            clientB.close()
+        }
+    }
+
+    @Test fun pngUploadDoesNotTriggerPngFallbackWhenUnchanged() = runBlocking {
+        val notification = ContractNotificationTransport(email)
+        val oldPng = mockDisplayPictureBytes()
+        val newPng = oldPng + byteArrayOf(0x91.toByte())
+        var uploads = 0
+        var encodeCalls = 0
+        val client = LiveMsnp18Client(
+            transport = notification,
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList()) },
+            fetchStorageProfile = { _, _ ->
+                StorageProfile(
+                    profileResourceId = "profile",
+                    photoResourceId = "photo",
+                    displayPictureUrl = "https://example.test/old.png",
+                )
+            },
+            fetchDisplayPicture = { _, _ -> oldPng.copyOf() },
+            updateStorageDisplayPicture = { _, _, _, _ -> uploads++ },
+            matchesUploadedDisplayPicture = { _, _ -> false },
+            encodeDisplayPictureAsPng = { encodeCalls++; oldPng.copyOf() },
+        )
+        try {
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            client.changeDisplayPicture(newPng)
+            assertEquals(1, uploads)
+            assertEquals(0, encodeCalls)
+            assertNull(client.syncedDisplayPictureStorageHash(newPng))
         } finally { client.close() }
     }
 

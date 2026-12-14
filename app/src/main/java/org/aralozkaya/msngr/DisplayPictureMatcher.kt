@@ -5,13 +5,82 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Rect
+import org.aralozkaya.msngr.protocol.DisplayPictureLimits
+import java.io.ByteArrayOutputStream
 import kotlin.math.abs
+import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sqrt
 
 private const val MATCH_GRID_SIZE = 32
 private const val MAX_MEAN_CHANNEL_DIFF = 16.0
 private const val MAX_MATCHING_PIXEL_CHANNEL_DIFF = 32
 private const val MIN_MATCHING_PIXEL_RATIO = 0.85
+
+/**
+ * Re-encodes a non-PNG display picture (JPEG, BMP, or first frame of GIF) as a PNG within
+ * [maxBytes] and [maxPixels] for servers that only serve or prioritize `.png` roaming tiles.
+ */
+internal fun encodeRoamingDisplayPicturePng(
+    bytes: ByteArray,
+    maxBytes: Int = DisplayPictureLimits.MAX_BYTES,
+    maxPixels: Long = DisplayPictureLimits.MAX_PIXELS,
+): ByteArray? {
+    if (bytes.isEmpty() || maxBytes <= 0 || maxPixels <= 0) return null
+    return runCatching {
+        val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return@runCatching null
+        try {
+            if (decoded.width <= 0 || decoded.height <= 0) return@runCatching null
+            if (decoded.width.toLong() * decoded.height <= maxPixels) {
+                compressPng(decoded)?.takeIf { it.size <= maxBytes }?.let { return@runCatching it }
+            }
+            val longest = max(decoded.width, decoded.height)
+            var low = 1
+            var high = if (decoded.width.toLong() * decoded.height > maxPixels) {
+                (longest * sqrt(maxPixels.toDouble() / (decoded.width.toLong() * decoded.height)))
+                    .toInt()
+                    .coerceIn(1, longest)
+            } else {
+                (longest - 1).coerceAtLeast(1)
+            }
+            var best: ByteArray? = null
+            while (low <= high) {
+                val edge = (low + high) / 2
+                val width = (decoded.width.toLong() * edge / longest).toInt().coerceAtLeast(1)
+                val height = (decoded.height.toLong() * edge / longest).toInt().coerceAtLeast(1)
+                if (width.toLong() * height > maxPixels) {
+                    high = edge - 1
+                    continue
+                }
+                val scaled = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                val candidate = try {
+                    Canvas(scaled).drawBitmap(
+                        decoded,
+                        null,
+                        Rect(0, 0, width, height),
+                        Paint(Paint.FILTER_BITMAP_FLAG),
+                    )
+                    compressPng(scaled)
+                } finally {
+                    scaled.recycle()
+                }
+                if (candidate != null && candidate.size <= maxBytes) {
+                    best = candidate
+                    low = edge + 1
+                } else {
+                    high = edge - 1
+                }
+            }
+            best
+        } finally {
+            decoded.recycle()
+        }
+    }.getOrNull()
+}
+
+private fun compressPng(bitmap: Bitmap): ByteArray? = ByteArrayOutputStream().use { output ->
+    if (bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)) output.toByteArray() else null
+}
 
 /**
  * Verifies whether [stored] is a server-reencoded, resized, center-cropped, or
