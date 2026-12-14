@@ -1659,6 +1659,100 @@ class LiveMsnp18ClientContractTest {
         } finally { client.close() }
     }
 
+    @Test fun confirmUploadDoesNotOverwriteDifferentPhotoResourceWithClearMarker() = runBlocking {
+        val notification = ContractNotificationTransport(email)
+        val jpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0x22)
+        val existingPng = mockDisplayPictureBytes() + byteArrayOf(0x19)
+        val fallbackPng = mockDisplayPictureBytes() + byteArrayOf(0x74)
+        val updatedTargets = mutableListOf<String>()
+        val client = LiveMsnp18Client(
+            transport = notification,
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList()) },
+            fetchStorageProfile = { _, _ ->
+                if (updatedTargets.isEmpty()) {
+                    StorageProfile(
+                        profileResourceId = "profile",
+                        photoResourceId = "photoA",
+                        displayPictureUrl = "https://example.test/photoA.png",
+                    )
+                } else {
+                    StorageProfile(
+                        profileResourceId = "profile",
+                        photoResourceId = "photoB",
+                        displayPictureUrl = "https://example.test/photoB.png",
+                    )
+                }
+            },
+            fetchDisplayPicture = { url, _ ->
+                if (url.endsWith("photoA.png")) existingPng.copyOf() else ClearedUserTile.bytes()
+            },
+            updateStorageDisplayPicture = { _, _, photoId, bytes ->
+                updatedTargets += "$photoId:${DisplayPictureFormat.detect(bytes)?.extension}"
+            },
+            matchesUploadedDisplayPicture = { _, _ -> false },
+            encodeDisplayPictureAsPng = { fallbackPng.copyOf() },
+        )
+        try {
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            client.changeDisplayPicture(jpeg)
+            assertEquals(listOf("photoA:jpg"), updatedTargets)
+        } finally { client.close() }
+    }
+
+    @Test fun outerTimeoutCancellingSwitchboardXfrDoesNotReportConnectionLoss() = runBlocking {
+        val notification = ContractNotificationTransport(email)
+        notification.autoReplyXfr = false
+        val ownGuid = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        val siblingGuid = "22222222-2222-2222-2222-222222222222"
+        val gif = requireNotNull(javaClass.getResourceAsStream("/animated-profile/two-frame.gif")).use { it.readBytes() }
+        val desktopMetadata = MsnDisplayPicture.create(email, gif)
+        val connectionLostEvents = CopyOnWriteArrayList<MessengerEvent.ConnectionLost>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val client = LiveMsnp18Client(
+            scope = scope,
+            transport = notification,
+            endpointId = { ownGuid },
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList()) },
+            fetchStorageProfile = { _, _ -> throw IOException("storage offline") },
+        )
+        val collector = launch(Dispatchers.Unconfined) {
+            client.events.collect { if (it is MessengerEvent.ConnectionLost) connectionLostEvents += it }
+        }
+        try {
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            val pictureChanged = async(start = CoroutineStart.UNDISPATCHED) {
+                client.events.first { it is MessengerEvent.OwnDisplayPictureChanged }
+            }
+            notification.deliver(
+                MsnpCommand(
+                    verb = "UBX",
+                    parameters = listOf("1:$email"),
+                    payload = "<Data><EndpointData id=\"{$ownGuid}\"/><EndpointData id=\"{$siblingGuid}\"/></Data>".toByteArray(),
+                ),
+            )
+            notification.deliver(
+                MsnpCommand(
+                    verb = "NLN",
+                    parameters = listOf("NLN", "1:$email", "You", Msnp18Protocol.CLIENT_IDENTITY, desktopMetadata.toEncodedValue()),
+                ),
+            )
+            withTimeout(1_000) {
+                client.sessions.first { it.size == 2 }
+                pictureChanged.await()
+            }
+            val result = kotlinx.coroutines.withTimeoutOrNull(250L) { client.fetchOwnDisplayPicture() }
+            assertNull(result)
+            assertTrue(connectionLostEvents.isEmpty())
+            assertTrue(notification.sent.any { it.verb == "XFR" })
+        } finally {
+            collector.cancel()
+            client.close()
+            scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+        }
+    }
+
     @Test fun ownPictureFetchDistinguishesProfileAndDownloadFailuresFromServerRemoval() = runBlocking {
         val notification = ContractNotificationTransport(email)
         var profileFails = true
@@ -4329,6 +4423,7 @@ private class ContractNotificationTransport(
         private set
     private var failNextChg = false
     private var challengeBeforeAdl: String? = null
+    var autoReplyXfr = true
 
     fun failNextChg() {
         failNextChg = true
@@ -4372,13 +4467,15 @@ private class ContractNotificationTransport(
                     ),
                 )
             }
-            "XFR" -> deliver(
-                MsnpCommand(
-                    "XFR",
-                    command.transactionId,
-                    listOf("SB", "mock-switchboard.example:1864", "CKI", "mock-key"),
-                ),
-            )
+            "XFR" -> if (autoReplyXfr) {
+                deliver(
+                    MsnpCommand(
+                        "XFR",
+                        command.transactionId,
+                        listOf("SB", "mock-switchboard.example:1864", "CKI", "mock-key"),
+                    ),
+                )
+            }
             "ADL", "RML" -> {
                 challengeBeforeAdl?.let { challenge ->
                     challengeBeforeAdl = null

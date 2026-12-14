@@ -1084,17 +1084,19 @@ internal class LiveMsnp18Client(
                     is UploadConfirmation.Unconfirmed -> {
                         val obs = confirmation.observation
                         val expectedPhotoId = uploadedPhotoId ?: profile.photoResourceId
-                        val safeObservation = when {
-                            obs == null -> previousRemoteHash == null
-                            obs.tileDownloadFailed -> {
-                                val sameTarget = expectedPhotoId == null ||
-                                    obs.profile.photoResourceId == null ||
-                                    obs.profile.photoResourceId == expectedPhotoId
-                                previousRemoteHash == null && sameTarget
+                        val safeObservation = if (obs == null) {
+                            previousRemoteHash == null
+                        } else {
+                            val sameTarget = expectedPhotoId == null ||
+                                obs.profile.photoResourceId == null ||
+                                obs.profile.photoResourceId == expectedPhotoId
+                            sameTarget && if (obs.tileDownloadFailed) {
+                                previousRemoteHash == null
+                            } else {
+                                obs.bytes == null ||
+                                    obs.hash == previousRemoteHash ||
+                                    ClearedUserTile.matches(obs.bytes)
                             }
-                            else -> obs.bytes == null ||
-                                obs.hash == previousRemoteHash ||
-                                ClearedUserTile.matches(obs.bytes)
                         }
                         val fallbackPhotoId = obs?.profile?.photoResourceId ?: uploadedPhotoId
                         val shouldRetryAsPng = DisplayPictureFormat.detect(normalized) != DisplayPictureFormat.PNG &&
@@ -4091,11 +4093,16 @@ internal class LiveMsnp18Client(
         val transactionId = checkNotNull(command.transactionId)
         val deferred = CompletableDeferred<MsnpCommand>()
         check(pendingNotificationTransactions.putIfAbsent(transactionId, deferred) == null)
+        var timedOutLocally = false
         try {
             send(command)
-            return withTimeout(NOTIFICATION_TRANSACTION_TIMEOUT_MILLIS) { deferred.await() }
+            return withTimeoutOrNull(NOTIFICATION_TRANSACTION_TIMEOUT_MILLIS) { deferred.await() }
+                ?: run {
+                    timedOutLocally = true
+                    withTimeout(0L) { deferred.await() }
+                }
         } catch (error: TimeoutCancellationException) {
-            reportConnectionLoss(error, force = true)
+            if (timedOutLocally) reportConnectionLoss(error, force = true)
             throw error
         } finally {
             pendingNotificationTransactions.remove(transactionId, deferred)
