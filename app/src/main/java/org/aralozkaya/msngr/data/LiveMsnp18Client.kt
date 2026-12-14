@@ -612,9 +612,8 @@ internal class LiveMsnp18Client(
                     accountSessionsReceived?.await()
                 }
                 check(machineGuid == endpointGuid) { "This session was signed out during sign-in." }
-                val hasSavedLocal = savedLocal?.initialized == true
                 val hasSibling = sessions.value.any { !it.isCurrent }
-                if (hasSibling) {
+                val resolved = if (hasSibling) {
                     if (ownPresencePicture == null) {
                         withTimeoutOrNull(400L) {
                             ownPresencePictureReceived?.await()
@@ -628,29 +627,14 @@ internal class LiveMsnp18Client(
                     } else {
                         org.aralozkaya.msngr.IncomingDisplayPicture()
                     }
-                    if (sibling.fetched) {
-                        if (!hasSavedLocal) {
-                            ownDisplayPictureMutex.withLock {
-                                adoptIncomingDisplayPictureLocked(sibling.bytes)
-                            }
-                        }
-                        sibling.bytes
-                    } else {
-                        if (!hasSavedLocal) {
-                            ownDisplayPictureMutex.withLock {
-                                adoptIncomingDisplayPictureLocked(storedDisplayPicture)
-                            }
-                        }
-                        storedDisplayPicture
-                    }
+                    if (sibling.fetched) sibling.bytes else storedDisplayPicture
                 } else {
-                    if (!hasSavedLocal) {
-                        ownDisplayPictureMutex.withLock {
-                            adoptIncomingDisplayPictureLocked(storedDisplayPicture)
-                        }
-                    }
                     storedDisplayPicture
                 }
+                ownDisplayPictureMutex.withLock {
+                    adoptIncomingDisplayPictureLocked(resolved)
+                }
+                resolved
             }
             else -> storedDisplayPicture
         }
@@ -917,9 +901,13 @@ internal class LiveMsnp18Client(
     private fun hasRemoteOwnPictureAnnouncement(): Boolean {
         val raw = ownPresencePicture ?: return false
         if (raw == ignoredOwnPresencePicture || ownPresenceSourceHint == machineGuid) return false
-        if (remoteOwnPictureEndpoints().isEmpty()) return false
+        val endpoints = remoteOwnPictureEndpoints()
+        if (endpoints.isEmpty()) return false
+        if (raw == NO_DISPLAY_PICTURE_OBJECT) {
+            val source = ownPresenceSourceHint ?: ownPictureSourceEndpoint ?: return false
+            return source != machineGuid && endpoints.any { it.equals(source, ignoreCase = true) }
+        }
         if (ownPresenceSourceHint == null && ownPictureSourceEndpoint == machineGuid) {
-            if (raw == NO_DISPLAY_PICTURE_OBJECT) return false
             val picture = MsnDisplayPicture.parse(raw) ?: return false
             if (picture.sha1d == lastAdvertisedDisplayPictureHash) return false
         }
@@ -944,7 +932,14 @@ internal class LiveMsnp18Client(
             return org.aralozkaya.msngr.IncomingDisplayPicture(it.copyOf(), true)
         }
         picture.downloadUrl?.let { url ->
-            fetchDisplayPicture(url, MAX_DISPLAY_PICTURE_BYTES)?.takeIf(picture::matches)?.let {
+            val downloaded = try {
+                fetchDisplayPicture(url, MAX_DISPLAY_PICTURE_BYTES)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+            downloaded?.takeIf(picture::matches)?.let {
                 if (ownPresencePicture == raw) {
                     downloadedOwnPicture = it.copyOf()
                     recordMatchingStorageMapping(it)
@@ -1049,16 +1044,19 @@ internal class LiveMsnp18Client(
         val remoteBytes = profile.displayPictureUrl?.let { fetchDisplayPicture(it, MAX_DISPLAY_PICTURE_BYTES) }
         checkEndpoint()
         val previousRemoteHash = remoteBytes?.sha256Hex()
-        suspend fun uploadRoamingPicture(targetProfile: StorageProfile, payload: ByteArray) {
+        suspend fun uploadRoamingPicture(targetProfile: StorageProfile, payload: ByteArray): String? {
             val photoResourceId = targetProfile.photoResourceId
-            if (photoResourceId != null) {
+            return if (photoResourceId != null) {
                 updateStorageDisplayPicture(host, storageTicket, photoResourceId, payload)
+                photoResourceId
             } else {
                 val profileResourceId = targetProfile.profileResourceId
                     ?: throw LiveMsnpException("The storage service did not return a profile resource ID.")
                 createStorageDisplayPicture(host, storageTicket, profileResourceId, payload)
+                    .takeIf(String::isNotBlank)
             }
         }
+        var storageIssueNotice: String? = null
         val confirmedServerHash = when {
             normalized == null -> {
                 if (profile.displayPictureUrl != null && remoteBytes?.let(ClearedUserTile::matches) != true) {
@@ -1072,7 +1070,7 @@ internal class LiveMsnp18Client(
             normalizedHash == previousRemoteHash ||
                 lastUploadedPictureMapping == (normalizedHash to previousRemoteHash) -> previousRemoteHash
             else -> {
-                uploadRoamingPicture(profile, normalized)
+                val uploadedPhotoId = uploadRoamingPicture(profile, normalized)
                 val confirmation = confirmUploadedStorageUpload(
                     endpoint = endpoint,
                     host = host,
@@ -1084,33 +1082,56 @@ internal class LiveMsnp18Client(
                     is UploadConfirmation.Confirmed -> confirmation.hash
                     UploadConfirmation.Interrupted -> null
                     is UploadConfirmation.Unconfirmed -> {
-                        val unchangedOrEmpty = confirmation.observedBytes == null ||
-                            confirmation.observedHash == previousRemoteHash ||
-                            ClearedUserTile.matches(confirmation.observedBytes)
+                        val obs = confirmation.observation
+                        val expectedPhotoId = uploadedPhotoId ?: profile.photoResourceId
+                        val safeObservation = when {
+                            obs == null -> previousRemoteHash == null
+                            obs.tileDownloadFailed -> {
+                                val sameTarget = expectedPhotoId == null ||
+                                    obs.profile.photoResourceId == null ||
+                                    obs.profile.photoResourceId == expectedPhotoId
+                                previousRemoteHash == null && sameTarget
+                            }
+                            else -> obs.bytes == null ||
+                                obs.hash == previousRemoteHash ||
+                                ClearedUserTile.matches(obs.bytes)
+                        }
+                        val fallbackPhotoId = obs?.profile?.photoResourceId ?: uploadedPhotoId
                         val shouldRetryAsPng = DisplayPictureFormat.detect(normalized) != DisplayPictureFormat.PNG &&
                             endpoint == machineGuid &&
                             host == storageServer &&
-                            ownPresencePicture == ownPresenceBeforeUpload &&
-                            unchangedOrEmpty
+                            !wasInterruptedByRemotePresence(ownPresenceBeforeUpload) &&
+                            safeObservation &&
+                            fallbackPhotoId != null
                         if (shouldRetryAsPng) {
                             val pngFallback = encodeDisplayPictureAsPng(normalized)?.takeIf {
                                 it.isNotEmpty() && it.size <= MAX_DISPLAY_PICTURE_BYTES && !ClearedUserTile.matches(it)
                             }
                             if (pngFallback != null) {
                                 checkEndpoint()
-                                val fallbackProfile = confirmation.latestProfile
-                                    ?.takeIf { it.photoResourceId != null || it.profileResourceId != null }
-                                    ?: profile
-                                uploadRoamingPicture(fallbackProfile, pngFallback)
-                                val fallbackConfirmation = confirmUploadedStorageUpload(
-                                    endpoint = endpoint,
-                                    host = host,
-                                    uploaded = normalized,
-                                    uploadedHash = requireNotNull(normalizedHash),
-                                    fallbackHash = pngFallback.sha256Hex(),
-                                    ownPresenceBeforeUpload = ownPresenceBeforeUpload,
-                                )
-                                (fallbackConfirmation as? UploadConfirmation.Confirmed)?.hash
+                                if (wasInterruptedByRemotePresence(ownPresenceBeforeUpload)) {
+                                    null
+                                } else {
+                                    try {
+                                        updateStorageDisplayPicture(host, storageTicket, fallbackPhotoId, pngFallback)
+                                        val fallbackConfirmation = confirmUploadedStorageUpload(
+                                            endpoint = endpoint,
+                                            host = host,
+                                            uploaded = normalized,
+                                            uploadedHash = requireNotNull(normalizedHash),
+                                            fallbackHash = pngFallback.sha256Hex(),
+                                            ownPresenceBeforeUpload = ownPresenceBeforeUpload,
+                                        )
+                                        (fallbackConfirmation as? UploadConfirmation.Confirmed)?.hash
+                                    } catch (cancelled: CancellationException) {
+                                        throw cancelled
+                                    } catch (_: Exception) {
+                                        checkEndpoint()
+                                        storageIssueNotice =
+                                            "Picture updated for this session. Your service couldn't save it for future sign-ins."
+                                        null
+                                    }
+                                }
                             } else {
                                 null
                             }
@@ -1130,7 +1151,7 @@ internal class LiveMsnp18Client(
             null
         }
         adoptIncomingDisplayPictureLocked(normalized)
-        mutablePictureStorageIssue.value = null
+        mutablePictureStorageIssue.value = storageIssueNotice
     }
 
     private fun checkedClearAnnouncement(original: String?): String? {
@@ -1197,14 +1218,22 @@ internal class LiveMsnp18Client(
         checkSession()
     }
 
+    private fun wasInterruptedByRemotePresence(ownPresenceBeforeUpload: String?): Boolean {
+        val current = ownPresencePicture
+        return current != ownPresenceBeforeUpload && current != ignoredOwnPresencePicture
+    }
+
+    private class ReadbackObservation(
+        val profile: StorageProfile,
+        val bytes: ByteArray?,
+        val hash: String?,
+        val tileDownloadFailed: Boolean,
+    )
+
     private sealed interface UploadConfirmation {
         data class Confirmed(val hash: String) : UploadConfirmation
         data object Interrupted : UploadConfirmation
-        data class Unconfirmed(
-            val latestProfile: StorageProfile?,
-            val observedBytes: ByteArray?,
-            val observedHash: String?,
-        ) : UploadConfirmation
+        data class Unconfirmed(val observation: ReadbackObservation?) : UploadConfirmation
     }
 
     private suspend fun confirmUploadedStorageUpload(
@@ -1215,9 +1244,7 @@ internal class LiveMsnp18Client(
         fallbackHash: String? = null,
         ownPresenceBeforeUpload: String?,
     ): UploadConfirmation {
-        var latestProfile: StorageProfile? = null
-        var lastStoredBytes: ByteArray? = null
-        var lastStoredHash: String? = null
+        var latestObservation: ReadbackObservation? = null
         for (attempt in 0 until 4) {
             if (attempt > 0) delay(300L * (1 shl (attempt - 1)))
             val refreshed = try {
@@ -1227,24 +1254,34 @@ internal class LiveMsnp18Client(
             } catch (_: Exception) {
                 continue
             }
-            latestProfile = refreshed
-            if (endpoint != machineGuid || host != storageServer || ownPresencePicture != ownPresenceBeforeUpload) {
+            if (endpoint != machineGuid || host != storageServer || wasInterruptedByRemotePresence(ownPresenceBeforeUpload)) {
                 return UploadConfirmation.Interrupted
             }
-            val url = refreshed.displayPictureUrl ?: continue
+            if (!refreshed.displayPictureStateKnown) {
+                latestObservation = ReadbackObservation(refreshed, bytes = null, hash = null, tileDownloadFailed = true)
+                continue
+            }
+            val url = refreshed.displayPictureUrl
+            if (url == null) {
+                latestObservation = ReadbackObservation(refreshed, bytes = null, hash = null, tileDownloadFailed = false)
+                continue
+            }
             val storedBytes = try {
                 fetchDisplayPicture(url, MAX_DISPLAY_PICTURE_BYTES)?.takeIf(ByteArray::isNotEmpty)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
                 null
-            } ?: continue
-            if (endpoint != machineGuid || host != storageServer || ownPresencePicture != ownPresenceBeforeUpload) {
+            }
+            if (endpoint != machineGuid || host != storageServer || wasInterruptedByRemotePresence(ownPresenceBeforeUpload)) {
                 return UploadConfirmation.Interrupted
             }
+            if (storedBytes == null) {
+                latestObservation = ReadbackObservation(refreshed, bytes = null, hash = null, tileDownloadFailed = true)
+                continue
+            }
             val hash = storedBytes.sha256Hex()
-            lastStoredBytes = storedBytes
-            lastStoredHash = hash
+            latestObservation = ReadbackObservation(refreshed, storedBytes, hash, tileDownloadFailed = false)
             if (!ClearedUserTile.matches(storedBytes) && (
                     hash == uploadedHash ||
                         (fallbackHash != null && hash == fallbackHash) ||
@@ -1254,7 +1291,7 @@ internal class LiveMsnp18Client(
                 return UploadConfirmation.Confirmed(hash)
             }
         }
-        return UploadConfirmation.Unconfirmed(latestProfile, lastStoredBytes, lastStoredHash)
+        return UploadConfirmation.Unconfirmed(latestObservation)
     }
 
     override suspend fun adoptIncomingDisplayPicture(image: ByteArray?) = ownDisplayPictureMutex.withLock {
@@ -3281,14 +3318,15 @@ internal class LiveMsnp18Client(
                 ownPresencePicturePending = true
                 val token = picture?.sha1d ?: "0"
                 val previous = ownPresencePicture?.let { MsnDisplayPicture.parse(it)?.sha1d ?: it }
-                ownPresencePictureReceived?.complete(Unit)
-                if (previous != token || ownPresenceSourceHint != sourceHint) {
+                val changed = previous != token || ownPresenceSourceHint != sourceHint
+                if (changed) {
                     ownPresencePicture = raw
                     ownPresenceSourceHint = sourceHint
                     ignoredOwnPresencePicture = null
                     downloadedOwnPicture = null
-                    if (isRoamingProfileEnabled()) notifyOwnDisplayPictureChanged()
                 }
+                ownPresencePictureReceived?.complete(Unit)
+                if (changed && isRoamingProfileEnabled()) notifyOwnDisplayPictureChanged()
             }
             return
         }

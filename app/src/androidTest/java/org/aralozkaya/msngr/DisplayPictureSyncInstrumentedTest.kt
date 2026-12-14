@@ -703,16 +703,21 @@ class DisplayPictureSyncInstrumentedTest {
         val jpegBytes = java.io.ByteArrayOutputStream().apply {
             texturedBitmap.compress(Bitmap.CompressFormat.JPEG, 70, this)
         }.toByteArray()
-        val fullResPng = java.io.ByteArrayOutputStream().apply {
-            texturedBitmap.compress(Bitmap.CompressFormat.PNG, 100, this)
-        }.toByteArray()
         texturedBitmap.recycle()
+        val decodedJpeg = requireNotNull(BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size))
+        val fullResPng = java.io.ByteArrayOutputStream().apply {
+            decodedJpeg.compress(Bitmap.CompressFormat.PNG, 100, this)
+        }.toByteArray()
+        decodedJpeg.recycle()
         assertTrue(jpegBytes.size <= DisplayPictureLimits.MAX_BYTES)
         assertTrue(fullResPng.size > DisplayPictureLimits.MAX_BYTES)
 
         val resizedPng = requireNotNull(encodeRoamingDisplayPicturePng(jpegBytes))
         assertEquals(DisplayPictureFormat.PNG, DisplayPictureFormat.detect(resizedPng))
         assertTrue(resizedPng.size <= DisplayPictureLimits.MAX_BYTES)
+        val resizedBitmap = requireNotNull(BitmapFactory.decodeByteArray(resizedPng, 0, resizedPng.size))
+        assertTrue(resizedBitmap.width < width || resizedBitmap.height < height)
+        resizedBitmap.recycle()
         assertFalse(ClearedUserTile.matches(resizedPng))
         assertTrue(matchesUploadedDisplayPicture(jpegBytes, resizedPng))
     }
