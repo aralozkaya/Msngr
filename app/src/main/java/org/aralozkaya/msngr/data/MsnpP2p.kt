@@ -28,6 +28,7 @@ internal class MsnpP2pSession(
     private val publishOriginal: (String, OriginalPhoto) -> Unit = { _, _ -> },
     private val onGameSession: (GameSession) -> Unit = {},
     private val onPhotoObjectProgress: (String, Long, Long) -> Unit = { _, _, _ -> },
+    private val onDisplayPictureDeclined: (MsnDisplayPicture) -> Unit = {},
 ) {
     private val v2 = remoteEndpointId?.takeIf(String::isNotBlank)?.let {
         MsnpP2pV2Session(
@@ -44,6 +45,7 @@ internal class MsnpP2pSession(
             fileDirectory = fileDirectory, onFileTransfer = onFileTransfer, onPhotoShare = onPhotoShare, localPhoto = localPhoto, publishPhoto = publishPhoto, localOriginal = localOriginal, publishOriginal = publishOriginal,
             onGameSession = onGameSession,
             onPhotoObjectProgress = onPhotoObjectProgress,
+            onDisplayPictureDeclined = onDisplayPictureDeclined,
         )
     }
     val destination: String get() = v2?.destination ?: remoteEmail
@@ -282,7 +284,15 @@ internal class MsnpP2pSession(
 
     private suspend fun handleSlp(bytes: ByteArray) {
         val message = SlpMessage.parse(bytes) ?: return
-        MsnpP2pUtil.dispatchSlp(message, photoApplicationLazy, gameApplicationLazy, fileApplicationLazy, pendingCalls, ::handleInvite)
+        MsnpP2pUtil.dispatchSlp(
+            message = message,
+            photos = photoApplicationLazy,
+            games = gameApplicationLazy,
+            files = fileApplicationLazy,
+            pendingCalls = pendingCalls,
+            handleInvite = ::handleInvite,
+            onObjectDeclined = { if (it.objectType == 3) onDisplayPictureDeclined(it) },
+        )
     }
 
     private suspend fun handleInvite(message: SlpMessage) {

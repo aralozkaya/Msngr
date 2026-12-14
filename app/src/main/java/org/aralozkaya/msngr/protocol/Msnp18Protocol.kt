@@ -161,14 +161,19 @@ object Msnp18Protocol {
         transactionId: Int,
         presence: Presence,
         displayPicture: MsnDisplayPicture? = null,
+        omitDisplayPicture: Boolean = false,
     ) = MsnpCommand(
         verb = "CHG",
         transactionId = transactionId,
-        parameters = listOf(
-            presence.msnpCode,
-            CLIENT_IDENTITY,
-            displayPicture?.toEncodedValue() ?: "0",
-        ),
+        parameters = if (omitDisplayPicture && displayPicture == null) {
+            listOf(presence.msnpCode, CLIENT_IDENTITY)
+        } else {
+            listOf(
+                presence.msnpCode,
+                CLIENT_IDENTITY,
+                displayPicture?.toEncodedValue() ?: "0",
+            )
+        },
     )
 
     /** MSNP18 publishes endpoint capabilities separately from the CHG client ID. */

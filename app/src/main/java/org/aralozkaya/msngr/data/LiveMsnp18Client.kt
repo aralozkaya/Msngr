@@ -182,6 +182,8 @@ internal class LiveMsnp18Client(
         MsnpClientConfigService::fetchTextAd,
     private val fetchWhatsNew: suspend (String, String, Int, String) -> List<WhatsNewActivity> =
         MsnpWhatsNewService::fetchContactsRecentActivity,
+    private val savedLocalDisplayPicture: (AccountIdentity) -> org.aralozkaya.msngr.SavedDisplayPicture? = { null },
+    private val signInSiblingPresenceWaitMillis: Long = 0L,
 ) : MsnpClient {
     private val mutableContacts = MutableStateFlow<List<Contact>>(emptyList())
     private val mutableCategories = MutableStateFlow<List<ContactCategory>>(emptyList())
@@ -344,6 +346,8 @@ internal class LiveMsnp18Client(
     private var ownPresencePicturePending = false
     @Volatile private var ownPictureSourceEndpoint: String? = null
     @Volatile private var ownPresenceSourceHint: String? = null
+    @Volatile private var ownAnnouncedEndpoints: List<String> = emptyList()
+    private var ownPresencePictureReceived: CompletableDeferred<Unit>? = null
     @Volatile private var ignoredOwnPresencePicture: String? = null
     @Volatile private var downloadedOwnPicture: ByteArray? = null
     private var ownPictureDownload: CompletableDeferred<ByteArray>? = null
@@ -411,6 +415,7 @@ internal class LiveMsnp18Client(
         currentSessionToken = Any()
         machineGuid = endpointGuid
         accountSessionsReceived = CompletableDeferred()
+        ownPresencePictureReceived = CompletableDeferred()
         mutableSessions.value = listOf(AccountSession(endpointGuid, endpointName(), isCurrent = true,
             presence = request.initialPresence))
         currentPresence = request.initialPresence
@@ -455,17 +460,51 @@ internal class LiveMsnp18Client(
         val addressBook = signInData.addressBook
         val storageProfile = signInData.storage.profile
         val storedDisplayPicture = signInData.storage.picture?.takeUnless(ClearedUserTile::matches)
+        val savedLocal = if (roamingProfile) {
+            runCatching { savedLocalDisplayPicture(accountIdentity) }.getOrNull()
+        } else {
+            null
+        }
+        val storedHash = storedDisplayPicture?.takeIf(ByteArray::isNotEmpty)?.sha256Hex()
+        val localMatchesStorage = savedLocal != null &&
+            savedLocal.initialized &&
+            savedLocal.bytes != null &&
+            savedLocal.bytes.isNotEmpty() &&
+            storedDisplayPicture != null &&
+            storedHash != null &&
+            (
+                savedLocal.bytes.contentEquals(storedDisplayPicture) ||
+                    savedLocal.syncedServerHash == storedHash ||
+                    (
+                        savedLocal.syncedServerHash == null &&
+                            DisplayPictureFormat.detect(savedLocal.bytes) == DisplayPictureFormat.GIF &&
+                            DisplayPictureFormat.detect(storedDisplayPicture) != DisplayPictureFormat.GIF &&
+                            matchesUploadedDisplayPicture(savedLocal.bytes, storedDisplayPicture)
+                        )
+                )
+        val deferInitialStoragePicture = roamingProfile &&
+            storedDisplayPicture != null &&
+            !localMatchesStorage &&
+            signInSiblingPresenceWaitMillis > 0L
         storageProfileResourceId = storageProfile?.profileResourceId
         val initialServerStatus = normalizePersonalStatus(storageProfile?.personalStatus)
         storagePersonalStatus = initialServerStatus
         storagePersonalStatusConfirmed = signInData.storage.available && storageProfile != null
         receivedLivePersonalMessage = false
         currentPersonalMessage = initialServerStatus.orEmpty()
-        localDisplayPicture = storedDisplayPicture
-            ?.takeIf(ByteArray::isNotEmpty)
-            ?.let { bytes ->
-                LocalDisplayPicture(MsnDisplayPicture.create(email, bytes), bytes)
-            }
+        if (localMatchesStorage) {
+            val localBytes = requireNotNull(savedLocal.bytes)
+            localDisplayPicture = LocalDisplayPicture(MsnDisplayPicture.create(email, localBytes), localBytes)
+            lastUploadedPictureMapping = localBytes.sha256Hex() to requireNotNull(storedHash)
+        } else if (deferInitialStoragePicture) {
+            localDisplayPicture = null
+        } else {
+            localDisplayPicture = storedDisplayPicture
+                ?.takeIf(ByteArray::isNotEmpty)
+                ?.let { bytes ->
+                    LocalDisplayPicture(MsnDisplayPicture.create(email, bytes), bytes)
+                }
+        }
         val groupMembers = addressBook.contacts.flatMap(Contact::members)
         val cachedPictures = runCatching {
             contactDisplayPictureCache.load(signedInStorageAccount,
@@ -519,6 +558,7 @@ internal class LiveMsnp18Client(
                 nextTransactionId(),
                 request.initialPresence,
                 localDisplayPicture?.metadata,
+                omitDisplayPicture = deferInitialStoragePicture,
             ),
         )
         lastAdvertisedDisplayPictureHash = localDisplayPicture?.metadata?.sha1d
@@ -563,6 +603,55 @@ internal class LiveMsnp18Client(
         if (token.socialTicket.isNotBlank()) {
             portalRefreshJob = scope.launch { refreshPortal(includeAds = true) }
         }
+        val resolvedSignInPicture = when {
+            localMatchesStorage -> savedLocal.bytes
+            deferInitialStoragePicture -> {
+                withTimeoutOrNull(signInSiblingPresenceWaitMillis) {
+                    accountSessionsReceived?.await()
+                }
+                check(machineGuid == endpointGuid) { "This session was signed out during sign-in." }
+                val hasSavedLocal = savedLocal?.initialized == true
+                val hasSibling = sessions.value.any { !it.isCurrent }
+                if (hasSibling) {
+                    if (ownPresencePicture == null) {
+                        withTimeoutOrNull(400L) {
+                            ownPresencePictureReceived?.await()
+                        }
+                    }
+                    check(machineGuid == endpointGuid) { "This session was signed out during sign-in." }
+                    val sibling = if (hasRemoteOwnPictureAnnouncement()) {
+                        ownDisplayPictureMutex.withLock {
+                            fetchOwnPictureFromEndpoint(storedDisplayPicture)
+                        }
+                    } else {
+                        org.aralozkaya.msngr.IncomingDisplayPicture()
+                    }
+                    if (sibling.fetched) {
+                        if (!hasSavedLocal) {
+                            ownDisplayPictureMutex.withLock {
+                                adoptIncomingDisplayPictureLocked(sibling.bytes)
+                            }
+                        }
+                        sibling.bytes
+                    } else {
+                        if (!hasSavedLocal) {
+                            ownDisplayPictureMutex.withLock {
+                                adoptIncomingDisplayPictureLocked(storedDisplayPicture)
+                            }
+                        }
+                        storedDisplayPicture
+                    }
+                } else {
+                    if (!hasSavedLocal) {
+                        ownDisplayPictureMutex.withLock {
+                            adoptIncomingDisplayPictureLocked(storedDisplayPicture)
+                        }
+                    }
+                    storedDisplayPicture
+                }
+            }
+            else -> storedDisplayPicture
+        }
 
         UserProfileSnapshot(
             username = addressBook.ownerDisplayName
@@ -572,7 +661,7 @@ internal class LiveMsnp18Client(
                 ?: email.substringBefore('@').ifBlank { "You" },
             email = email,
             presence = currentPresence,
-            avatarUri = storedDisplayPicture?.toImageDataUri(),
+            avatarUri = resolvedSignInPicture?.toImageDataUri(),
             statusMessage = if (receivedLivePersonalMessage) currentPersonalMessage else storagePersonalStatus.orEmpty(),
             displayPictureFetched = signInData.storage.available && storageProfile != null && storageProfile.displayPictureStateKnown &&
                 (storageProfile.displayPictureUrl == null || signInData.storage.picture?.isNotEmpty() == true),
@@ -778,47 +867,107 @@ internal class LiveMsnp18Client(
         catch (_: Exception) { fetchOwnPictureFromEndpoint() }
     }
 
+    private fun remoteOwnPictureEndpoints(): List<String> {
+        val activeRemote = sessions.value.filterNot(AccountSession::isCurrent)
+        if (activeRemote.isEmpty()) return emptyList()
+        val activeById = activeRemote.associateBy { it.id.lowercase() }
+        val ordered = linkedSetOf<String>()
+        fun addCandidate(id: String?) {
+            val normalized = id?.let(::normalizeEndpointId)?.takeIf { it != machineGuid } ?: return
+            val session = activeById[normalized.lowercase()] ?: return
+            ordered += session.id
+        }
+        addCandidate(ownPresenceSourceHint)
+        addCandidate(ownPictureSourceEndpoint)
+        ownAnnouncedEndpoints.forEach { endpointId ->
+            val session = activeById[endpointId.lowercase()]
+            if (session != null && session.presence != Presence.Offline) addCandidate(session.id)
+        }
+        activeRemote.filter { it.presence != Presence.Offline }.forEach { addCandidate(it.id) }
+        ownAnnouncedEndpoints.forEach(::addCandidate)
+        activeRemote.forEach { addCandidate(it.id) }
+        return ordered.toList()
+    }
+
     /** Roaming storage and another active endpoint are independent picture sources. */
     private fun hasRemoteOwnPictureAnnouncement(): Boolean {
         val raw = ownPresencePicture ?: return false
-        val source = ownPresenceSourceHint ?: ownPictureSourceEndpoint ?: return false
-        return source != machineGuid && raw != ignoredOwnPresencePicture &&
-            sessions.value.any { it.id == source && !it.isCurrent }
+        if (raw == ignoredOwnPresencePicture || ownPresenceSourceHint == machineGuid) return false
+        if (remoteOwnPictureEndpoints().isEmpty()) return false
+        if (ownPresenceSourceHint == null && ownPictureSourceEndpoint == machineGuid) {
+            if (raw == NO_DISPLAY_PICTURE_OBJECT) return false
+            val picture = MsnDisplayPicture.parse(raw) ?: return false
+            if (picture.sha1d == lastAdvertisedDisplayPictureHash) return false
+        }
+        return true
     }
 
     private suspend fun fetchOwnPictureFromEndpoint(storageBytes: ByteArray? = null): org.aralozkaya.msngr.IncomingDisplayPicture {
+        if (!hasRemoteOwnPictureAnnouncement()) return org.aralozkaya.msngr.IncomingDisplayPicture()
         val raw = ownPresencePicture ?: return org.aralozkaya.msngr.IncomingDisplayPicture()
-        val source = ownPresenceSourceHint ?: ownPictureSourceEndpoint ?: return org.aralozkaya.msngr.IncomingDisplayPicture()
-        if (source == machineGuid || raw == ignoredOwnPresencePicture || sessions.value.none { it.id == source && !it.isCurrent })
-            return org.aralozkaya.msngr.IncomingDisplayPicture()
-        if (raw == "0") return org.aralozkaya.msngr.IncomingDisplayPicture(fetched = true)
+        if (raw == NO_DISPLAY_PICTURE_OBJECT) return org.aralozkaya.msngr.IncomingDisplayPicture(fetched = true)
         val picture = MsnDisplayPicture.parse(raw) ?: return org.aralozkaya.msngr.IncomingDisplayPicture()
-        listOfNotNull(storageBytes, downloadedOwnPicture).firstOrNull(picture::matches)?.let {
+        fun recordMatchingStorageMapping(resolvedBytes: ByteArray) {
+            if (storageBytes != null &&
+                !ClearedUserTile.matches(storageBytes) &&
+                (resolvedBytes.contentEquals(storageBytes) || matchesUploadedDisplayPicture(resolvedBytes, storageBytes))
+            ) {
+                lastUploadedPictureMapping = resolvedBytes.sha256Hex() to storageBytes.sha256Hex()
+            }
+        }
+        listOfNotNull(storageBytes, downloadedOwnPicture, localDisplayPicture?.bytes).firstOrNull(picture::matches)?.let {
+            recordMatchingStorageMapping(it)
             return org.aralozkaya.msngr.IncomingDisplayPicture(it.copyOf(), true)
         }
         picture.downloadUrl?.let { url ->
             fetchDisplayPicture(url, MAX_DISPLAY_PICTURE_BYTES)?.takeIf(picture::matches)?.let {
-                if (ownPresencePicture == raw && (ownPresenceSourceHint ?: ownPictureSourceEndpoint) == source) {
+                if (ownPresencePicture == raw) {
                     downloadedOwnPicture = it.copyOf()
+                    recordMatchingStorageMapping(it)
                     return org.aralozkaya.msngr.IncomingDisplayPicture(it, true)
                 }
             }
         }
         val endpoint = machineGuid
-        val download = CompletableDeferred<ByteArray>()
-        ownPictureDownload = download
-        return try {
-            contactEndpointIds[signedInEmail.lowercase()] = source
-            val bytes = withTimeoutOrNull(NOTIFICATION_TRANSACTION_TIMEOUT_MILLIS) {
-                switchboardFor(signedInEmail).requestDisplayPicture(picture)
-                download.await()
+        val emailKey = signedInEmail.lowercase()
+        val candidates = remoteOwnPictureEndpoints()
+        val perCandidateTimeoutMillis = if (candidates.size > 1) 6_000L else NOTIFICATION_TRANSACTION_TIMEOUT_MILLIS
+        for (source in candidates) {
+            if (endpoint != machineGuid || ownPresencePicture != raw) break
+            val existingSwitchboard = switchboards[emailKey]
+            val existingEndpoint = existingSwitchboard?.let {
+                normalizeEndpointId(it.pictureSession.destination.substringAfter(';', ""))
             }
-            if (bytes != null && endpoint == machineGuid && ownPresencePicture == raw && (ownPresenceSourceHint ?: ownPictureSourceEndpoint) == source)
-                org.aralozkaya.msngr.IncomingDisplayPicture(bytes, true)
-            else org.aralozkaya.msngr.IncomingDisplayPicture()
-        } catch (cancelled: CancellationException) { throw cancelled }
-        catch (_: Exception) { org.aralozkaya.msngr.IncomingDisplayPicture() }
-        finally { if (ownPictureDownload === download) ownPictureDownload = null }
+            if (existingSwitchboard != null && existingEndpoint != source) {
+                closeSwitchboards(emailKey)
+            }
+            val download = CompletableDeferred<ByteArray>()
+            ownPictureDownload = download
+            try {
+                contactEndpointIds[emailKey] = source
+                val bytes = withTimeoutOrNull(perCandidateTimeoutMillis) {
+                    switchboardFor(signedInEmail).requestDisplayPicture(picture)
+                    download.await()
+                }
+                if (bytes != null &&
+                    bytes.isNotEmpty() &&
+                    picture.matches(bytes) &&
+                    endpoint == machineGuid &&
+                    ownPresencePicture == raw
+                ) {
+                    downloadedOwnPicture = bytes.copyOf()
+                    recordMatchingStorageMapping(bytes)
+                    return org.aralozkaya.msngr.IncomingDisplayPicture(bytes, true)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Try next remote endpoint candidate.
+            } finally {
+                if (ownPictureDownload === download) ownPictureDownload = null
+            }
+        }
+        return org.aralozkaya.msngr.IncomingDisplayPicture()
     }
 
     override fun syncedDisplayPictureStorageHash(localBytes: ByteArray?): String? {
@@ -1045,8 +1194,8 @@ internal class LiveMsnp18Client(
         var latestProfile: StorageProfile? = null
         var lastStoredBytes: ByteArray? = null
         var lastStoredHash: String? = null
-        for (attempt in 0 until 3) {
-            if (attempt > 0) delay(300L * attempt)
+        for (attempt in 0 until 4) {
+            if (attempt > 0) delay(300L * (1 shl (attempt - 1)))
             val refreshed = try {
                 refreshStorageProfileIdentifiers()
             } catch (cancelled: CancellationException) {
@@ -3046,14 +3195,24 @@ internal class LiveMsnp18Client(
             if (parsedPresence != null) {
                 applyOwnPresenceFromServer(parsedPresence)
             }
+            val sourceHint = normalizeEndpointId(command.parameters.getOrNull(1).orEmpty().substringAfter(';', ""))
+            if (sourceHint == machineGuid) return
             val hasNetworkId = hasSeparateIlnNetworkId(command)
             val raw = command.parameters.getOrNull(if (hasNetworkId) 5 else 4)
             val picture = MsnDisplayPicture.parse(raw)
             if (raw == "0" || picture?.creator?.normalizedIdentity()?.equals(email, true) == true) {
+                if (sourceHint == null && picture != null && picture.sha1d == lastAdvertisedDisplayPictureHash) {
+                    ownPresencePicture = raw
+                    ownPresenceSourceHint = null
+                    ignoredOwnPresencePicture = raw
+                    ownPresencePicturePending = false
+                    ownPresencePictureReceived?.complete(Unit)
+                    return
+                }
                 ownPresencePicturePending = true
-                val sourceHint = normalizeEndpointId(command.parameters.getOrNull(1).orEmpty().substringAfter(';', ""))
                 val token = picture?.sha1d ?: "0"
                 val previous = ownPresencePicture?.let { MsnDisplayPicture.parse(it)?.sha1d ?: it }
+                ownPresencePictureReceived?.complete(Unit)
                 if (previous != token || ownPresenceSourceHint != sourceHint) {
                     ownPresencePicture = raw
                     ownPresenceSourceHint = sourceHint
@@ -3309,8 +3468,12 @@ internal class LiveMsnp18Client(
                 mutableSessions.value = it
                 accountSessionsReceived?.complete(Unit)
             }
-            val firstEndpoint = ENDPOINT_DATA_ID.find(payload.toString(Charsets.UTF_8))?.groupValues?.getOrNull(1)
-                ?.let(::normalizeEndpointId)
+            val announced = ENDPOINT_DATA_ID.findAll(payload.toString(Charsets.UTF_8))
+                .mapNotNull { it.groupValues.getOrNull(1)?.let(::normalizeEndpointId) }
+                .distinctBy { it.lowercase() }
+                .toList()
+            ownAnnouncedEndpoints = announced
+            val firstEndpoint = announced.firstOrNull()
             if (ownPictureSourceEndpoint != firstEndpoint) {
                 downloadedOwnPicture = null
                 if (ownPictureSourceEndpoint != null && !ownPresencePicturePending && ownPresenceSourceHint == null) ownPresencePicture = null
@@ -3938,6 +4101,12 @@ internal class LiveMsnp18Client(
             }
             return
         }
+        if (event is SwitchboardEvent.DisplayPictureDeclined && event.senderEmail.equals(signedInEmail, true)) {
+            if (MsnDisplayPicture.parse(ownPresencePicture)?.sha1d == event.picture.sha1d) {
+                ownPictureDownload?.complete(byteArrayOf())
+            }
+            return
+        }
         val contactId = when (event) {
             is SwitchboardEvent.FileChanged -> event.senderEmail.lowercase()
             is SwitchboardEvent.PhotosChanged -> event.senderEmail.lowercase()
@@ -4224,6 +4393,7 @@ internal class LiveMsnp18Client(
                     cacheContactDisplayPicture(event.senderEmail, picture, event.bytes)
                 }
             }
+            is SwitchboardEvent.DisplayPictureDeclined -> Unit
             SwitchboardEvent.Closed -> {
                 activeSwitchboards.remove(session)
                 switchboards.remove(contactId, session)
@@ -4579,6 +4749,9 @@ internal class LiveMsnp18Client(
         ownPresencePicturePending = false
         ownPictureSourceEndpoint = null
         ownPresenceSourceHint = null
+        ownAnnouncedEndpoints = emptyList()
+        ownPresencePictureReceived?.cancel()
+        ownPresencePictureReceived = null
         ignoredOwnPresencePicture = null
         downloadedOwnPicture = null
         ownPictureDownload?.cancel()

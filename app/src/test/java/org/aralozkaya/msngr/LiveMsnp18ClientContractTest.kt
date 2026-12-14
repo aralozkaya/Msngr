@@ -50,6 +50,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -1232,6 +1233,217 @@ class LiveMsnp18ClientContractTest {
             assertEquals(1, uploads)
             assertEquals(0, encodeCalls)
             assertNull(client.syncedDisplayPictureStorageHash(newPng))
+        } finally { client.close() }
+    }
+
+    @Test fun signInWithMatchingSavedAnimatedGifAdvertisesOriginalInsteadOfFlattenedStoragePng() = runBlocking {
+        val notification = ContractNotificationTransport(email)
+        val gif = requireNotNull(javaClass.getResourceAsStream("/animated-profile/two-frame.gif")).use { it.readBytes() }
+        val flattenedPng = mockDisplayPictureBytes()
+        val client = LiveMsnp18Client(
+            transport = notification,
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList()) },
+            fetchStorageProfile = { _, _ -> StorageProfile(displayPictureUrl = "https://example.test/static.png") },
+            fetchDisplayPicture = { _, _ -> flattenedPng.copyOf() },
+            matchesUploadedDisplayPicture = { uploaded, stored ->
+                uploaded.contentEquals(gif) && stored.contentEquals(flattenedPng)
+            },
+            savedLocalDisplayPicture = {
+                SavedDisplayPicture(
+                    initialized = true,
+                    bytes = gif,
+                    uri = "file:///local.gif",
+                    syncedServerHash = flattenedPng.sha256Hex(),
+                )
+            },
+            signInSiblingPresenceWaitMillis = 1_500L,
+        )
+        try {
+            val signedIn = client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            assertTrue(signedIn.displayPictureFetched)
+            assertEquals("image/gif", signedIn.avatarUri?.substringAfter("data:")?.substringBefore(';'))
+            val advertised = MsnDisplayPicture.parse(notification.sent.first { it.verb == "CHG" }.parameters[2])
+            assertTrue(requireNotNull(advertised).matches(gif))
+            assertEquals(flattenedPng.sha256Hex(), client.syncedDisplayPictureStorageHash(gif))
+        } finally { client.close() }
+    }
+
+    @Test fun secondarySignInFetchesAnimatedGifFromActiveSiblingInsteadOfBroadcastingStaticPng() = runBlocking {
+        val notification = ContractNotificationTransport(email)
+        val ownGuid = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        val offlinePhoneGuid = "11111111-1111-1111-1111-111111111111"
+        val desktopGuid = "22222222-2222-2222-2222-222222222222"
+        val gif = requireNotNull(javaClass.getResourceAsStream("/animated-profile/two-frame.gif")).use { it.readBytes() }
+        val flattenedPng = mockDisplayPictureBytes()
+        val desktopMetadata = MsnDisplayPicture.create(email, gif)
+        val switchboard = EndpointSwitchboardTransport(
+            signedInEmail = email,
+            ownEndpointId = ownGuid,
+            picturesByEndpoint = mapOf(
+                offlinePhoneGuid to null,
+                desktopGuid to LocalDisplayPicture(desktopMetadata, gif),
+            ),
+        )
+        val client = LiveMsnp18Client(
+            transport = notification,
+            switchboardTransportFactory = { switchboard },
+            endpointId = { ownGuid },
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList()) },
+            fetchStorageProfile = { _, _ -> StorageProfile(displayPictureUrl = "https://example.test/static.png") },
+            fetchDisplayPicture = { _, _ -> flattenedPng.copyOf() },
+            matchesUploadedDisplayPicture = { uploaded, stored ->
+                uploaded.contentEquals(gif) && stored.contentEquals(flattenedPng)
+            },
+            savedLocalDisplayPicture = { SavedDisplayPicture(initialized = false) },
+            signInSiblingPresenceWaitMillis = 1_500L,
+        )
+        try {
+            val login = async { client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow() }
+            withTimeout(1_000) { while (notification.sent.none { it.verb == "CHG" }) yield() }
+            val firstChg = notification.sent.first { it.verb == "CHG" }
+            assertEquals(listOf(Presence.Online.msnpCode, Msnp18Protocol.CLIENT_IDENTITY), firstChg.parameters)
+
+            notification.deliver(
+                MsnpCommand(
+                    verb = "NLN",
+                    parameters = listOf("BSY", "1:$email", "You", Msnp18Protocol.CLIENT_IDENTITY, desktopMetadata.toEncodedValue()),
+                ),
+            )
+            notification.deliver(
+                MsnpCommand(
+                    verb = "UBX",
+                    parameters = listOf("1:$email"),
+                    payload = (
+                        "<Data>" +
+                            "<EndpointData id=\"{$ownGuid}\"/>" +
+                            "<EndpointData id=\"{$offlinePhoneGuid}\"/>" +
+                            "<EndpointData id=\"{$desktopGuid}\"/>" +
+                            "<PrivateEndpointData id=\"{$ownGuid}\"><EpName>Android</EpName><State>NLN</State></PrivateEndpointData>" +
+                            "<PrivateEndpointData id=\"{$offlinePhoneGuid}\"><EpName>Old Phone</EpName><State>HDN</State></PrivateEndpointData>" +
+                            "<PrivateEndpointData id=\"{$desktopGuid}\"><EpName>Desktop</EpName><State>BSY</State></PrivateEndpointData>" +
+                            "</Data>"
+                        ).toByteArray(),
+                ),
+            )
+
+            val signedIn = withTimeout(3_000) { login.await() }
+            assertTrue(signedIn.displayPictureFetched)
+            assertEquals("image/gif", signedIn.avatarUri?.substringAfter("data:")?.substringBefore(';'))
+            assertEquals(flattenedPng.sha256Hex(), client.syncedDisplayPictureStorageHash(gif))
+            val finalChg = notification.sent.last { it.verb == "CHG" }
+            assertTrue(requireNotNull(MsnDisplayPicture.parse(finalChg.parameters.getOrNull(2))).matches(gif))
+            assertTrue(switchboard.requestedEndpoints.contains(desktopGuid))
+            assertFalse(switchboard.requestedEndpoints.contains(offlinePhoneGuid))
+        } finally { client.close() }
+    }
+
+    @Test fun ownChgEchoDoesNotTriggerBogusP2pFetchOrInterruptUploadConfirmation() = runBlocking {
+        val notification = ContractNotificationTransport(email)
+        val gif = requireNotNull(javaClass.getResourceAsStream("/animated-profile/two-frame.gif")).use { it.readBytes() }
+        val flattenedPng = mockDisplayPictureBytes()
+        val ownEvents = CopyOnWriteArrayList<MessengerEvent.OwnDisplayPictureChanged>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        var remoteBytes: ByteArray? = null
+        val client = LiveMsnp18Client(
+            scope = scope,
+            transport = notification,
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList()) },
+            fetchStorageProfile = { _, _ ->
+                StorageProfile(
+                    profileResourceId = "profile",
+                    photoResourceId = "photo",
+                    displayPictureUrl = remoteBytes?.let { "https://example.test/static.png" },
+                )
+            },
+            fetchDisplayPicture = { _, _ -> remoteBytes?.copyOf() },
+            updateStorageDisplayPicture = { _, _, _, _ -> remoteBytes = flattenedPng.copyOf() },
+            matchesUploadedDisplayPicture = { uploaded, stored ->
+                uploaded.contentEquals(gif) && stored.contentEquals(flattenedPng)
+            },
+        )
+        val collector = launch(Dispatchers.Unconfined) {
+            client.events.collect { if (it is MessengerEvent.OwnDisplayPictureChanged) ownEvents += it }
+        }
+        try {
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            val expectedObj = MsnDisplayPicture.create(email, gif).toEncodedValue()
+            val uploadJob = async { client.changeDisplayPicture(gif) }
+            withTimeout(1_000) {
+                while (notification.sent.none { it.verb == "CHG" && it.parameters.getOrNull(2) == expectedObj }) {
+                    yield()
+                }
+            }
+            // Server echoes our own advertised MSNObject without an endpoint GUID.
+            notification.deliver(
+                MsnpCommand(
+                    verb = "NLN",
+                    parameters = listOf("NLN", "1:$email", "You", Msnp18Protocol.CLIENT_IDENTITY, expectedObj),
+                ),
+            )
+            uploadJob.await()
+            assertEquals(flattenedPng.sha256Hex(), client.syncedDisplayPictureStorageHash(gif))
+            assertTrue(ownEvents.isEmpty())
+        } finally {
+            collector.cancel()
+            client.close()
+            scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+        }
+    }
+
+    @Test fun multiEndpointOwnPictureRefreshTargetsActiveDesktopWhenOwnGuidIsFirstInUbx() = runBlocking {
+        val notification = ContractNotificationTransport(email)
+        val ownGuid = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        val hiddenPhoneGuid = "11111111-1111-1111-1111-111111111111"
+        val desktopGuid = "22222222-2222-2222-2222-222222222222"
+        val gif = requireNotNull(javaClass.getResourceAsStream("/animated-profile/two-frame.gif")).use { it.readBytes() }
+        val desktopMetadata = MsnDisplayPicture.create(email, gif)
+        val switchboard = EndpointSwitchboardTransport(
+            signedInEmail = email,
+            ownEndpointId = ownGuid,
+            picturesByEndpoint = mapOf(
+                hiddenPhoneGuid to null,
+                desktopGuid to LocalDisplayPicture(desktopMetadata, gif),
+            ),
+        )
+        val client = LiveMsnp18Client(
+            transport = notification,
+            switchboardTransportFactory = { switchboard },
+            endpointId = { ownGuid },
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList()) },
+            fetchStorageProfile = { _, _ -> throw IOException("storage offline") },
+        )
+        try {
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            notification.deliver(
+                MsnpCommand(
+                    verb = "UBX",
+                    parameters = listOf("1:$email"),
+                    payload = (
+                        "<Data>" +
+                            "<EndpointData id=\"{$ownGuid}\"/>" +
+                            "<EndpointData id=\"{$hiddenPhoneGuid}\"/>" +
+                            "<EndpointData id=\"{$desktopGuid}\"/>" +
+                            "<PrivateEndpointData id=\"{$ownGuid}\"><EpName>Android</EpName><State>NLN</State></PrivateEndpointData>" +
+                            "<PrivateEndpointData id=\"{$hiddenPhoneGuid}\"><EpName>Phone</EpName><State>HDN</State></PrivateEndpointData>" +
+                            "<PrivateEndpointData id=\"{$desktopGuid}\"><EpName>Desktop</EpName><State>NLN</State></PrivateEndpointData>" +
+                            "</Data>"
+                        ).toByteArray(),
+                ),
+            )
+            notification.deliver(
+                MsnpCommand(
+                    verb = "NLN",
+                    parameters = listOf("NLN", "1:$email", "You", Msnp18Protocol.CLIENT_IDENTITY, desktopMetadata.toEncodedValue()),
+                ),
+            )
+            withTimeout(1_000) { client.sessions.first { it.size == 3 } }
+            val fetched = withTimeout(3_000) { client.fetchOwnDisplayPicture() }
+            assertTrue(fetched.fetched)
+            assertArrayEquals(gif, fetched.bytes)
         } finally { client.close() }
     }
 
@@ -3900,5 +4112,75 @@ private class ContractSwitchboardTransport(
     override fun close() {
         incoming.close()
         closed.complete(Unit)
+    }
+}
+
+private class EndpointSwitchboardTransport(
+    private val signedInEmail: String,
+    private val ownEndpointId: String,
+    private val picturesByEndpoint: Map<String, LocalDisplayPicture?>,
+) : MsnpTransport {
+    val requestedEndpoints = CopyOnWriteArrayList<String>()
+    private var incoming = Channel<MsnpCommand>(Channel.UNLIMITED)
+    private val remotePeers = ConcurrentHashMap<String, MsnpP2pSession>()
+
+    override suspend fun connect(host: String, port: Int, timeoutMillis: Int) {
+        incoming = Channel(Channel.UNLIMITED)
+    }
+
+    override suspend fun send(command: MsnpCommand) {
+        when (command.verb) {
+            "USR" -> incoming.trySend(MsnpCommand("USR", command.transactionId, listOf("OK", signedInEmail, "User")))
+            "CAL" -> {
+                val invitee = command.parameters.first()
+                incoming.trySend(MsnpCommand("CAL", command.transactionId, listOf("RINGING", "4242")))
+                incoming.trySend(MsnpCommand("JOI", parameters = listOf(invitee, "NLN", "0:0")))
+            }
+            "MSG" -> {
+                val message = parseSwitchboardMime(requireNotNull(command.payload))
+                if (message is SwitchboardMimeMessage.P2p) {
+                    val destEndpoint = message.destination?.substringAfter(';', "")?.trim('{', '}') ?: return
+                    requestedEndpoints += destEndpoint
+                    val peer = remotePeers.computeIfAbsent(destEndpoint) { ep ->
+                        MsnpP2pSession(
+                            localEmail = signedInEmail,
+                            remoteEmail = signedInEmail,
+                            localEndpointId = ep,
+                            remoteEndpointId = ownEndpointId,
+                            sendPacket = { packet ->
+                                val payload = Msnp18Protocol.p2pPayload(
+                                    destination = "$signedInEmail;{$ownEndpointId}",
+                                    packet = packet,
+                                    source = "$signedInEmail;{$ep}",
+                                )
+                                incoming.trySend(
+                                    MsnpCommand(
+                                        verb = "MSG",
+                                        parameters = listOf(
+                                            "$signedInEmail;{$ep}",
+                                            "User",
+                                            payload.size.toString(),
+                                        ),
+                                        payload = payload,
+                                    ),
+                                )
+                            },
+                            localPicture = { picturesByEndpoint[ep] },
+                            onDisplayPicture = {},
+                        )
+                    }
+                    peer.handle(message.bytes)
+                }
+                if (command.parameters.firstOrNull() == "D") {
+                    incoming.trySend(MsnpCommand("ACK", command.transactionId))
+                }
+            }
+        }
+    }
+
+    override suspend fun receive(): MsnpCommand = incoming.receive()
+    override fun setReadTimeout(timeoutMillis: Int) = Unit
+    override fun close() {
+        incoming.close()
     }
 }

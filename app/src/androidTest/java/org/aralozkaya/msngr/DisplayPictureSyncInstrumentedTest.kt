@@ -800,6 +800,52 @@ class DisplayPictureSyncInstrumentedTest {
         }
     }
 
+    @Test fun adoptingSiblingAnimatedGifPersistsSyncedServerHashAndPreventsStaticConflictAfterDesktopLeaves() = runBlocking {
+        val animatedGif = context.assets.open("display_pictures/animatedusertile1.gif").use { it.readBytes() }
+        val flattenedPng = encodeRoamingDisplayPicturePng(animatedGif)!!
+        client.incoming = IncomingDisplayPicture(animatedGif, true)
+        client.setSyncedMapping(animatedGif, flattenedPng)
+
+        sync.restore(repository, connect(client.incoming))
+        assertEquals(flattenedPng.sha256Hex(), OwnDisplayPictureStore.read(context, account).syncedServerHash)
+        assertArrayEquals(animatedGif, OwnDisplayPictureStore.read(context, account).bytes)
+
+        // Desktop logs out so subsequent refreshes receive the flattened static storage PNG.
+        client.incoming = IncomingDisplayPicture(flattenedPng, true)
+        repeat(2) {
+            sync.refresh(repository)
+            assertNull(sync.state.value.conflict)
+            assertArrayEquals(animatedGif, OwnDisplayPictureStore.read(context, account).bytes)
+        }
+    }
+
+    @Test fun uploadedPictureMatcherHandlesAnimatedGifLogicalCanvasAndLetterboxedSquareTile() {
+        val wide = Bitmap.createBitmap(120, 60, Bitmap.Config.ARGB_8888).apply {
+            val canvas = android.graphics.Canvas(this)
+            canvas.drawColor(android.graphics.Color.rgb(20, 110, 210))
+            val paint = android.graphics.Paint().apply { color = android.graphics.Color.rgb(230, 180, 30) }
+            canvas.drawRect(30f, 10f, 90f, 50f, paint)
+        }
+        val uploadedBytes = java.io.ByteArrayOutputStream().apply {
+            wide.compress(Bitmap.CompressFormat.JPEG, 90, this)
+        }.toByteArray()
+        val letterboxed = Bitmap.createBitmap(96, 96, Bitmap.Config.ARGB_8888).apply {
+            val canvas = android.graphics.Canvas(this)
+            canvas.drawColor(android.graphics.Color.BLACK)
+            canvas.drawBitmap(wide, null, android.graphics.Rect(0, 24, 96, 72), android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG))
+        }
+        wide.recycle()
+        val storedBytes = java.io.ByteArrayOutputStream().apply {
+            letterboxed.compress(Bitmap.CompressFormat.PNG, 100, this)
+        }.toByteArray()
+        letterboxed.recycle()
+        assertTrue(matchesUploadedDisplayPicture(uploadedBytes, storedBytes))
+
+        val animatedGif = context.assets.open("display_pictures/animatedusertile1.gif").use { it.readBytes() }
+        val flattenedPng = encodeRoamingDisplayPicturePng(animatedGif)!!
+        assertTrue(matchesUploadedDisplayPicture(animatedGif, flattenedPng))
+    }
+
     private fun login() = SessionPrefs.completeLogin(context, email, "password", true, ProviderOptions.ESCARGOT,
         ServerOverrides(), useMockServer = true)
 
@@ -839,6 +885,9 @@ class DisplayPictureSyncInstrumentedTest {
                 try { it.release.await() } finally { it.finished.complete(Unit) }
             }
             return incoming
+        }
+        fun setSyncedMapping(local: ByteArray, stored: ByteArray) {
+            lastSyncedServerMapping = local.sha256Hex() to stored.sha256Hex()
         }
         override fun syncedDisplayPictureStorageHash(localBytes: ByteArray?): String? {
             val hash = localBytes?.sha256Hex() ?: return null
