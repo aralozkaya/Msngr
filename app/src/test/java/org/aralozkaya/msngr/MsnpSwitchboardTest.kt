@@ -274,6 +274,85 @@ class MsnpSwitchboardTest {
         }
     }
 
+    @Test fun incomingTextBeforeHandshakeFailureIsStillDelivered() = runBlocking {
+        val events = CopyOnWriteArrayList<SwitchboardEvent>()
+        val transport = ScriptedSwitchboardTransport(signedInEmail, contactEmail)
+        val failing = object : MsnpTransport by transport {
+            override suspend fun send(command: MsnpCommand) {
+                if (command.verb == "ANS") {
+                    transport.deliver(
+                        MsnpCommand("IRO", command.transactionId, listOf("1", "1", contactEmail, "NLN", "0:0")),
+                    )
+                    transport.deliver(message(Msnp18Protocol.textPayload("hello before bye")))
+                    transport.deliver(MsnpCommand("BYE", parameters = listOf(contactEmail)))
+                } else {
+                    transport.send(command)
+                }
+            }
+        }
+        val session = MsnpSwitchboardSession(
+            signedInEmail = signedInEmail,
+            machineGuid = machineGuid,
+            contactEmail = contactEmail,
+            invitation = SwitchboardInvitation("mock.example", 1864, "new-key", "4242", contactEmail),
+            transport = failing,
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+            eventSink = events::add,
+            handshakeTimeoutMillis = 1_000,
+        )
+        try {
+            assertTrue(runCatching { session.connect() }.isFailure)
+            assertTrue(session.isClosed)
+            assertTrue(events.contains(SwitchboardEvent.Text(contactEmail, "hello before bye")))
+        } finally {
+            session.close()
+        }
+    }
+
+    @Test fun ownSessionPreAnswerTextResolvesContactBeforeLaterIro() = runBlocking {
+        val events = CopyOnWriteArrayList<SwitchboardEvent>()
+        val transport = ScriptedSwitchboardTransport(signedInEmail, contactEmail)
+        val ownEchoSender = "$signedInEmail;{11111111-1111-1111-1111-111111111111}"
+        val ordered = object : MsnpTransport by transport {
+            override suspend fun send(command: MsnpCommand) {
+                if (command.verb == "ANS") {
+                    transport.deliver(
+                        MsnpCommand(
+                            "MSG",
+                            parameters = listOf(ownEchoSender, "Me", "0"),
+                            payload = Msnp18Protocol.textPayload("my echo"),
+                        ),
+                    )
+                    transport.deliver(message(Msnp18Protocol.textPayload("first contact")))
+                    transport.deliver(
+                        MsnpCommand("IRO", command.transactionId, listOf("1", "1", "other@example.com", "NLN", "0:0")),
+                    )
+                    transport.deliver(MsnpCommand("ANS", command.transactionId, listOf("OK")))
+                } else {
+                    transport.send(command)
+                }
+            }
+        }
+        val session = MsnpSwitchboardSession(
+            signedInEmail = signedInEmail,
+            machineGuid = machineGuid,
+            contactEmail = "",
+            invitation = SwitchboardInvitation("mock.example", 1864, "own-key", "4242", signedInEmail),
+            transport = ordered,
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+            eventSink = events::add,
+            handshakeTimeoutMillis = 1_000,
+        )
+        try {
+            session.connect()
+            assertEquals(contactEmail, session.contactEmail)
+            assertTrue(events.contains(SwitchboardEvent.Text(signedInEmail, "my echo")))
+            assertTrue(events.contains(SwitchboardEvent.Text(contactEmail, "first contact")))
+        } finally {
+            session.close()
+        }
+    }
+
     @Test
     fun outgoingSessionAuthenticatesInvitesAndSendsAllChatPayloads() = runBlocking {
         val transport = ScriptedSwitchboardTransport(signedInEmail, contactEmail)

@@ -95,7 +95,7 @@ internal class MsnpSwitchboardSession(
     private val routedDestinations = ConcurrentHashMap<MsnpP2pSession, String>()
     private val winkPeers = ConcurrentHashMap<String, MsnpP2pSession>()
     private val pendingOwnMessages = ArrayDeque<MsnpCommand>()
-    private val pendingHandshakeMessages = ArrayDeque<MsnpCommand>()
+    private val pendingHandshakeP2pActions = ArrayDeque<suspend () -> Unit>()
     private val chunkAssembler = SwitchboardChunkAssembler()
     private val pendingMessageAcks = ConcurrentHashMap<Int, CompletableDeferred<Unit>>()
     private val pictureSessionLazy = lazy {
@@ -172,8 +172,8 @@ internal class MsnpSwitchboardSession(
         if (contactEmail.isNotEmpty()) bindSender(pictureSession)
         receiverJob = scope.launch {
             try {
-                while (isActive && !closed.get() && pendingHandshakeMessages.isNotEmpty()) {
-                    handleMessage(pendingHandshakeMessages.removeFirst())
+                while (isActive && !closed.get() && pendingHandshakeP2pActions.isNotEmpty()) {
+                    pendingHandshakeP2pActions.removeFirst().invoke()
                 }
                 while (isActive && !closed.get()) handle(transport.receive())
             } catch (error: Exception) {
@@ -388,14 +388,7 @@ internal class MsnpSwitchboardSession(
                 val departed = command.parameters.firstOrNull()?.normalizedSwitchboardIdentity()
                 if (departed == contactEmail.normalizedSwitchboardIdentity()) close()
             }
-            "MSG" -> if (!senderReady) {
-                if (pendingHandshakeMessages.size >= MAX_PENDING_HANDSHAKE_MESSAGES) {
-                    throw SwitchboardException("Too many switchboard messages arrived before sign-in completed.")
-                }
-                pendingHandshakeMessages.addLast(command)
-            } else {
-                handleMessage(command)
-            }
+            "MSG" -> handleMessage(command)
             else -> if (command.verb.firstOrNull()?.isDigit() == true) {
                 command.transactionId?.let { transactionId ->
                     pendingMessageAcks.remove(transactionId)?.completeExceptionally(
@@ -438,16 +431,23 @@ internal class MsnpSwitchboardSession(
             is SwitchboardMimeMessage.VoiceClipOffer -> {
                 if (!message.metadata.creator.equals(sender, true)) return
                 eventSink(SwitchboardEvent.VoiceClipOffered(sender, message.metadata))
-                if (!closed.get()) p2pPeer(sender, normalizeEndpointId(rawSender.substringAfter(';', "")))
-                    ?.requestVoiceClip(message.metadata)
+                val sourceEndpoint = normalizeEndpointId(rawSender.substringAfter(';', ""))
+                runWhenSenderReady {
+                    if (!closed.get()) p2pPeer(sender, sourceEndpoint)?.requestVoiceClip(message.metadata)
+                }
             }
             is SwitchboardMimeMessage.WinkOffer -> {
                 if (!message.metadata.creator.equals(sender, true) || !acceptWink()) return
                 eventSink(SwitchboardEvent.WinkOffered(sender, message.metadata))
                 val cached = cachedWink(message.metadata)
                 if (cached != null) eventSink(SwitchboardEvent.WinkReceived(sender, message.metadata, cached))
-                else if (!closed.get()) p2pPeer(sender, normalizeEndpointId(rawSender.substringAfter(';', "")))
-                    ?.also { winkPeers[sender] = it }?.requestDisplayPicture(message.metadata)
+                else {
+                    val sourceEndpoint = normalizeEndpointId(rawSender.substringAfter(';', ""))
+                    runWhenSenderReady {
+                        if (!closed.get()) p2pPeer(sender, sourceEndpoint)
+                            ?.also { winkPeers[sender] = it }?.requestDisplayPicture(message.metadata)
+                    }
+                }
             }
             SwitchboardMimeMessage.Typing -> if (!mine) eventSink(SwitchboardEvent.Typing(sender))
             SwitchboardMimeMessage.Nudge -> eventSink(SwitchboardEvent.Nudge(sender))
@@ -462,14 +462,27 @@ internal class MsnpSwitchboardSession(
                     if (mine && sourceEndpoint == normalizeEndpointId(machineGuid)) return
                     if (!mine && sourceEndpoint != null) recordContactEndpoint("$sender;{$sourceEndpoint}")
                     val (sessionIdHint, callIdHint) = p2pRoutingHint(message.bytes)
-                    val peer = existingRoutingPeer(sender, sourceEndpoint, sessionIdHint, callIdHint)
-                        ?: p2pPeer(sender, sourceEndpoint)
-                        ?: return
-                    peer.handle(message.bytes)
+                    runWhenSenderReady {
+                        val peer = existingRoutingPeer(sender, sourceEndpoint, sessionIdHint, callIdHint)
+                            ?: p2pPeer(sender, sourceEndpoint)
+                            ?: return@runWhenSenderReady
+                        peer.handle(message.bytes)
+                    }
                 }
             }
             SwitchboardMimeMessage.Unsupported -> Unit
         }
+    }
+
+    private suspend fun runWhenSenderReady(action: suspend () -> Unit) {
+        if (senderReady) {
+            action()
+            return
+        }
+        if (pendingHandshakeP2pActions.size >= MAX_PENDING_HANDSHAKE_P2P_ACTIONS) {
+            throw SwitchboardException("Too many P2P packets arrived before sign-in completed.")
+        }
+        pendingHandshakeP2pActions.addLast(action)
     }
 
     private fun p2pPeer(sender: String, sourceEndpoint: String?): MsnpP2pSession? {
@@ -614,7 +627,7 @@ internal class MsnpSwitchboardSession(
         const val DEFAULT_HANDSHAKE_TIMEOUT_MILLIS = 20_000L
         const val P2P_MESSAGE_ACK_TIMEOUT_MILLIS = 20_000L
         const val MAX_PENDING_OWN_MESSAGES = 64
-        const val MAX_PENDING_HANDSHAKE_MESSAGES = 256
+        const val MAX_PENDING_HANDSHAKE_P2P_ACTIONS = 256
     }
 }
 
