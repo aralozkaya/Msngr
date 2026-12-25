@@ -1,10 +1,14 @@
 package org.aralozkaya.msngr.data
 
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.withContext
 import org.aralozkaya.msngr.protocol.MsnDisplayPicture
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 
 /** Minimal MSNSLP/P2Pv1 user-tile transport used by MSNP switchboards. */
 internal class MsnpP2pSession(
@@ -36,7 +40,7 @@ internal class MsnpP2pSession(
             localEndpointId = localEndpointId,
             remoteEmail = remoteEmail,
             remoteEndpointId = it,
-            sendPacket = { packet -> sendPacket(packet) },
+            sendPacket = { packet -> dispatchPacket(packet) },
             localPicture = localPicture,
             onDisplayPicture = onDisplayPicture,
             localVoiceClip = localVoiceClip,
@@ -52,6 +56,21 @@ internal class MsnpP2pSession(
 
     fun bindPacketSender(sender: suspend (ByteArray) -> Unit) {
         sendPacket = sender
+    }
+
+    private class PacketSenderOverride(
+        val session: MsnpP2pSession,
+        val sender: suspend (ByteArray) -> Unit,
+    ) : AbstractCoroutineContextElement(Key) {
+        companion object Key : CoroutineContext.Key<PacketSenderOverride>
+    }
+
+    internal suspend fun <T> withPacketSender(sender: suspend (ByteArray) -> Unit, block: suspend () -> T): T =
+        withContext(PacketSenderOverride(this, sender)) { block() }
+
+    private suspend fun dispatchPacket(packet: ByteArray) {
+        val override = currentCoroutineContext()[PacketSenderOverride]?.takeIf { it.session === this }
+        (override?.sender ?: sendPacket)(packet)
     }
     private val ids = AtomicInteger(1_000)
     private val incoming = ConcurrentHashMap<Pair<Int, Int>, IncomingP2pMessage>()
@@ -230,7 +249,7 @@ internal class MsnpP2pSession(
             fileApplicationLazy.isInitialized() && files.owns(packet.sessionId)
         if (packet.operationCode and 2 != 0 && !ownedFileData) {
             val sync = packet.messageSize > 0 && packet.operationCode and 1 != 0
-            sendPacket(
+            dispatchPacket(
                 P2pV2Packet(
                     operationCode = if (sync) 3 else 0,
                     identifier = nextId().toLong() and 0xffff_ffffL,
@@ -250,7 +269,7 @@ internal class MsnpP2pSession(
             val actualOffset = if (packet.tfCombination and 1 != 0) 0L else offset
             files.receive(packet.sessionId, actualOffset, offset + packet.body.size + packet.dataRemaining, packet.body)
             if (packet.operationCode and 2 != 0) {
-                sendPacket(
+                dispatchPacket(
                     P2pV2Packet(
                         operationCode = 0,
                         identifier = nextId().toLong() and 0xffff_ffffL,
@@ -392,7 +411,7 @@ internal class MsnpP2pSession(
                 val packet = P2pPacket(P2pHeader(session.toInt(), id, offset, size, count,
                     0x01000030, acknowledgement, 0, 0), buffer.copyOf(count), files.applicationId(session))
                 offset += count; progress(offset)
-                sendPacket(packet.encode())
+                dispatchPacket(packet.encode())
             }
         }
     }
@@ -445,7 +464,7 @@ internal class MsnpP2pSession(
         val id = nextId()
         val acknowledgementId = nextId()
         if (body.isEmpty()) {
-            sendPacket(
+            dispatchPacket(
                 P2pPacket(
                     P2pHeader(sessionId, id, 0, 0, 0, flags, acknowledgementId, 0, 0),
                     byteArrayOf(),
@@ -458,7 +477,7 @@ internal class MsnpP2pSession(
         while (offset < body.size) {
             val length = minOf(MAX_CHUNK_BYTES, body.size - offset)
             val chunk = body.copyOfRange(offset, offset + length)
-            sendPacket(
+            dispatchPacket(
                 P2pPacket(
                     header = P2pHeader(
                         sessionId = sessionId,
@@ -481,7 +500,7 @@ internal class MsnpP2pSession(
     }
 
     private suspend fun sendAcknowledgement(header: P2pHeader) {
-        sendPacket(
+        dispatchPacket(
             P2pPacket(
                 header = P2pHeader(
                     sessionId = header.sessionId,
