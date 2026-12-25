@@ -1367,11 +1367,12 @@ internal class LiveMsnp18Client(
     }
 
     private suspend fun sendCurrentPersonalMessage() {
-        val connection = notificationConnection
+        var connection: NotificationConnection? = null
         try {
             sendMutex.withLock {
                 if (signedInEmail.isEmpty()) return@withLock
                 val activeMedia = synchronized(mediaStateLock) { currentMedia }
+                connection = notificationConnection
                 transport.send(
                     Msnp18Protocol.personalMessage(
                         transactionId = nextTransactionId(),
@@ -1382,7 +1383,7 @@ internal class LiveMsnp18Client(
                 )
             }
         } catch (error: Exception) {
-            reportConnectionLoss(connection, error)
+            connection?.let { reportConnectionLoss(it, error) }
             throw error
         }
     }
@@ -1391,13 +1392,14 @@ internal class LiveMsnp18Client(
         media: CurrentMedia?,
         expectedEpoch: Long,
     ): Boolean {
-        val connection = notificationConnection
+        var connection: NotificationConnection? = null
         try {
             return sendMutex.withLock {
                 val shouldSend = synchronized(mediaStateLock) {
                     signedInEmail.isNotEmpty() && mediaStateVersion == expectedEpoch
                 }
                 if (!shouldSend) return@withLock false
+                connection = notificationConnection
                 transport.send(
                     Msnp18Protocol.personalMessage(
                         transactionId = nextTransactionId(),
@@ -1415,7 +1417,7 @@ internal class LiveMsnp18Client(
                 true
             }
         } catch (error: Exception) {
-            reportConnectionLoss(connection, error)
+            connection?.let { reportConnectionLoss(it, error) }
             throw error
         }
     }
@@ -4688,11 +4690,19 @@ internal class LiveMsnp18Client(
         }
     }
 
-    private suspend fun send(command: MsnpCommand, connection: NotificationConnection = notificationConnection) {
+    private suspend fun send(command: MsnpCommand, expectedConnection: NotificationConnection? = null) {
+        var activeConnection: NotificationConnection? = null
         try {
-            sendMutex.withLock { transport.send(command) }
+            sendMutex.withLock {
+                val current = notificationConnection
+                if (expectedConnection != null && current !== expectedConnection) {
+                    throw IllegalStateException("The notification server disconnected.")
+                }
+                activeConnection = current
+                transport.send(command)
+            }
         } catch (error: Exception) {
-            reportConnectionLoss(connection, error)
+            activeConnection?.let { reportConnectionLoss(it, error) }
             throw error
         }
     }

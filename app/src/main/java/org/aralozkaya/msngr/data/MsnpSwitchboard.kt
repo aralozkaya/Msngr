@@ -95,6 +95,7 @@ internal class MsnpSwitchboardSession(
     private val routedDestinations = ConcurrentHashMap<MsnpP2pSession, String>()
     private val winkPeers = ConcurrentHashMap<String, MsnpP2pSession>()
     private val pendingOwnMessages = ArrayDeque<MsnpCommand>()
+    private val pendingHandshakeMessages = ArrayDeque<MsnpCommand>()
     private val chunkAssembler = SwitchboardChunkAssembler()
     private val pendingMessageAcks = ConcurrentHashMap<Int, CompletableDeferred<Unit>>()
     private val pictureSessionLazy = lazy {
@@ -133,13 +134,14 @@ internal class MsnpSwitchboardSession(
 
     // A replacement must not steal a live transfer while waiting for ANS.
     private fun bindSender(peer: MsnpP2pSession, destination: String = peer.destination) {
-        if (p2pSenderJob != null && !closed.get()) {
+        if (senderReady && !closed.get()) {
             peer.bindPacketSender { queueP2pPacket(destination, it) }
         }
     }
 
     private var receiverJob: Job? = null
     private var p2pSenderJob: Job? = null
+    @Volatile private var senderReady = false
 
     suspend fun connect() {
         check(!closed.get()) { "The switchboard is closed." }
@@ -166,9 +168,13 @@ internal class MsnpSwitchboardSession(
                 close()
             }
         }
+        senderReady = true
         if (contactEmail.isNotEmpty()) bindSender(pictureSession)
         receiverJob = scope.launch {
             try {
+                while (isActive && !closed.get() && pendingHandshakeMessages.isNotEmpty()) {
+                    handleMessage(pendingHandshakeMessages.removeFirst())
+                }
                 while (isActive && !closed.get()) handle(transport.receive())
             } catch (error: Exception) {
                 runCatching { if (org.aralozkaya.msngr.BuildConfig.DEBUG) android.util.Log.i("MsnpP2p", "Switchboard receive ended: ${error.javaClass.simpleName}") }
@@ -382,7 +388,14 @@ internal class MsnpSwitchboardSession(
                 val departed = command.parameters.firstOrNull()?.normalizedSwitchboardIdentity()
                 if (departed == contactEmail.normalizedSwitchboardIdentity()) close()
             }
-            "MSG" -> handleMessage(command)
+            "MSG" -> if (!senderReady) {
+                if (pendingHandshakeMessages.size >= MAX_PENDING_HANDSHAKE_MESSAGES) {
+                    throw SwitchboardException("Too many switchboard messages arrived before sign-in completed.")
+                }
+                pendingHandshakeMessages.addLast(command)
+            } else {
+                handleMessage(command)
+            }
             else -> if (command.verb.firstOrNull()?.isDigit() == true) {
                 command.transactionId?.let { transactionId ->
                     pendingMessageAcks.remove(transactionId)?.completeExceptionally(
@@ -550,7 +563,7 @@ internal class MsnpSwitchboardSession(
             identity != signedInEmail.normalizedSwitchboardIdentity()
         ) {
             contactEmail = identity
-            if (p2pSenderJob != null) bindSender(pictureSession)
+            if (senderReady) bindSender(pictureSession)
             eventSink(SwitchboardEvent.ContactResolved)
             while (pendingOwnMessages.isNotEmpty()) handleMessage(pendingOwnMessages.removeFirst())
         }
@@ -601,6 +614,7 @@ internal class MsnpSwitchboardSession(
         const val DEFAULT_HANDSHAKE_TIMEOUT_MILLIS = 20_000L
         const val P2P_MESSAGE_ACK_TIMEOUT_MILLIS = 20_000L
         const val MAX_PENDING_OWN_MESSAGES = 64
+        const val MAX_PENDING_HANDSHAKE_MESSAGES = 256
     }
 }
 

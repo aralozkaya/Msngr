@@ -22,6 +22,7 @@ import org.aralozkaya.msngr.protocol.MsnpCommand
 import org.aralozkaya.msngr.protocol.MsnpTransport
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.CopyOnWriteArrayList
@@ -189,6 +190,88 @@ class MsnpSwitchboardTest {
             withTimeout(2_000) { while (transport.sent.none { it.verb == "MSG" }) kotlinx.coroutines.yield() }
             assertEquals(previous, oldPackets)
         } finally { release.complete(Unit); replacement.close() }
+    }
+
+    @Test fun incomingReplacementHandlesPreAnswerP2pPacketAfterOldBoardCloses() = runBlocking {
+        val bytes = mockDisplayPictureBytes()
+        val picture = MsnDisplayPicture.create(signedInEmail, bytes)
+        val received = CompletableDeferred<ByteArray>()
+        val oldTransport = ScriptedSwitchboardTransport(signedInEmail, contactEmail)
+        val oldBoard = MsnpSwitchboardSession(
+            signedInEmail = signedInEmail,
+            machineGuid = machineGuid,
+            contactEmail = contactEmail,
+            invitation = SwitchboardInvitation("mock.example", 1864, "old-key"),
+            transport = oldTransport,
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+            eventSink = {},
+            localPicture = { LocalDisplayPicture(picture, bytes) },
+            handshakeTimeoutMillis = 1_000,
+        )
+        oldBoard.connect()
+        val peer = oldBoard.pictureSession
+        oldBoard.close()
+
+        val initialPackets = mutableListOf<ByteArray>()
+        var forwardToReplacement = false
+        lateinit var remotePeer: MsnpP2pSession
+        val transport = ScriptedSwitchboardTransport(
+            signedInEmail = signedInEmail,
+            contactEmail = contactEmail,
+            p2pSink = { packet -> remotePeer.handle(packet) },
+        )
+        remotePeer = MsnpP2pSession(
+            localEmail = contactEmail,
+            remoteEmail = signedInEmail,
+            sendPacket = { packet ->
+                if (forwardToReplacement) {
+                    transport.deliver(message(Msnp18Protocol.p2pPayload(signedInEmail, packet)))
+                } else {
+                    initialPackets += packet
+                }
+            },
+            localPicture = { null },
+            onDisplayPicture = { received.complete(it) },
+        )
+        remotePeer.requestDisplayPicture(picture)
+        assertTrue(initialPackets.isNotEmpty())
+        forwardToReplacement = true
+
+        val waiting = object : MsnpTransport by transport {
+            override suspend fun send(command: MsnpCommand) {
+                if (command.verb == "ANS") {
+                    transport.deliver(
+                        MsnpCommand("IRO", command.transactionId, listOf("1", "1", contactEmail, "NLN", "0:0")),
+                    )
+                    initialPackets.forEach { packet ->
+                        transport.deliver(message(Msnp18Protocol.p2pPayload(signedInEmail, packet)))
+                    }
+                    transport.deliver(MsnpCommand("ANS", command.transactionId, listOf("OK")))
+                } else {
+                    transport.send(command)
+                }
+            }
+        }
+        val replacement = MsnpSwitchboardSession(
+            signedInEmail = signedInEmail,
+            machineGuid = machineGuid,
+            contactEmail = contactEmail,
+            invitation = SwitchboardInvitation("mock.example", 1864, "new-key", "4242", contactEmail),
+            transport = waiting,
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+            eventSink = {},
+            localPicture = { LocalDisplayPicture(picture, bytes) },
+            sharedPictureSession = peer,
+            handshakeTimeoutMillis = 1_000,
+        )
+        try {
+            replacement.connect()
+            assertFalse(replacement.isClosed)
+            assertArrayEquals(bytes, withTimeout(2_000) { received.await() })
+            assertTrue(transport.sent.any { it.verb == "MSG" })
+        } finally {
+            replacement.close()
+        }
     }
 
     @Test

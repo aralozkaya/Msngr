@@ -558,6 +558,63 @@ class LiveMsnp18ClientContractTest {
         } finally { resume.countDown(); collector.cancel(); client.close() }
     }
 
+    @Test fun staleNotificationRequestQueuedAcrossReconnectDoesNotWriteToNewConnection() = runBlocking {
+        val notification = ContractNotificationTransport(email)
+        var holdNextChg = false
+        val chgStarted = CompletableDeferred<Unit>()
+        val chgGate = CompletableDeferred<Unit>()
+        val gatedTransport = object : MsnpTransport by notification {
+            override suspend fun send(command: MsnpCommand) {
+                if (holdNextChg && command.verb == "CHG") {
+                    holdNextChg = false
+                    chgStarted.complete(Unit)
+                    chgGate.await()
+                }
+                notification.send(command)
+            }
+        }
+        val switchboard = ContractSwitchboardTransport(email, contact.email)
+        val client = LiveMsnp18Client(
+            transport = gatedTransport,
+            switchboardTransportFactory = { switchboard },
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(listOf(contact.copy(
+                presence = Presence.Online,
+                clientCapabilities = Msnp18Protocol.CLIENT_ID,
+                extendedCapabilities = Msnp18Protocol.EXTENDED_CAPABILITIES.toLong(),
+            ))) },
+            fetchStorageProfile = { _, _ -> StorageProfile() },
+        )
+        val events = CopyOnWriteArrayList<MessengerEvent>()
+        val collector = launch(start = CoroutineStart.UNDISPATCHED) { client.events.collect { events += it } }
+        val request = SignInRequest(email, password, serverConfig)
+        try {
+            client.signIn(request).getOrThrow()
+            holdNextChg = true
+            val presenceChange = async(start = CoroutineStart.UNDISPATCHED) { client.changePresence(Presence.Away) }
+            withTimeout(2_000) { chgStarted.await() }
+            val staleSend = async(start = CoroutineStart.UNDISPATCHED) {
+                client.sendMessageWithResult(contact.id, "stale")
+            }
+            val reconnect = async(start = CoroutineStart.UNDISPATCHED) { client.signIn(request) }
+            yield()
+            chgGate.complete(Unit)
+            presenceChange.await()
+            assertTrue(staleSend.await().isFailure)
+            assertTrue(notification.sent.none { it.verb == "XFR" })
+            reconnect.await().getOrThrow()
+            assertTrue(events.none { it is MessengerEvent.ConnectionLost })
+            notification.failNextChg()
+            runCatching { client.changePresence(Presence.Busy) }
+            yield()
+            assertTrue(events.any { it is MessengerEvent.ConnectionLost })
+        } finally {
+            chgGate.complete(Unit)
+            collector.cancel()
+            client.close()
+        }
+    }
+
     @Test fun notificationLossInterruptsQueuedChatHandshakeBeforeReconnect() = runBlocking {
         val notification = ContractNotificationTransport(email)
         val stalled = ContractSwitchboardTransport(email, contact.email).apply { stallJoining = true }
