@@ -144,7 +144,13 @@ internal class MsnpSwitchboardSession(
     private var p2pSenderJob: Job? = null
 
     suspend fun connect() {
+        check(!closed.get()) { "The switchboard is closed." }
         transport.connect(invitation.host, invitation.port)
+        if (closed.get()) {
+            // A concurrent close may have run before connect published the socket.
+            transport.close()
+            throw SwitchboardException("The switchboard is closed.")
+        }
         // The socket inherits the shorter TCP connect timeout. Allow the full
         // handshake window for a participant to join before starting the reader.
         transport.setReadTimeout(handshakeTimeoutMillis.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt())

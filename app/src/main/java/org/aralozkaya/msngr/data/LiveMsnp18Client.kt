@@ -219,6 +219,7 @@ internal class LiveMsnp18Client(
         ConcurrentHashMap<Int, CompletableDeferred<MsnpCommand>>()
     private val switchboards = ConcurrentHashMap<String, MsnpSwitchboardSession>()
     private val activeSwitchboards = ConcurrentHashMap.newKeySet<MsnpSwitchboardSession>()
+    private val pendingSwitchboards = ConcurrentHashMap.newKeySet<MsnpSwitchboardSession>()
     private val pictureSessions = ConcurrentHashMap<String, MsnpP2pSession>()
     private val applicationP2pPeers = ConcurrentHashMap<String, MsnpP2pSession>()
     private data class SharedPhotoObject(val recipients: Set<String>, val data: LocalDisplayPicture, val created: Long = System.nanoTime())
@@ -4018,14 +4019,18 @@ internal class LiveMsnp18Client(
             )
             pictureSessions[id] = session.pictureSession
             activeSwitchboards.add(session)
+            pendingSwitchboards.add(session)
             try {
+                check(!connectionLossReported.get()) { "The notification server disconnected." }
                 session.connect()
+                check(pendingSwitchboards.remove(session) && !session.isClosed) { "The switchboard is closed." }
                 pictureTrace(
                     "SWITCHBOARD ready elapsed=${monotonicMillis() - startedAt}ms",
                 )
                 switchboards[id] = session
                 session
             } catch (error: Exception) {
+                pendingSwitchboards.remove(session)
                 session.close()
                 throw error
             }
@@ -4092,6 +4097,9 @@ internal class LiveMsnp18Client(
         check(pendingNotificationTransactions.putIfAbsent(transactionId, deferred) == null)
         var timedOutLocally = false
         try {
+            if (command.verb == "XFR") {
+                check(!connectionLossReported.get()) { "The notification server disconnected." }
+            }
             send(command)
             return withTimeoutOrNull(NOTIFICATION_TRANSACTION_TIMEOUT_MILLIS) { deferred.await() }
                 ?: run {
@@ -4714,6 +4722,11 @@ internal class LiveMsnp18Client(
         }
         if (!force && !error.isTransportFailure()) return
         if (!connectionLossReported.compareAndSet(false, true)) return
+        // Queued sends hold the repository's account lock. Unblock their socket
+        // reads before reconnect needs that lock, without closing established chats.
+        pendingSwitchboards.forEach { session ->
+            if (pendingSwitchboards.remove(session)) session.close()
+        }
         mutableEvents.tryEmit(MessengerEvent.ConnectionLost(error.message))
     }
 

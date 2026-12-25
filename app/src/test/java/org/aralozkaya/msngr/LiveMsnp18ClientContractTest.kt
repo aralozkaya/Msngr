@@ -518,6 +518,27 @@ class LiveMsnp18ClientContractTest {
         } finally { collector.cancel(); client.close() }
     }
 
+    @Test fun notificationLossInterruptsQueuedChatHandshakeBeforeReconnect() = runBlocking {
+        val notification = ContractNotificationTransport(email)
+        val stalled = ContractSwitchboardTransport(email, contact.email).apply { stallJoining = true }
+        val repository = MessengerRepository(syncClient(notification, stalled))
+        try {
+            repository.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            repository.sendMessage(contact.id, "waiting for join")
+            withTimeout(2_000) {
+                while (stalled.sent.none { it.verb == "CAL" && it.parameters.first() == contact.email }) yield()
+            }
+            notification.disconnect(IOException("Broken pipe"))
+            withTimeout(5_000) {
+                stalled.closed.await()
+                while (notification.sent.count { it.verb == "VER" } < 2) yield()
+                repository.connectionIssue.first { it == null }
+            }
+            assertTrue(stalled.sent.none { it.verb == "MSG" })
+            assertTrue(notification.sent.none { it.verb == "UUM" })
+        } finally { repository.retire() }
+    }
+
     @Test fun failedSwitchboardSetupMarksTheReplyAsSafeToRetry() = runBlocking {
         val notification = ContractNotificationTransport(email)
         val switchboard = ContractSwitchboardTransport(email, contact.email).apply { rejectInvitations = true }
@@ -4546,6 +4567,7 @@ private class ContractSwitchboardTransport(
     var rejectText: Boolean = false
     var rejectInvitations: Boolean = false
     var timeoutJoining: Boolean = false
+    var stallJoining: Boolean = false
     private var remotePeer: MsnpP2pSession? = null
     private val receivedPictures = Channel<ByteArray>(Channel.UNLIMITED)
 
@@ -4572,6 +4594,7 @@ private class ContractSwitchboardTransport(
                 if (rejectInvitations) throw IOException("Switchboard invitation failed")
                 val invitee = command.parameters.first()
                 deliver(MsnpCommand("CAL", command.transactionId, listOf("RINGING", "4242")))
+                if (stallJoining && invitee == contactEmail) return
                 if (timeoutJoining && invitee == contactEmail) {
                     incoming.close(java.net.SocketTimeoutException("Read timed out"))
                     return
