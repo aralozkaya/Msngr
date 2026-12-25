@@ -9,6 +9,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.aralozkaya.msngr.MessengerPlusTextCodec
 import org.aralozkaya.msngr.NativeTextStyle
 import org.aralozkaya.msngr.protocol.InkDrawing
@@ -19,6 +20,7 @@ import org.aralozkaya.msngr.protocol.Msnp18Protocol
 import org.aralozkaya.msngr.protocol.MsnpCommand
 import org.aralozkaya.msngr.protocol.MsnpTransport
 import org.aralozkaya.msngr.trimMessengerPlusWhitespace
+import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -143,6 +145,9 @@ internal class MsnpSwitchboardSession(
 
     suspend fun connect() {
         transport.connect(invitation.host, invitation.port)
+        // The socket inherits the shorter TCP connect timeout. Allow the full
+        // handshake window for a participant to join before starting the reader.
+        transport.setReadTimeout(handshakeTimeoutMillis.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt())
         if (invitation.sessionId == null) connectOutgoing() else connectIncoming()
         check(!closed.get()) { "The switchboard is closed." }
         transport.setReadTimeout(0)
@@ -326,22 +331,32 @@ internal class MsnpSwitchboardSession(
         )
     }
 
+    private suspend fun <T : Any> handshakeStep(timeoutMessage: String, block: suspend () -> T): T {
+        val response = try {
+            withTimeoutOrNull(handshakeTimeoutMillis) { block() }
+        } catch (error: SocketTimeoutException) {
+            throw SwitchboardException(timeoutMessage).apply { initCause(error) }
+        }
+        return response ?: throw SwitchboardException(timeoutMessage)
+    }
+
     private suspend fun await(transactionId: Int, expectedVerb: String): MsnpCommand =
-        withTimeout(handshakeTimeoutMillis) {
+        handshakeStep(if (expectedVerb == "CAL") "The chat server did not answer the invitation in time."
+            else "The chat server did not answer the sign-in request in time.") {
             while (true) {
                 val command = transport.receive()
                 if (command.transactionId == transactionId) {
                     if (command.verb.firstOrNull()?.isDigit() == true) {
                         throw SwitchboardException("The switchboard returned MSNP error ${command.verb}.", command.verb.toIntOrNull())
                     }
-                    if (command.verb == expectedVerb) return@withTimeout command
+                    if (command.verb == expectedVerb) return@handshakeStep command
                 }
                 handle(command)
             }
             error("Unreachable")
         }
 
-    private suspend fun awaitParticipant(email: String) = withTimeout(handshakeTimeoutMillis) {
+    private suspend fun awaitParticipant(email: String) = handshakeStep("The contact did not join the chat in time. Try again later.") {
         val normalized = email.normalizedSwitchboardIdentity()
         while (normalized !in participants) handle(transport.receive())
     }

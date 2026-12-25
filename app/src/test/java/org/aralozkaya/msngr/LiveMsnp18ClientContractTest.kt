@@ -442,9 +442,10 @@ class LiveMsnp18ClientContractTest {
 
     private fun syncClient(notification: ContractNotificationTransport, switchboard: ContractSwitchboardTransport,
         blocked: Boolean = false, nudgeLimiter: NudgeRateLimiter = NudgeRateLimiter(),
-        winkStore: org.aralozkaya.msngr.data.WinkStore? = null) = LiveMsnp18Client(
+        winkStore: org.aralozkaya.msngr.data.WinkStore? = null,
+        switchboardFactory: () -> MsnpTransport = { switchboard }) = LiveMsnp18Client(
         transport = notification,
-        switchboardTransportFactory = { switchboard },
+        switchboardTransportFactory = switchboardFactory,
         authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
         fetchAddressBook = { _, _, _ -> AddressBookSnapshot(listOf(contact.copy(
             presence = Presence.Online,
@@ -490,6 +491,31 @@ class LiveMsnp18ClientContractTest {
             assertEquals(listOf(received), client.messages.value.getValue(contact.id))
             assertEquals(requestsBefore, winkRequests())
         } finally { client.close(); directory.deleteRecursively() }
+    }
+
+    @Test fun retryAfterJoinTimeoutKeepsNotificationSessionAndUsesFreshSwitchboard() = runBlocking {
+        val notification = ContractNotificationTransport(email)
+        val stalled = ContractSwitchboardTransport(email, contact.email).apply { timeoutJoining = true }
+        val ready = ContractSwitchboardTransport(email, contact.email)
+        val client = syncClient(notification, stalled) { if (stalled.closed.isCompleted) ready else stalled }
+        val events = CopyOnWriteArrayList<MessengerEvent>()
+        val collector = launch(start = CoroutineStart.UNDISPATCHED) { client.events.collect { events += it } }
+        try {
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            val failed = org.aralozkaya.msngr.data.ChatMessage(42, contact.id, MessageAuthor.Me,
+                "retry me", 123, deliveryError = "Read timed out")
+            assertTrue(client.retryMessage(failed).exceptionOrNull() is MessageNotSubmittedException)
+            yield()
+            assertTrue(events.none { it is MessengerEvent.ConnectionLost })
+            assertEquals(failed.copy(deliveryError = "The contact did not join the chat in time. Try again later."),
+                client.messages.value.getValue(contact.id).single())
+            assertTrue(stalled.closed.isCompleted)
+            assertTrue(stalled.sent.none { it.verb == "MSG" })
+            assertTrue(notification.sent.none { it.verb == "UUM" })
+            client.retryMessage(failed).getOrThrow()
+            assertEquals(failed.copy(deliveryError = null), client.messages.value.getValue(contact.id).single())
+            assertEquals(1, ready.sent.count { it.verb == "MSG" && it.parameters.firstOrNull() == "A" })
+        } finally { collector.cancel(); client.close() }
     }
 
     @Test fun failedSwitchboardSetupMarksTheReplyAsSafeToRetry() = runBlocking {
@@ -4519,6 +4545,7 @@ private class ContractSwitchboardTransport(
     var nudgeDeliveryGate: CompletableDeferred<Unit>? = null
     var rejectText: Boolean = false
     var rejectInvitations: Boolean = false
+    var timeoutJoining: Boolean = false
     private var remotePeer: MsnpP2pSession? = null
     private val receivedPictures = Channel<ByteArray>(Channel.UNLIMITED)
 
@@ -4545,6 +4572,10 @@ private class ContractSwitchboardTransport(
                 if (rejectInvitations) throw IOException("Switchboard invitation failed")
                 val invitee = command.parameters.first()
                 deliver(MsnpCommand("CAL", command.transactionId, listOf("RINGING", "4242")))
+                if (timeoutJoining && invitee == contactEmail) {
+                    incoming.close(java.net.SocketTimeoutException("Read timed out"))
+                    return
+                }
                 deliver(MsnpCommand("JOI", parameters = listOf(invitee, "NLN", "0:0")))
             }
             "MSG" -> {

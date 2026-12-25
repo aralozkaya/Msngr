@@ -1832,11 +1832,10 @@ internal class LiveMsnp18Client(
                 ) else it
             })
         }
-        result.onFailure { error ->
-            if (signedInEmail.isNotEmpty()) {
-                discardSwitchboard(email)
-                reportConnectionLoss(error)
-            }
+        result.onFailure {
+            // A switchboard has its own socket. Notification failures are reported
+            // by send(), requestNotification() and the notification reader.
+            if (signedInEmail.isNotEmpty()) discardSwitchboard(email)
         }
         return result
     }
@@ -1881,10 +1880,9 @@ internal class LiveMsnp18Client(
             if (isGroup(id)) {
                 send(MsnpCircles.message(nextTransactionId(), email, signedInEmail, machineGuid, type = "Control"))
             } else switchboard?.sendTyping()
-        } catch (error: Exception) {
+        } catch (_: Exception) {
             lastTypingSentAt.remove(id, now)
             discardSwitchboard(email)
-            reportConnectionLoss(error)
         }
     }
 
@@ -1934,7 +1932,6 @@ internal class LiveMsnp18Client(
             if (signedInEmail.isNotEmpty()) {
                 val email = runCatching { contactEmail(contactId) }.getOrDefault(contactId)
                 discardSwitchboard(email)
-                reportConnectionLoss(error)
                 appendDeliveryFailure(
                     contactId = email.lowercase(),
                     operation = "Nudge",

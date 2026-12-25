@@ -167,7 +167,7 @@ class MsnpSwitchboardTest {
 
         assertEquals("mock-switchboard.example", transport.connectedHost)
         assertEquals(1864, transport.connectedPort)
-        assertEquals(0, transport.readTimeoutMillis)
+        assertEquals(listOf(1_000, 0), transport.readTimeouts)
         assertEquals(listOf("USR", "CAL", "CAL"), transport.sent.take(3).map { it.verb })
         assertEquals(
             "$signedInEmail;{$machineGuid}",
@@ -370,8 +370,7 @@ private class ScriptedSwitchboardTransport(
         private set
     var connectedPort: Int? = null
         private set
-    var readTimeoutMillis: Int? = null
-        private set
+    val readTimeouts = mutableListOf<Int>()
 
     override suspend fun connect(host: String, port: Int, timeoutMillis: Int) {
         connectedHost = host
@@ -412,7 +411,7 @@ private class ScriptedSwitchboardTransport(
     override suspend fun receive(): MsnpCommand = incoming.receive().also { received += it }
 
     override fun setReadTimeout(timeoutMillis: Int) {
-        readTimeoutMillis = timeoutMillis
+        readTimeouts += timeoutMillis
     }
 
     fun deliver(command: MsnpCommand) {
