@@ -127,19 +127,17 @@ internal class MsnpSwitchboardSession(
             },
         ) }
         val identity = remoteEndpointId?.let { "${this.contactEmail};{${normalizeEndpointId(it)}}" } ?: this.contactEmail
-        (sharedP2pPeers?.computeIfAbsent(identity) { create() } ?: create()).also { peer ->
-            peer.bindPacketSender { packet -> queueP2pPacket(peer.destination, packet) }
-        }
+        sharedP2pPeers?.computeIfAbsent(identity) { create() } ?: create()
     }
     internal val pictureSession: MsnpP2pSession get() = pictureSessionLazy.value
 
-    init { sharedPictureSession?.bindPacketSender { packet ->
-        queueP2pPacket(sharedPictureSession.destination, packet)
-    } }
-
-    internal fun resumePictureTransfers() {
-        pictureSession.bindPacketSender { packet -> queueP2pPacket(pictureSession.destination, packet) }
+    // A replacement must not steal a live transfer while waiting for ANS.
+    private fun bindSender(peer: MsnpP2pSession, destination: String = peer.destination) {
+        if (p2pSenderJob != null && !closed.get()) {
+            peer.bindPacketSender { queueP2pPacket(destination, it) }
+        }
     }
+
     private var receiverJob: Job? = null
     private var p2pSenderJob: Job? = null
 
@@ -151,22 +149,12 @@ internal class MsnpSwitchboardSession(
             transport.close()
             throw SwitchboardException("The switchboard is closed.")
         }
-        // The socket inherits the shorter TCP connect timeout. Allow the full
-        // handshake window for a participant to join before starting the reader.
-        transport.setReadTimeout(handshakeTimeoutMillis.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt())
+        // A queued send holds the account lock. Keep the TCP idle limit even
+        // when the entire handshake step has a longer deadline.
+        transport.setReadTimeout(handshakeTimeoutMillis.coerceIn(1L, MAX_HANDSHAKE_IDLE_MILLIS).toInt())
         if (invitation.sessionId == null) connectOutgoing() else connectIncoming()
         check(!closed.get()) { "The switchboard is closed." }
         transport.setReadTimeout(0)
-        receiverJob = scope.launch {
-            try {
-                while (isActive && !closed.get()) handle(transport.receive())
-            } catch (error: Exception) {
-                runCatching { if (org.aralozkaya.msngr.BuildConfig.DEBUG) android.util.Log.i("MsnpP2p", "Switchboard receive ended: ${error.javaClass.simpleName}") }
-                // A closed switchboard is normal after the remote participant leaves.
-            } finally {
-                close()
-            }
-        }
         p2pSenderJob = scope.launch {
             try {
                 for (packet in outgoingP2pPackets) {
@@ -175,6 +163,17 @@ internal class MsnpSwitchboardSession(
                 }
             } catch (error: Exception) {
                 runCatching { if (org.aralozkaya.msngr.BuildConfig.DEBUG) android.util.Log.i("MsnpP2p", "Switchboard send ended: ${error.javaClass.simpleName}") }
+                close()
+            }
+        }
+        if (contactEmail.isNotEmpty()) bindSender(pictureSession)
+        receiverJob = scope.launch {
+            try {
+                while (isActive && !closed.get()) handle(transport.receive())
+            } catch (error: Exception) {
+                runCatching { if (org.aralozkaya.msngr.BuildConfig.DEBUG) android.util.Log.i("MsnpP2p", "Switchboard receive ended: ${error.javaClass.simpleName}") }
+                // A closed switchboard is normal after the remote participant leaves.
+            } finally {
                 close()
             }
         }
@@ -245,7 +244,7 @@ internal class MsnpSwitchboardSession(
         sharedP2pPeers?.values.orEmpty().filter { it.destination.substringBefore(';').equals(contactEmail, true) }
     private fun bindApplicationPeer(peer: MsnpP2pSession) {
         val dest = routedDestinations[peer] ?: peer.destination
-        peer.bindPacketSender { queueP2pPacket(dest, it) }
+        bindSender(peer, dest)
     }
     fun closeFileTransfers() {
         initializedPicturePeers().distinct().forEach { it.closeFileTransfers() }
@@ -463,7 +462,7 @@ internal class MsnpSwitchboardSession(
     private fun p2pPeer(sender: String, sourceEndpoint: String?): MsnpP2pSession? {
         if (sender == contactEmail.normalizedSwitchboardIdentity() &&
             (sourceEndpoint == null || sourceEndpoint == normalizeEndpointId(pictureSession.destination.substringAfter(';', ""))))
-            return pictureSession.also { peer -> peer.bindPacketSender { queueP2pPacket(peer.destination, it) } }
+            return pictureSession.also { peer -> bindSender(peer) }
         val identity = sourceEndpoint?.let { "$sender;{$it}" } ?: sender
         if (!otherPicturePeers.containsKey(identity) && otherPicturePeers.size >= 16) return null
         return otherPicturePeers.computeIfAbsent(identity) {
@@ -490,7 +489,7 @@ internal class MsnpSwitchboardSession(
                 },
             ) }
             sharedP2pPeers?.computeIfAbsent(identity) { create() } ?: create()
-        }.also { peer -> peer.bindPacketSender { queueP2pPacket(identity, it) } }
+        }.also { peer -> bindSender(peer, identity) }
     }
 
     private fun existingRoutingPeer(
@@ -515,7 +514,7 @@ internal class MsnpSwitchboardSession(
                 (!callIdHint.isNullOrBlank() && exactPeer.hasCallId(callIdHint)))
         ) {
             return exactPeer.also { peer ->
-                peer.bindPacketSender { queueP2pPacket(targetDestination ?: peer.destination, it) }
+                bindSender(peer, targetDestination ?: peer.destination)
             }
         }
         val candidates = applicationPeers().filter {
@@ -529,7 +528,7 @@ internal class MsnpSwitchboardSession(
         return matched.also { peer ->
             val dest = targetDestination ?: peer.destination
             routedDestinations[peer] = dest
-            peer.bindPacketSender { queueP2pPacket(dest, it) }
+            bindSender(peer, dest)
         }
     }
 
@@ -551,6 +550,7 @@ internal class MsnpSwitchboardSession(
             identity != signedInEmail.normalizedSwitchboardIdentity()
         ) {
             contactEmail = identity
+            if (p2pSenderJob != null) bindSender(pictureSession)
             eventSink(SwitchboardEvent.ContactResolved)
             while (pendingOwnMessages.isNotEmpty()) handleMessage(pendingOwnMessages.removeFirst())
         }
@@ -597,6 +597,7 @@ internal class MsnpSwitchboardSession(
     private fun nextTransactionId(): Int = transactionIds.incrementAndGet()
 
     private companion object {
+        const val MAX_HANDSHAKE_IDLE_MILLIS = 10_000L
         const val DEFAULT_HANDSHAKE_TIMEOUT_MILLIS = 20_000L
         const val P2P_MESSAGE_ACK_TIMEOUT_MILLIS = 20_000L
         const val MAX_PENDING_OWN_MESSAGES = 64

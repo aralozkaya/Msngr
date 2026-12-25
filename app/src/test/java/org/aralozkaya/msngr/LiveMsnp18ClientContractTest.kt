@@ -518,6 +518,46 @@ class LiveMsnp18ClientContractTest {
         } finally { collector.cancel(); client.close() }
     }
 
+    @Test fun delayedLossCannotInterruptANewConnectionsPendingChat() = runBlocking {
+        val notification = ContractNotificationTransport(email)
+        val closing = CompletableDeferred<Unit>()
+        val resume = java.util.concurrent.CountDownLatch(1)
+        val old = ContractSwitchboardTransport(email, contact.email).apply {
+            stallJoining = true
+            afterClose = {
+                closing.complete(Unit)
+                check(resume.await(10, java.util.concurrent.TimeUnit.SECONDS))
+            }
+        }
+        val fresh = ContractSwitchboardTransport(email, contact.email).apply { stallJoining = true }
+        val client = syncClient(notification, old) { if (old.closed.isCompleted) fresh else old }
+        val events = CopyOnWriteArrayList<MessengerEvent>()
+        val collector = launch(start = CoroutineStart.UNDISPATCHED) { client.events.collect { events += it } }
+        val request = SignInRequest(email, password, serverConfig)
+        suspend fun waitForInvite(board: ContractSwitchboardTransport) = withTimeout(2_000) {
+            while (board.sent.none { it.verb == "CAL" && it.parameters.first() == contact.email }) yield()
+        }
+        try {
+            client.signIn(request).getOrThrow()
+            val first = async { client.sendMessageWithResult(contact.id, "first") }
+            waitForInvite(old)
+            notification.failNextChg()
+            val loss = async(Dispatchers.IO) { client.changePresence(Presence.Away) }
+            withTimeout(2_000) { closing.await() }
+            assertTrue(first.await().isFailure)
+            client.signIn(request).getOrThrow()
+            val second = async { client.sendMessageWithResult(contact.id, "second") }
+            waitForInvite(fresh)
+            resume.countDown()
+            loss.await()
+            yield()
+            assertTrue(events.none { it is MessengerEvent.ConnectionLost })
+            assertFalse(fresh.closed.isCompleted)
+            fresh.deliver(MsnpCommand("JOI", parameters = listOf(contact.email, "NLN", "0:0")))
+            withTimeout(2_000) { second.await().getOrThrow() }
+        } finally { resume.countDown(); collector.cancel(); client.close() }
+    }
+
     @Test fun notificationLossInterruptsQueuedChatHandshakeBeforeReconnect() = runBlocking {
         val notification = ContractNotificationTransport(email)
         val stalled = ContractSwitchboardTransport(email, contact.email).apply { stallJoining = true }
@@ -4568,6 +4608,7 @@ private class ContractSwitchboardTransport(
     var rejectInvitations: Boolean = false
     var timeoutJoining: Boolean = false
     var stallJoining: Boolean = false
+    var afterClose: (() -> Unit)? = null
     private var remotePeer: MsnpP2pSession? = null
     private val receivedPictures = Channel<ByteArray>(Channel.UNLIMITED)
 
@@ -4647,7 +4688,7 @@ private class ContractSwitchboardTransport(
 
     override fun close() {
         incoming.close()
-        closed.complete(Unit)
+        if (closed.complete(Unit)) afterClose?.invoke()
     }
 }
 

@@ -204,7 +204,13 @@ internal class LiveMsnp18Client(
     override val nudgeCooldowns = nudgeLimiter.cooldowns
     private val transactionIds = AtomicInteger(0)
     private val messageIds = AtomicLong(System.currentTimeMillis() shl 16)
-    private val connectionLossReported = AtomicBoolean(false)
+    // A late reader or writer must only fail work owned by its notification connection.
+    private class NotificationConnection {
+        val lossReported = AtomicBoolean(false)
+        val pendingSwitchboards = ConcurrentHashMap.newKeySet<MsnpSwitchboardSession>()
+        val transactions = ConcurrentHashMap<Int, CompletableDeferred<MsnpCommand>>()
+    }
+    @Volatile private var notificationConnection = NotificationConnection()
     private val knownContactPresences = ConcurrentHashMap<String, Presence>()
     private var presenceAccountId = ""
     private var restoringContactPresence = false
@@ -215,11 +221,8 @@ internal class LiveMsnp18Client(
     private val deletedContactIds = ConcurrentHashMap.newKeySet<String>()
     private val switchboardMutexes = ConcurrentHashMap<String, Mutex>()
     private val displayPictureRequestSemaphore = Semaphore(MAX_CONCURRENT_DISPLAY_PICTURE_REQUESTS)
-    private val pendingNotificationTransactions =
-        ConcurrentHashMap<Int, CompletableDeferred<MsnpCommand>>()
     private val switchboards = ConcurrentHashMap<String, MsnpSwitchboardSession>()
     private val activeSwitchboards = ConcurrentHashMap.newKeySet<MsnpSwitchboardSession>()
-    private val pendingSwitchboards = ConcurrentHashMap.newKeySet<MsnpSwitchboardSession>()
     private val pictureSessions = ConcurrentHashMap<String, MsnpP2pSession>()
     private val applicationP2pPeers = ConcurrentHashMap<String, MsnpP2pSession>()
     private data class SharedPhotoObject(val recipients: Set<String>, val data: LocalDisplayPicture, val created: Long = System.nanoTime())
@@ -380,7 +383,6 @@ internal class LiveMsnp18Client(
         resetConnection(preserveRequests = sameAccount, preserveContactPresence = restoreContactPresence)
         restoringContactPresence = restoreContactPresence
         initialPresenceSync = true
-        connectionLossReported.set(false)
         switchboardFallbackPort = request.serverConfig.switchboardPort
         val challenge = negotiate(request.serverConfig, email)
         val token = authenticateSso(
@@ -1365,6 +1367,7 @@ internal class LiveMsnp18Client(
     }
 
     private suspend fun sendCurrentPersonalMessage() {
+        val connection = notificationConnection
         try {
             sendMutex.withLock {
                 if (signedInEmail.isEmpty()) return@withLock
@@ -1379,7 +1382,7 @@ internal class LiveMsnp18Client(
                 )
             }
         } catch (error: Exception) {
-            reportConnectionLoss(error)
+            reportConnectionLoss(connection, error)
             throw error
         }
     }
@@ -1388,6 +1391,7 @@ internal class LiveMsnp18Client(
         media: CurrentMedia?,
         expectedEpoch: Long,
     ): Boolean {
+        val connection = notificationConnection
         try {
             return sendMutex.withLock {
                 val shouldSend = synchronized(mediaStateLock) {
@@ -1411,7 +1415,7 @@ internal class LiveMsnp18Client(
                 true
             }
         } catch (error: Exception) {
-            reportConnectionLoss(error)
+            reportConnectionLoss(connection, error)
             throw error
         }
     }
@@ -2802,31 +2806,32 @@ internal class LiveMsnp18Client(
 
     private fun startReceiver() {
         receiverJob?.cancel()
+        val connection = notificationConnection
         val sessionEndpoint = machineGuid
         receiverJob = scope.launch {
             while (isActive && signedInEmail.isNotEmpty() && machineGuid == sessionEndpoint) {
                 val command = try {
                     transport.receive()
                 } catch (error: Exception) {
-                    if (isActive && machineGuid == sessionEndpoint) reportConnectionLoss(error, force = true)
+                    if (isActive && machineGuid == sessionEndpoint) reportConnectionLoss(connection, error, force = true)
                     break
                 }
                 if (!isActive || machineGuid != sessionEndpoint) break
                 val waiter = command.transactionId
-                    ?.let(pendingNotificationTransactions::remove)
+                    ?.let(connection.transactions::remove)
                 if (waiter != null) {
                     waiter.complete(command)
                     continue
                 }
-                handleIncoming(command)
+                handleIncoming(command, connection)
             }
             if (isActive && machineGuid == sessionEndpoint) {
-                pendingNotificationTransactions.values.forEach {
+                connection.transactions.values.forEach {
                     it.completeExceptionally(
                         IllegalStateException("The notification server disconnected."),
                     )
                 }
-                pendingNotificationTransactions.clear()
+                connection.transactions.clear()
             }
         }
     }
@@ -2933,7 +2938,7 @@ internal class LiveMsnp18Client(
         }
     }
 
-    private suspend fun handleIncoming(command: MsnpCommand) {
+    private suspend fun handleIncoming(command: MsnpCommand, connection: NotificationConnection) {
         if (command.verb.firstOrNull()?.isDigit() == true) {
             val delivery = command.transactionId?.let(circleDeliveries::remove)
             if (delivery != null) mutableMessages.update { conversations ->
@@ -2953,7 +2958,7 @@ internal class LiveMsnp18Client(
                 }
             }
             "OUT" -> if (command.parameters.firstOrNull() == "SSD") {
-                reportConnectionLoss(LiveMsnpException("The server is restarting."), force = true)
+                reportConnectionLoss(connection, LiveMsnpException("The server is restarting."), force = true)
             } else {
                 endRemoteSession("The server ended this session. Please sign in again.")
             }
@@ -2988,19 +2993,19 @@ internal class LiveMsnp18Client(
                 offlineRefreshRequests?.trySend(Unit)
             }
             "RNG" -> scope.launch { acceptIncomingSwitchboard(command) }
-            "CHL" -> handleChallenge(command)
+            "CHL" -> handleChallenge(command, connection)
         }
     }
 
-    private suspend fun handleChallenge(command: MsnpCommand) {
+    private suspend fun handleChallenge(command: MsnpCommand, connection: NotificationConnection = notificationConnection) {
         val challenge = command.parameters.firstOrNull()?.takeIf(String::isNotBlank) ?: return
         try {
-            send(Msnp18Protocol.challengeResponse(nextTransactionId(), challenge))
+            send(Msnp18Protocol.challengeResponse(nextTransactionId(), challenge), connection)
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
             if (signedInEmail.isBlank()) throw error
-            reportConnectionLoss(error, force = true)
+            reportConnectionLoss(connection, error, force = true)
         }
     }
 
@@ -3982,7 +3987,8 @@ internal class LiveMsnp18Client(
             switchboards[id]?.let { return@withLock it }
             val startedAt = monotonicMillis()
             pictureTrace("SWITCHBOARD request-start")
-            val invitation = requestSwitchboard()
+            val connection = notificationConnection
+            val invitation = requestSwitchboard(connection)
             pictureTrace(
                 "SWITCHBOARD invitation elapsed=${monotonicMillis() - startedAt}ms",
             )
@@ -4019,28 +4025,28 @@ internal class LiveMsnp18Client(
             )
             pictureSessions[id] = session.pictureSession
             activeSwitchboards.add(session)
-            pendingSwitchboards.add(session)
+            connection.pendingSwitchboards.add(session)
             try {
-                check(!connectionLossReported.get()) { "The notification server disconnected." }
+                check(connection === notificationConnection && !connection.lossReported.get()) { "The notification server disconnected." }
                 session.connect()
-                check(pendingSwitchboards.remove(session) && !session.isClosed) { "The switchboard is closed." }
+                check(connection.pendingSwitchboards.remove(session) && !session.isClosed) { "The switchboard is closed." }
                 pictureTrace(
                     "SWITCHBOARD ready elapsed=${monotonicMillis() - startedAt}ms",
                 )
                 switchboards[id] = session
                 session
             } catch (error: Exception) {
-                pendingSwitchboards.remove(session)
+                connection.pendingSwitchboards.remove(session)
                 session.close()
                 throw error
             }
         }
     }
 
-    private suspend fun requestSwitchboard(): SwitchboardInvitation {
+    private suspend fun requestSwitchboard(connection: NotificationConnection): SwitchboardInvitation {
         val transactionId = nextTransactionId()
         val response = requestNotification(
-            Msnp18Protocol.switchboardTransfer(transactionId),
+            Msnp18Protocol.switchboardTransfer(transactionId), connection,
         )
         if (response.verb.firstOrNull()?.isDigit() == true) throw response.toProtocolError()
         if (response.verb != "XFR" ||
@@ -4091,26 +4097,29 @@ internal class LiveMsnp18Client(
         }
     }
 
-    private suspend fun requestNotification(command: MsnpCommand): MsnpCommand {
+    private suspend fun requestNotification(
+        command: MsnpCommand,
+        connection: NotificationConnection = notificationConnection,
+    ): MsnpCommand {
         val transactionId = checkNotNull(command.transactionId)
         val deferred = CompletableDeferred<MsnpCommand>()
-        check(pendingNotificationTransactions.putIfAbsent(transactionId, deferred) == null)
+        check(connection.transactions.putIfAbsent(transactionId, deferred) == null)
         var timedOutLocally = false
         try {
             if (command.verb == "XFR") {
-                check(!connectionLossReported.get()) { "The notification server disconnected." }
+                check(connection === notificationConnection && !connection.lossReported.get()) { "The notification server disconnected." }
             }
-            send(command)
+            send(command, connection)
             return withTimeoutOrNull(NOTIFICATION_TRANSACTION_TIMEOUT_MILLIS) { deferred.await() }
                 ?: run {
                     timedOutLocally = true
                     withTimeout(0L) { deferred.await() }
                 }
         } catch (error: TimeoutCancellationException) {
-            if (timedOutLocally) reportConnectionLoss(error, force = true)
+            if (timedOutLocally) reportConnectionLoss(connection, error, force = true)
             throw error
         } finally {
-            pendingNotificationTransactions.remove(transactionId, deferred)
+            connection.transactions.remove(transactionId, deferred)
         }
     }
 
@@ -4131,7 +4140,6 @@ internal class LiveMsnp18Client(
         val id = if (fromOwnSession) "" else inviterEmail.lowercase()
         if (!fromOwnSession && !isGroupWinkPeer(id)) ensureSwitchboardContact(id)
         lateinit var session: MsnpSwitchboardSession
-        val previousSession = switchboards[id]
         session = MsnpSwitchboardSession(
             signedInEmail = signedInEmail,
             machineGuid = machineGuid,
@@ -4166,7 +4174,6 @@ internal class LiveMsnp18Client(
                 contactEndpointWaiters.remove(contactKey)?.complete(Unit)
             },
         )
-        if (!fromOwnSession) pictureSessions[id] = session.pictureSession
         activeSwitchboards.add(session)
         runCatching { session.connect() }
             // Native WLM can move an existing P2P bridge to a second switchboard. Keep
@@ -4175,7 +4182,6 @@ internal class LiveMsnp18Client(
             .onFailure { error ->
                 pictureTrace("SWITCHBOARD incoming-failed ${error.javaClass.simpleName}")
                 session.close()
-                if (switchboards[id] === previousSession) previousSession?.resumePictureTransfers()
             }
     }
 
@@ -4682,11 +4688,11 @@ internal class LiveMsnp18Client(
         }
     }
 
-    private suspend fun send(command: MsnpCommand) {
+    private suspend fun send(command: MsnpCommand, connection: NotificationConnection = notificationConnection) {
         try {
             sendMutex.withLock { transport.send(command) }
         } catch (error: Exception) {
-            reportConnectionLoss(error)
+            reportConnectionLoss(connection, error)
             throw error
         }
     }
@@ -4713,7 +4719,7 @@ internal class LiveMsnp18Client(
         return session.takeIf { destinationEndpoint.equals(endpoint?.trim('{', '}').orEmpty(), ignoreCase = true) }
     }
 
-    private fun reportConnectionLoss(error: Throwable, force: Boolean = false) {
+    private fun reportConnectionLoss(connection: NotificationConnection, error: Throwable, force: Boolean = false) {
         if (
             signedInEmail.isBlank() ||
             error is CancellationException && error !is TimeoutCancellationException
@@ -4721,19 +4727,19 @@ internal class LiveMsnp18Client(
             return
         }
         if (!force && !error.isTransportFailure()) return
-        if (!connectionLossReported.compareAndSet(false, true)) return
+        if (connection !== notificationConnection || !connection.lossReported.compareAndSet(false, true)) return
         // Queued sends hold the repository's account lock. Unblock their socket
         // reads before reconnect needs that lock, without closing established chats.
-        pendingSwitchboards.forEach { session ->
-            if (pendingSwitchboards.remove(session)) session.close()
+        connection.pendingSwitchboards.forEach { session ->
+            if (connection.pendingSwitchboards.remove(session)) session.close()
         }
-        mutableEvents.tryEmit(MessengerEvent.ConnectionLost(error.message))
+        if (connection === notificationConnection) mutableEvents.tryEmit(MessengerEvent.ConnectionLost(error.message))
     }
 
     private fun endRemoteSession(reason: String) {
         if (signedInEmail.isBlank()) return
         // Suppress EOF/write failures and close every switchboard before exposing the sign-out.
-        connectionLossReported.set(true)
+        notificationConnection.lossReported.set(true)
         resetConnection()
         mutableEvents.tryEmit(MessengerEvent.SignedOut(reason))
     }
@@ -4760,6 +4766,9 @@ internal class LiveMsnp18Client(
     private fun nextTransactionId(): Int = transactionIds.incrementAndGet()
 
     private fun resetConnection(preserveRequests: Boolean = false, preserveContactPresence: Boolean = false) {
+        val connection = notificationConnection
+        connection.lossReported.set(true)
+        notificationConnection = NotificationConnection()
         if (!preserveContactPresence) {
             knownContactPresences.clear()
             presenceAccountId = ""
@@ -4814,8 +4823,8 @@ internal class LiveMsnp18Client(
         initialContactPictureRefreshJob = null
         initialContactPictureRefreshSignal?.cancel()
         initialContactPictureRefreshSignal = null
-        pendingNotificationTransactions.values.forEach { it.cancel() }
-        pendingNotificationTransactions.clear()
+        connection.transactions.values.forEach { it.cancel() }
+        connection.transactions.clear()
         activeSwitchboards.toList().forEach { it.closeFileTransfers(); it.close() }
         activeSwitchboards.clear()
         pictureSessions.values.forEach { it.closeFileTransfers() }

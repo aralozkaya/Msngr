@@ -4,6 +4,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -154,6 +155,41 @@ class MsnpSwitchboardTest {
     private val signedInEmail = "mock-user@example.com"
     private val contactEmail = MockServerData.contacts().first().email
     private val machineGuid = "00000000-0000-0000-0000-000000000000"
+
+    @Test fun incomingReplacementKeepsOldSenderUntilAnswerAndBoundsSilentReads() = runBlocking {
+        val transport = ScriptedSwitchboardTransport(signedInEmail, contactEmail)
+        val answering = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val waiting = object : MsnpTransport by transport {
+            override suspend fun send(command: MsnpCommand) {
+                if (command.verb == "ANS") {
+                    answering.complete(Unit)
+                    release.await()
+                }
+                transport.send(command)
+            }
+        }
+        var oldPackets = 0
+        val peer = MsnpP2pSession(signedInEmail, contactEmail, { oldPackets++ }, { null }, {})
+        val replacement = MsnpSwitchboardSession(signedInEmail, machineGuid, contactEmail,
+            SwitchboardInvitation("mock.example", 1864, "key", "42", contactEmail), waiting,
+            this, {}, sharedPictureSession = peer)
+        val connecting = async { replacement.connect() }
+        try {
+            withTimeout(2_000) { answering.await() }
+            assertEquals(listOf(10_000), transport.readTimeouts)
+            val picture = MsnDisplayPicture.create(contactEmail, mockDisplayPictureBytes())
+            replacement.pictureSession.requestDisplayPicture(picture)
+            assertTrue(oldPackets > 0)
+            release.complete(Unit)
+            connecting.await()
+            assertEquals(listOf(10_000, 0), transport.readTimeouts)
+            val previous = oldPackets
+            peer.requestDisplayPicture(picture, retry = true)
+            withTimeout(2_000) { while (transport.sent.none { it.verb == "MSG" }) kotlinx.coroutines.yield() }
+            assertEquals(previous, oldPackets)
+        } finally { release.complete(Unit); replacement.close() }
+    }
 
     @Test
     fun outgoingSessionAuthenticatesInvitesAndSendsAllChatPayloads() = runBlocking {
