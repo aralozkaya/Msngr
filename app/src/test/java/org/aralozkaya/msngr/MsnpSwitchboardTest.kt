@@ -559,6 +559,255 @@ class MsnpSwitchboardTest {
         }
     }
 
+    @Test fun incomingReplacementStreamsAcceptedFileWhenOldBoardClosedBeforeAnswer() = runBlocking {
+        val directory = createTestTempDir("msngr-pre-answer-accept")
+        val events = CopyOnWriteArrayList<SwitchboardEvent>()
+        val remoteEvents = CopyOnWriteArrayList<org.aralozkaya.msngr.data.FileTransfer>()
+        val peers = java.util.concurrent.ConcurrentHashMap<String, MsnpP2pSession>()
+        val endpoint = "11111111-1111-1111-1111-111111111111"
+        val heldAcceptPackets = CopyOnWriteArrayList<ByteArray>()
+        val acceptHeld = CompletableDeferred<Unit>()
+        var holdRemote = false
+        var activeTransport: ScriptedSwitchboardTransport? = null
+        lateinit var remote: MsnpP2pSession
+        val first = ScriptedSwitchboardTransport(signedInEmail, contactEmail, p2pSink = { remote.handle(it) })
+        activeTransport = first
+        val a = MsnpSwitchboardSession(
+            signedInEmail, machineGuid, contactEmail,
+            SwitchboardInvitation("mock.example", 1864, "key"), first,
+            CoroutineScope(SupervisorJob() + Dispatchers.Default), events::add,
+            remoteEndpointId = endpoint, fileDirectory = { java.io.File(directory, "local") }, sharedP2pPeers = peers,
+        )
+        remote = MsnpP2pSession(
+            contactEmail, signedInEmail,
+            sendPacket = { packet ->
+                if (holdRemote) {
+                    heldAcceptPackets += packet
+                    acceptHeld.complete(Unit)
+                } else {
+                    activeTransport!!.deliver(MsnpCommand("MSG", parameters = listOf("$contactEmail;{$endpoint}"), payload =
+                        Msnp18Protocol.p2pPayload("$signedInEmail;{$machineGuid}", packet, "$contactEmail;{$endpoint}")))
+                }
+            },
+            localPicture = { null }, onDisplayPicture = {},
+            localEndpointId = endpoint, remoteEndpointId = machineGuid,
+            fileDirectory = { java.io.File(directory, "remote") }, onFileTransfer = { remoteEvents.add(it) },
+        )
+        val second = ScriptedSwitchboardTransport(signedInEmail, contactEmail, p2pSink = { remote.handle(it) })
+        val delayed = object : MsnpTransport by second {
+            override suspend fun send(command: MsnpCommand) {
+                if (command.verb == "ANS") {
+                    second.deliver(
+                        MsnpCommand("IRO", command.transactionId, listOf("1", "1", "$contactEmail;{$endpoint}", "NLN", "0:0")),
+                    )
+                    heldAcceptPackets.forEach { packet ->
+                        second.deliver(MsnpCommand("MSG", parameters = listOf("$contactEmail;{$endpoint}"), payload =
+                            Msnp18Protocol.p2pPayload("$signedInEmail;{$machineGuid}", packet, "$contactEmail;{$endpoint}")))
+                    }
+                    kotlinx.coroutines.delay(50)
+                    second.deliver(MsnpCommand("ANS", command.transactionId, listOf("OK")))
+                } else {
+                    second.send(command)
+                }
+            }
+        }
+        val replacement = MsnpSwitchboardSession(
+            signedInEmail, machineGuid, contactEmail,
+            SwitchboardInvitation("mock.example", 1864, "new-key", "4242", contactEmail), delayed,
+            CoroutineScope(SupervisorJob() + Dispatchers.Default), events::add,
+            remoteEndpointId = endpoint, fileDirectory = { java.io.File(directory, "local") }, sharedP2pPeers = peers,
+            handshakeTimeoutMillis = 2_000,
+        )
+        try {
+            a.connect()
+            val bytes = ByteArray(1_500) { (it * 19).toByte() }
+            val file = java.io.File(directory, "send-after-close.bin").apply { writeBytes(bytes) }
+            val id = a.offerFile(file, "send-after-close.bin")
+            withTimeout(2_000) { while (remoteEvents.none { it.id == id }) kotlinx.coroutines.delay(5) }
+            holdRemote = true
+            remote.acceptFile(id)
+            withTimeout(2_000) { acceptHeld.await() }
+            a.close()
+
+            holdRemote = false
+            activeTransport = second
+            replacement.connect()
+            withTimeout(5_000) {
+                while (remoteEvents.none { it.status == org.aralozkaya.msngr.data.FileTransferStatus.Complete } ||
+                    events.filterIsInstance<SwitchboardEvent.FileChanged>().none {
+                        it.transfer.status == org.aralozkaya.msngr.data.FileTransferStatus.Complete
+                    }) {
+                    kotlinx.coroutines.delay(10)
+                }
+            }
+            val received = remoteEvents.last { it.status == org.aralozkaya.msngr.data.FileTransferStatus.Complete }
+            assertArrayEquals(bytes, java.io.File(received.localPath!!).readBytes())
+        } finally {
+            a.closeFileTransfers(); replacement.closeFileTransfers(); a.close(); replacement.close()
+            remote.closeFileTransfers(); directory.deleteRecursively()
+        }
+    }
+
+    @Test fun incomingReplacementDoesNotOverwriteNewerEndpointBindingOnAnswer() = runBlocking {
+        val directory = createTestTempDir("msngr-endpoint-version")
+        val peers = java.util.concurrent.ConcurrentHashMap<String, MsnpP2pSession>()
+        val endpoint1 = "11111111-1111-1111-1111-111111111111"
+        val endpoint2 = "22222222-2222-2222-2222-222222222222"
+        val establishedTransport = ScriptedSwitchboardTransport(signedInEmail, contactEmail)
+        val established = MsnpSwitchboardSession(
+            signedInEmail, machineGuid, contactEmail,
+            SwitchboardInvitation("mock.example", 1864, "key"), establishedTransport,
+            CoroutineScope(SupervisorJob() + Dispatchers.Default), {},
+            remoteEndpointId = endpoint1, fileDirectory = { java.io.File(directory, "local") }, sharedP2pPeers = peers,
+        )
+        val answering = CompletableDeferred<Unit>()
+        val releaseAns = CompletableDeferred<Unit>()
+        val replacementTransport = ScriptedSwitchboardTransport(signedInEmail, contactEmail)
+        lateinit var routePacket1: ByteArray
+        val waiting = object : MsnpTransport by replacementTransport {
+            private var receiveCount = 0
+            private var ansTransactionId: Int? = null
+
+            override suspend fun send(command: MsnpCommand) {
+                if (command.verb == "ANS") {
+                    ansTransactionId = command.transactionId
+                    replacementTransport.deliver(
+                        MsnpCommand("IRO", command.transactionId, listOf("1", "1", "$contactEmail;{$endpoint1}", "NLN", "0:0")),
+                    )
+                    replacementTransport.deliver(
+                        MsnpCommand("MSG", parameters = listOf("$contactEmail;{$endpoint1}"), payload =
+                            Msnp18Protocol.p2pPayload("$signedInEmail;{$machineGuid}", routePacket1, "$contactEmail;{$endpoint1}")),
+                    )
+                } else {
+                    replacementTransport.send(command)
+                }
+            }
+
+            override suspend fun receive(): MsnpCommand {
+                val index = ++receiveCount
+                if (index == 3) {
+                    answering.complete(Unit)
+                    releaseAns.await()
+                    return MsnpCommand("ANS", ansTransactionId, listOf("OK"))
+                }
+                return replacementTransport.receive()
+            }
+        }
+        val replacement = MsnpSwitchboardSession(
+            signedInEmail, machineGuid, contactEmail,
+            SwitchboardInvitation("mock.example", 1864, "new-key", "4242", contactEmail), waiting,
+            CoroutineScope(SupervisorJob() + Dispatchers.Default), {},
+            remoteEndpointId = endpoint1, fileDirectory = { java.io.File(directory, "local") }, sharedP2pPeers = peers,
+            handshakeTimeoutMillis = 2_000,
+        )
+        try {
+            established.connect()
+            val file = java.io.File(directory, "route.bin").apply { writeBytes(ByteArray(32) { it.toByte() }) }
+            established.offerFile(file, "route.bin")
+            val sessionId = withTimeout(2_000) {
+                while (true) {
+                    val inviteBody = establishedTransport.sent
+                        .filter { it.verb == "MSG" }
+                        .mapNotNull { cmd -> (parseSwitchboardMime(cmd.payload!!) as? SwitchboardMimeMessage.P2p)?.bytes }
+                        .mapNotNull { org.aralozkaya.msngr.data.P2pV2Packet.parse(it)?.body }
+                        .fold(byteArrayOf()) { acc, b -> acc + b }
+                        .toString(Charsets.UTF_8)
+                    val match = Regex("SessionID:\\s*(\\d+)").find(inviteBody)
+                    if (match != null) return@withTimeout match.groupValues[1].toLong()
+                    kotlinx.coroutines.delay(5)
+                }
+                error("Unreachable")
+            }
+            routePacket1 = org.aralozkaya.msngr.data.P2pV2Packet(
+                operationCode = 0, identifier = 10, sessionId = sessionId, tfCombination = 0, body = byteArrayOf(0),
+            ).encode()
+            val routePacket2 = org.aralozkaya.msngr.data.P2pV2Packet(
+                operationCode = 0, identifier = 11, sessionId = sessionId, tfCombination = 0, body = byteArrayOf(0),
+            ).encode()
+
+            val connecting = async { replacement.connect() }
+            withTimeout(2_000) { answering.await() }
+
+            establishedTransport.deliver(
+                MsnpCommand("MSG", parameters = listOf("$contactEmail;{$endpoint2}"), payload =
+                    Msnp18Protocol.p2pPayload("$signedInEmail;{$machineGuid}", routePacket2, "$contactEmail;{$endpoint2}")),
+            )
+            withTimeout(2_000) {
+                while (establishedTransport.received.none { cmd ->
+                    cmd.verb == "MSG" && cmd.parameters.firstOrNull()?.contains(endpoint2, ignoreCase = true) == true
+                }) kotlinx.coroutines.delay(5)
+            }
+            kotlinx.coroutines.delay(50)
+            val beforeEstablishedMsgs = establishedTransport.sent.count { it.verb == "MSG" }
+            val beforeReplacementMsgs = replacementTransport.sent.count { it.verb == "MSG" }
+            releaseAns.complete(Unit)
+            connecting.await()
+
+            val picture = MsnDisplayPicture.create(contactEmail, mockDisplayPictureBytes())
+            established.pictureSession.requestDisplayPicture(picture)
+            withTimeout(2_000) {
+                while (establishedTransport.sent.count { it.verb == "MSG" } == beforeEstablishedMsgs) {
+                    kotlinx.coroutines.delay(5)
+                }
+            }
+            val latest = establishedTransport.sent.last { it.verb == "MSG" }
+            val parsed = parseSwitchboardMime(latest.payload!!) as SwitchboardMimeMessage.P2p
+            assertTrue("Expected destination $endpoint2, got ${parsed.destination}",
+                parsed.destination?.contains(endpoint2, ignoreCase = true) == true)
+            assertEquals(beforeReplacementMsgs, replacementTransport.sent.count { it.verb == "MSG" })
+        } finally {
+            releaseAns.complete(Unit)
+            established.closeFileTransfers(); replacement.closeFileTransfers()
+            established.close(); replacement.close(); directory.deleteRecursively()
+        }
+    }
+
+    @Test fun failedHandshakePreAnswerVoiceClipOfferDoesNotBlockRetryOnNextBoard() = runBlocking {
+        val wavBytes = javaClass.getResourceAsStream("/voice-clips/native-siren.wav")!!.use { it.readBytes() }
+        val clip = MsnDisplayPicture.create(contactEmail, wavBytes, org.aralozkaya.msngr.protocol.MsnVoiceClip.OBJECT_TYPE)
+        val events = CopyOnWriteArrayList<SwitchboardEvent>()
+        val peer = MsnpP2pSession(signedInEmail, contactEmail, {}, { null }, {})
+        val failedTransport = ScriptedSwitchboardTransport(signedInEmail, contactEmail)
+        val failing = object : MsnpTransport by failedTransport {
+            override suspend fun send(command: MsnpCommand) {
+                if (command.verb == "ANS") {
+                    failedTransport.deliver(
+                        MsnpCommand("IRO", command.transactionId, listOf("1", "1", contactEmail, "NLN", "0:0")),
+                    )
+                    failedTransport.deliver(message(Msnp18Protocol.voiceClipPayload(clip)))
+                    failedTransport.deliver(MsnpCommand("BYE", parameters = listOf(contactEmail)))
+                } else {
+                    failedTransport.send(command)
+                }
+            }
+        }
+        val failedBoard = MsnpSwitchboardSession(
+            signedInEmail, machineGuid, contactEmail,
+            SwitchboardInvitation("mock.example", 1864, "key", "1", contactEmail), failing,
+            CoroutineScope(SupervisorJob() + Dispatchers.Default), events::add,
+            sharedPictureSession = peer, handshakeTimeoutMillis = 1_000,
+        )
+        val healthyTransport = ScriptedSwitchboardTransport(signedInEmail, contactEmail)
+        val healthyBoard = MsnpSwitchboardSession(
+            signedInEmail, machineGuid, contactEmail,
+            SwitchboardInvitation("mock.example", 1864, "key", "2", contactEmail), healthyTransport,
+            CoroutineScope(SupervisorJob() + Dispatchers.Default), events::add,
+            sharedPictureSession = peer, handshakeTimeoutMillis = 1_000,
+        )
+        try {
+            assertTrue(runCatching { failedBoard.connect() }.isFailure)
+            assertTrue(events.any { it is SwitchboardEvent.VoiceClipOffered })
+            healthyBoard.connect()
+            healthyTransport.deliver(message(Msnp18Protocol.voiceClipPayload(clip)))
+            withTimeout(2_000) {
+                while (healthyTransport.sent.none { it.verb == "MSG" }) kotlinx.coroutines.delay(5)
+            }
+            assertTrue(healthyTransport.sent.any { it.verb == "MSG" })
+        } finally {
+            failedBoard.close(); healthyBoard.close()
+        }
+    }
+
     @Test
     fun outgoingSessionAuthenticatesInvitesAndSendsAllChatPayloads() = runBlocking {
         val transport = ScriptedSwitchboardTransport(signedInEmail, contactEmail)

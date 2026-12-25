@@ -93,9 +93,11 @@ internal class MsnpSwitchboardSession(
         onUndeliveredElement = { it.delivered?.cancel() })
     private val otherPicturePeers = ConcurrentHashMap<String, MsnpP2pSession>()
     private val routedDestinations = ConcurrentHashMap<MsnpP2pSession, String>()
-    private val deferredBindings = ConcurrentHashMap<MsnpP2pSession, String>()
+    private data class DeferredBinding(val destination: String, val expectedVersion: Long)
+    private val deferredBindings = ConcurrentHashMap<MsnpP2pSession, DeferredBinding>()
     private val winkPeers = ConcurrentHashMap<String, MsnpP2pSession>()
     private val pendingOwnMessages = ArrayDeque<MsnpCommand>()
+    private val pendingObjectFetches = ArrayDeque<suspend () -> Unit>()
     private val chunkAssembler = SwitchboardChunkAssembler()
     private val pendingMessageAcks = ConcurrentHashMap<Int, CompletableDeferred<Unit>>()
     private val pictureSessionLazy = lazy {
@@ -126,6 +128,7 @@ internal class MsnpSwitchboardSession(
             onDisplayPictureDeclined = { picture ->
                 eventSink(SwitchboardEvent.DisplayPictureDeclined(this.contactEmail, picture))
             },
+            sendPacketActive = { !closed.get() },
         ) }
         val identity = remoteEndpointId?.let { "${this.contactEmail};{${normalizeEndpointId(it)}}" } ?: this.contactEmail
         sharedP2pPeers?.computeIfAbsent(identity) { create() } ?: create()
@@ -135,15 +138,16 @@ internal class MsnpSwitchboardSession(
     // A replacement must not steal a live transfer while waiting for ANS.
     private fun bindSender(peer: MsnpP2pSession, destination: String = peer.destination) {
         if (senderReady && !closed.get()) {
-            peer.bindPacketSender { queueP2pPacket(destination, it) }
+            peer.bindPacketSender({ queueP2pPacket(destination, it) }, { !closed.get() })
         } else if (!closed.get()) {
-            deferredBindings[peer] = destination
+            val version = peer.registerFallbackPacketSender({ !closed.get() }) { queueP2pPacket(destination, it) }
+            deferredBindings[peer] = DeferredBinding(destination, version)
         }
     }
 
     private suspend fun <T> withReplySender(peer: MsnpP2pSession, block: suspend () -> T): T =
         if (senderReady) block() else {
-            val dest = deferredBindings[peer] ?: routedDestinations[peer] ?: peer.destination
+            val dest = deferredBindings[peer]?.destination ?: routedDestinations[peer] ?: peer.destination
             peer.withPacketSender({ queueP2pPacket(dest, it) }, block)
         }
 
@@ -177,11 +181,26 @@ internal class MsnpSwitchboardSession(
             }
         }
         senderReady = true
-        if (contactEmail.isNotEmpty()) bindSender(pictureSession)
-        deferredBindings.forEach { (peer, destination) -> bindSender(peer, destination) }
+        val boundPeers = deferredBindings.keys.toSet()
+        deferredBindings.forEach { (peer, deferred) ->
+            if (!closed.get()) {
+                peer.bindPacketSenderIfUnchanged(
+                    deferred.expectedVersion,
+                    { queueP2pPacket(deferred.destination, it) },
+                    { !closed.get() },
+                )
+            }
+        }
         deferredBindings.clear()
+        if (contactEmail.isNotEmpty()) {
+            val primary = pictureSession
+            if (primary !in boundPeers) bindSender(primary)
+        }
         receiverJob = scope.launch {
             try {
+                while (isActive && !closed.get() && pendingObjectFetches.isNotEmpty()) {
+                    pendingObjectFetches.removeFirst().invoke()
+                }
                 while (isActive && !closed.get()) handle(transport.receive())
             } catch (error: Exception) {
                 runCatching { if (org.aralozkaya.msngr.BuildConfig.DEBUG) android.util.Log.i("MsnpP2p", "Switchboard receive ended: ${error.javaClass.simpleName}") }
@@ -439,17 +458,29 @@ internal class MsnpSwitchboardSession(
             is SwitchboardMimeMessage.VoiceClipOffer -> {
                 if (!message.metadata.creator.equals(sender, true)) return
                 eventSink(SwitchboardEvent.VoiceClipOffered(sender, message.metadata))
-                if (!closed.get()) p2pPeer(sender, normalizeEndpointId(rawSender.substringAfter(';', "")))
-                    ?.let { peer -> withReplySender(peer) { peer.requestVoiceClip(message.metadata) } }
+                if (!closed.get()) {
+                    val sourceEndpoint = normalizeEndpointId(rawSender.substringAfter(';', ""))
+                    val fetch: suspend () -> Unit = {
+                        if (!closed.get()) p2pPeer(sender, sourceEndpoint)?.requestVoiceClip(message.metadata)
+                    }
+                    if (senderReady) fetch()
+                    else if (pendingObjectFetches.size < MAX_PENDING_OWN_MESSAGES) pendingObjectFetches.addLast(fetch)
+                }
             }
             is SwitchboardMimeMessage.WinkOffer -> {
                 if (!message.metadata.creator.equals(sender, true) || !acceptWink()) return
                 eventSink(SwitchboardEvent.WinkOffered(sender, message.metadata))
                 val cached = cachedWink(message.metadata)
                 if (cached != null) eventSink(SwitchboardEvent.WinkReceived(sender, message.metadata, cached))
-                else if (!closed.get()) p2pPeer(sender, normalizeEndpointId(rawSender.substringAfter(';', "")))
-                    ?.also { winkPeers[sender] = it }
-                    ?.let { peer -> withReplySender(peer) { peer.requestDisplayPicture(message.metadata) } }
+                else if (!closed.get()) {
+                    val sourceEndpoint = normalizeEndpointId(rawSender.substringAfter(';', ""))
+                    val fetch: suspend () -> Unit = {
+                        if (!closed.get()) p2pPeer(sender, sourceEndpoint)
+                            ?.also { winkPeers[sender] = it }?.requestDisplayPicture(message.metadata)
+                    }
+                    if (senderReady) fetch()
+                    else if (pendingObjectFetches.size < MAX_PENDING_OWN_MESSAGES) pendingObjectFetches.addLast(fetch)
+                }
             }
             SwitchboardMimeMessage.Typing -> if (!mine) eventSink(SwitchboardEvent.Typing(sender))
             SwitchboardMimeMessage.Nudge -> eventSink(SwitchboardEvent.Nudge(sender))
@@ -502,6 +533,7 @@ internal class MsnpSwitchboardSession(
                 onDisplayPictureDeclined = { picture ->
                     eventSink(SwitchboardEvent.DisplayPictureDeclined(sender, picture))
                 },
+                sendPacketActive = { !closed.get() },
             ) }
             sharedP2pPeers?.computeIfAbsent(identity) { create() } ?: create()
         }.also { peer -> bindSender(peer, identity) }

@@ -33,6 +33,7 @@ internal class MsnpP2pSession(
     private val onGameSession: (GameSession) -> Unit = {},
     private val onPhotoObjectProgress: (String, Long, Long) -> Unit = { _, _, _ -> },
     private val onDisplayPictureDeclined: (MsnDisplayPicture) -> Unit = {},
+    sendPacketActive: () -> Boolean = { true },
 ) {
     private val v2 = remoteEndpointId?.takeIf(String::isNotBlank)?.let {
         MsnpP2pV2Session(
@@ -54,8 +55,57 @@ internal class MsnpP2pSession(
     }
     val destination: String get() = v2?.destination ?: remoteEmail
 
-    fun bindPacketSender(sender: suspend (ByteArray) -> Unit) {
+    private val bindingLock = Any()
+    @Volatile private var isSendPacketActive: () -> Boolean = sendPacketActive
+    @Volatile private var fallbackSendPacket: (suspend (ByteArray) -> Unit)? = null
+    @Volatile private var fallbackSendPacketActive: () -> Boolean = { false }
+    private var bindingVersion: Long = 0L
+
+    fun bindPacketSender(sender: suspend (ByteArray) -> Unit) =
+        bindPacketSender(sender, { true })
+
+    internal fun bindPacketSender(
+        sender: suspend (ByteArray) -> Unit,
+        isActive: () -> Boolean,
+    ) {
+        synchronized(bindingLock) {
+            sendPacket = sender
+            isSendPacketActive = isActive
+            fallbackSendPacket = null
+            fallbackSendPacketActive = { false }
+            bindingVersion++
+        }
+    }
+
+    internal fun bindPacketSenderIfUnchanged(
+        expectedVersion: Long,
+        sender: suspend (ByteArray) -> Unit,
+        isActive: () -> Boolean = { true },
+    ): Boolean = synchronized(bindingLock) {
+        if (bindingVersion != expectedVersion) return false
         sendPacket = sender
+        isSendPacketActive = isActive
+        fallbackSendPacket = null
+        fallbackSendPacketActive = { false }
+        bindingVersion++
+        true
+    }
+
+    internal fun registerFallbackPacketSender(
+        isActive: () -> Boolean,
+        sender: suspend (ByteArray) -> Unit,
+    ): Long = synchronized(bindingLock) {
+        if (!isSendPacketActive()) {
+            sendPacket = sender
+            isSendPacketActive = isActive
+            fallbackSendPacket = null
+            fallbackSendPacketActive = { false }
+            ++bindingVersion
+        } else {
+            fallbackSendPacket = sender
+            fallbackSendPacketActive = isActive
+            bindingVersion
+        }
     }
 
     private class PacketSenderOverride(
@@ -70,7 +120,16 @@ internal class MsnpP2pSession(
 
     private suspend fun dispatchPacket(packet: ByteArray) {
         val override = currentCoroutineContext()[PacketSenderOverride]?.takeIf { it.session === this }
-        (override?.sender ?: sendPacket)(packet)
+        if (override != null) {
+            override.sender(packet)
+            return
+        }
+        val sender = synchronized(bindingLock) {
+            if (isSendPacketActive()) sendPacket
+            else if (fallbackSendPacketActive()) fallbackSendPacket ?: sendPacket
+            else sendPacket
+        }
+        sender(packet)
     }
     private val ids = AtomicInteger(1_000)
     private val incoming = ConcurrentHashMap<Pair<Int, Int>, IncomingP2pMessage>()
