@@ -13,6 +13,17 @@ import kotlin.coroutines.CoroutineContext
 internal class UnsentP2pPacketException(cause: Throwable? = null) :
     IllegalStateException("The switchboard closed before sending the packet.", cause)
 
+internal data class ReservedObjectRequest(
+    val sessionId: Long,
+    val callId: String,
+    val picture: MsnDisplayPicture,
+)
+
+internal class DeferredDeliveryHolder : AbstractCoroutineContextElement(Key) {
+    var awaitDelivery: (suspend () -> Unit)? = null
+    companion object Key : CoroutineContext.Key<DeferredDeliveryHolder>
+}
+
 /** Minimal MSNSLP/P2Pv1 user-tile transport used by MSNP switchboards. */
 internal class MsnpP2pSession(
     private val localEmail: String,
@@ -159,14 +170,24 @@ internal class MsnpP2pSession(
     internal suspend fun <T> withPacketSender(sender: suspend (ByteArray) -> Unit, block: suspend () -> T): T =
         withContext(PacketSenderOverride(this, sender)) { block() }
 
-    private suspend fun dispatchPacket(packet: ByteArray) {
+    internal fun currentRouteSeq(): Long = synchronized(bindingLock) {
+        maxOf(primaryBinding.routeSeq, fallbackBindings.values.maxOfOrNull { it.routeSeq } ?: 0L)
+    }
+
+    internal fun hasActiveRouteNewerThan(seq: Long): Boolean = synchronized(bindingLock) {
+        fallbackBindings.entries.removeIf { !it.value.isActive() }
+        (primaryBinding.isActive() && primaryBinding.routeSeq > seq) ||
+            fallbackBindings.values.any { it.ready && it.routeSeq > seq }
+    }
+
+    private suspend fun dispatchPacket(packet: ByteArray, initialAttemptedOwners: MutableSet<Any>? = null) {
         val override = currentCoroutineContext()[PacketSenderOverride]?.takeIf { it.session === this }
         if (override != null) {
             override.sender(packet)
             return
         }
         val preferNewerFallback = isFileDataP2pPacket(packet)
-        val attemptedOwners = HashSet<Any>()
+        val attemptedOwners = initialAttemptedOwners ?: HashSet()
         while (true) {
             val binding = synchronized(bindingLock) {
                 fallbackBindings.entries.removeIf { !it.value.isActive() }
@@ -206,6 +227,24 @@ internal class MsnpP2pSession(
             } ?: throw UnsentP2pPacketException()
             try {
                 binding.sender(packet)
+                val holder = currentCoroutineContext()[DeferredDeliveryHolder]
+                val pendingAwait = holder?.awaitDelivery
+                if (holder != null && pendingAwait != null) {
+                    holder.awaitDelivery = {
+                        try {
+                            pendingAwait()
+                        } catch (error: UnsentP2pPacketException) {
+                            attemptedOwners += binding.owner
+                            val hasFallback = synchronized(bindingLock) {
+                                fallbackBindings.entries.removeIf { !it.value.isActive() }
+                                (primaryBinding.isActive() && primaryBinding.owner !in attemptedOwners) ||
+                                    fallbackBindings.values.any { it.owner !in attemptedOwners }
+                            }
+                            if (!hasFallback) throw error
+                            dispatchPacket(packet, attemptedOwners)
+                        }
+                    }
+                }
                 return
             } catch (error: UnsentP2pPacketException) {
                 attemptedOwners += binding.owner
@@ -281,12 +320,9 @@ internal class MsnpP2pSession(
     suspend fun cancelFile(id: String) { if (v2?.hasFileTransfer(id) == true) v2.cancelFile(id) else files.cancel(id) }
     fun closeFileTransfers() { if (photoApplicationLazy.isInitialized()) photos.disconnect(); if (gameApplicationLazy.isInitialized()) games.disconnect(); v2?.closeFileTransfers(); if (fileApplicationLazy.isInitialized()) files.close() }
 
-    suspend fun requestDisplayPicture(picture: MsnDisplayPicture, retry: Boolean = false) {
-        v2?.let {
-            it.requestDisplayPicture(picture, retry)
-            return
-        }
-        val (sessionId, callId) = synchronized(pendingCalls) {
+    internal fun reserveObjectRequest(picture: MsnDisplayPicture, retry: Boolean = false): ReservedObjectRequest? {
+        v2?.let { return it.reserveObjectRequest(picture, retry) }
+        return synchronized(pendingCalls) {
             val now = System.nanoTime()
             pendingCalls.entries
                 .filter { now - it.value.createdAtNanos >= REQUEST_TIMEOUT_NANOS ||
@@ -297,10 +333,18 @@ internal class MsnpP2pSession(
             val sessionId = nextId()
             val callId = MsnpP2pUtil.randomGuid()
             pendingCalls[sessionId] = PendingObjectRequest(callId, picture, now)
-            sessionId to callId
-        } ?: return
+            ReservedObjectRequest(sessionId.toLong() and 0xffff_ffffL, callId, picture)
+        }
+    }
+
+    internal suspend fun sendReservedObjectRequest(reserved: ReservedObjectRequest) {
+        v2?.let {
+            it.sendReservedObjectRequest(reserved)
+            return
+        }
+        val sessionId = reserved.sessionId.toInt()
         val branch = MsnpP2pUtil.randomGuid()
-        val content = MsnpP2pUtil.displayPictureRequestContent(sessionId, picture)
+        val content = MsnpP2pUtil.displayPictureRequestContent(sessionId, reserved.picture)
         sendMessage(
             sessionId = 0,
             flags = P2P_NO_FLAG,
@@ -310,12 +354,31 @@ internal class MsnpP2pSession(
                 to = remoteEmail,
                 from = localEmail,
                 branch = branch,
-                callId = callId,
+                callId = reserved.callId,
                 cseq = 0,
                 contentType = MsnpP2pUtil.SESSION_REQUEST_CONTENT_TYPE,
                 content = content,
             ),
         )
+    }
+
+    internal fun releaseObjectRequest(reserved: ReservedObjectRequest) {
+        v2?.let {
+            it.releaseObjectRequest(reserved)
+            return
+        }
+        synchronized(pendingCalls) {
+            val key = reserved.sessionId.toInt()
+            val entry = pendingCalls[key]
+            if (entry != null && entry.callId == reserved.callId) {
+                pendingCalls.remove(key, entry)
+            }
+        }
+    }
+
+    suspend fun requestDisplayPicture(picture: MsnDisplayPicture, retry: Boolean = false) {
+        val reserved = reserveObjectRequest(picture, retry) ?: return
+        sendReservedObjectRequest(reserved)
     }
 
     suspend fun requestVoiceClip(clip: MsnDisplayPicture) {

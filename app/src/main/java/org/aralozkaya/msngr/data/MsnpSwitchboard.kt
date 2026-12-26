@@ -5,6 +5,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -99,11 +100,17 @@ internal class MsnpSwitchboardSession(
     private val routedDestinations = ConcurrentHashMap<MsnpP2pSession, String>()
     private data class DeferredBinding(val destination: String, val routeSeq: Long)
     private val deferredBindings = ConcurrentHashMap<MsnpP2pSession, DeferredBinding>()
-    private data class WinkRetryTarget(val peer: MsnpP2pSession, val destination: String)
+    private data class WinkRetryTarget(val peer: MsnpP2pSession, val destination: String, val offerRouteSeq: Long)
     private val winkPeers = LinkedHashMap<Pair<String, String>, WinkRetryTarget>()
     private val pendingOwnMessages = ArrayDeque<MsnpCommand>()
     private data class PendingObjectFetchKey(val peer: MsnpP2pSession, val sha1d: String)
-    private val pendingObjectFetches = LinkedHashMap<PendingObjectFetchKey, suspend () -> Unit>()
+    private data class PendingObjectFetch(
+        val peer: MsnpP2pSession,
+        val destination: String,
+        val metadata: MsnDisplayPicture,
+        val isVoiceClip: Boolean,
+    )
+    private val pendingObjectFetches = LinkedHashMap<PendingObjectFetchKey, PendingObjectFetch>()
     private val chunkAssembler = SwitchboardChunkAssembler()
     private val pendingMessageAcks = ConcurrentHashMap<Int, CompletableDeferred<Unit>>()
     private val pictureSessionLazy = lazy {
@@ -173,19 +180,20 @@ internal class MsnpSwitchboardSession(
             if (winkPeers.size >= MAX_PENDING_OWN_MESSAGES) {
                 winkPeers.keys.firstOrNull()?.let(winkPeers::remove)
             }
-            winkPeers[key] = WinkRetryTarget(peer, destination)
+            winkPeers[key] = WinkRetryTarget(peer, destination, peer.currentRouteSeq())
         }
     }
 
     private fun enqueuePendingObjectFetch(
         peer: MsnpP2pSession,
-        sha1d: String,
-        fetch: suspend () -> Unit,
+        destination: String,
+        metadata: MsnDisplayPicture,
+        isVoiceClip: Boolean,
     ) {
-        val key = PendingObjectFetchKey(peer, sha1d)
+        val key = PendingObjectFetchKey(peer, metadata.sha1d)
         if (pendingObjectFetches.containsKey(key)) return
         if (pendingObjectFetches.keys.count { it.peer === peer } >= MsnpP2pSession.MAX_PENDING_CALLS) return
-        pendingObjectFetches[key] = fetch
+        pendingObjectFetches[key] = PendingObjectFetch(peer, destination, metadata, isVoiceClip)
     }
 
     // A replacement must not steal a live transfer while waiting for ANS.
@@ -282,6 +290,17 @@ internal class MsnpSwitchboardSession(
         }
         val queuedFetches = pendingObjectFetches.values.toList()
         pendingObjectFetches.clear()
+        val reservedFetches = if (!closed.get()) {
+            queuedFetches.mapNotNull { fetch ->
+                if (fetch.isVoiceClip) {
+                    require(fetch.metadata.objectType == 11 &&
+                        fetch.metadata.size in 1..org.aralozkaya.msngr.protocol.MsnVoiceClip.MAX_WAV_BYTES)
+                }
+                fetch.peer.reserveObjectRequest(fetch.metadata)?.let { fetch to it }
+            }
+        } else {
+            emptyList()
+        }
         receiverJob = scope.launch {
             try {
                 while (isActive && !closed.get()) handle(transport.receive())
@@ -292,11 +311,31 @@ internal class MsnpSwitchboardSession(
                 close()
             }
         }
-        if (queuedFetches.isNotEmpty()) {
+        if (reservedFetches.isNotEmpty()) {
             objectFetchJob = scope.launch {
-                for (fetch in queuedFetches) {
-                    if (!isActive || closed.get()) break
-                    runCatching { fetch() }
+                var index = 0
+                try {
+                    while (index < reservedFetches.size) {
+                        if (!isActive || closed.get()) break
+                        val (fetch, reserved) = reservedFetches[index++]
+                        var sent = false
+                        try {
+                            fetch.peer.withPacketSender({ queueP2pPacket(fetch.destination, it) }) {
+                                fetch.peer.sendReservedObjectRequest(reserved)
+                            }
+                            sent = true
+                        } catch (cancel: kotlinx.coroutines.CancellationException) {
+                            if (!sent) fetch.peer.releaseObjectRequest(reserved)
+                            throw cancel
+                        } catch (_: Exception) {
+                            if (!sent) fetch.peer.releaseObjectRequest(reserved)
+                        }
+                    }
+                } finally {
+                    while (index < reservedFetches.size) {
+                        val (fetch, reserved) = reservedFetches[index++]
+                        fetch.peer.releaseObjectRequest(reserved)
+                    }
                 }
             }
         }
@@ -389,8 +428,12 @@ internal class MsnpSwitchboardSession(
         } else {
             val target = synchronized(winkPeers) { winkPeers[sender to metadata.sha1d] }
             if (target != null) {
-                target.peer.withPacketSender({ queueP2pPacket(target.destination, it) }) {
+                if (target.peer.hasActiveRouteNewerThan(target.offerRouteSeq)) {
                     target.peer.requestDisplayPicture(metadata, retry = true)
+                } else {
+                    target.peer.withPacketSender({ queueP2pPacket(target.destination, it) }) {
+                        target.peer.requestDisplayPicture(metadata, retry = true)
+                    }
                 }
             } else {
                 pictureSession.requestDisplayPicture(metadata, retry = true)
@@ -589,13 +632,7 @@ internal class MsnpSwitchboardSession(
                         p2pPeer(sender, sourceEndpoint)?.requestVoiceClip(message.metadata)
                     } else {
                         lookupP2pPeer(sender, sourceEndpoint)?.let { (peer, dest) ->
-                            enqueuePendingObjectFetch(peer, message.metadata.sha1d) {
-                                if (!closed.get()) {
-                                    peer.withPacketSender({ queueP2pPacket(dest, it) }) {
-                                        peer.requestVoiceClip(message.metadata)
-                                    }
-                                }
-                            }
+                            enqueuePendingObjectFetch(peer, dest, message.metadata, isVoiceClip = true)
                         }
                     }
                 }
@@ -618,13 +655,7 @@ internal class MsnpSwitchboardSession(
                         if (resolved != null) {
                             val (peer, dest) = resolved
                             recordWinkRetryTarget(sender, message.metadata.sha1d, peer, dest)
-                            enqueuePendingObjectFetch(peer, message.metadata.sha1d) {
-                                if (!closed.get()) {
-                                    peer.withPacketSender({ queueP2pPacket(dest, it) }) {
-                                        peer.requestDisplayPicture(message.metadata)
-                                    }
-                                }
-                            }
+                            enqueuePendingObjectFetch(peer, dest, message.metadata, isVoiceClip = false)
                         }
                     }
                 }
@@ -800,7 +831,14 @@ internal class MsnpSwitchboardSession(
         val sent = outgoingP2pPackets.trySend(OutgoingPicturePacket(destination, bytes, delivered))
         if (sent.isFailure) throw UnsentP2pPacketException(sent.exceptionOrNull())
         onP2pPacketQueued?.invoke(bytes)
-        delivered?.await()
+        if (delivered != null) {
+            val holder = currentCoroutineContext()[DeferredDeliveryHolder]
+            if (holder != null) {
+                holder.awaitDelivery = { delivered.await() }
+            } else {
+                delivered.await()
+            }
+        }
     }
 
     private fun switchboardIdentity(): String =
