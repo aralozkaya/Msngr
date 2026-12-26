@@ -90,7 +90,13 @@ internal class MsnpP2pSession(
     ) {
         synchronized(bindingLock) {
             fallbackBindings.entries.removeIf { !it.value.isActive() }
-            val seq = nextRouteSeq++
+            val seq = if (primaryBinding.owner === owner &&
+                primaryBinding.destination.equals(destination, ignoreCase = true)
+            ) {
+                primaryBinding.routeSeq
+            } else {
+                nextRouteSeq++
+            }
             if (primaryBinding.owner !== owner && primaryBinding.isActive()) {
                 fallbackBindings[primaryBinding.owner] = primaryBinding
             }
@@ -159,11 +165,23 @@ internal class MsnpP2pSession(
             override.sender(packet)
             return
         }
+        val preferNewerFallback = isFileDataP2pPacket(packet)
         val attemptedOwners = HashSet<Any>()
         while (true) {
             val binding = synchronized(bindingLock) {
                 fallbackBindings.entries.removeIf { !it.value.isActive() }
-                if (primaryBinding.isActive() && primaryBinding.owner !in attemptedOwners) {
+                val newerFallback = if (preferNewerFallback) {
+                    fallbackBindings.values
+                        .filter { it.owner !in attemptedOwners && it.routeSeq > primaryBinding.routeSeq }
+                        .maxWithOrNull(compareBy<SenderBinding> { it.ready }.thenBy { it.routeSeq })
+                } else {
+                    null
+                }
+                if (newerFallback != null) {
+                    // Keep primaryBinding intact while a newer replacement is still answering ANS
+                    // so non-file packets stay on the established board.
+                    newerFallback
+                } else if (primaryBinding.isActive() && primaryBinding.owner !in attemptedOwners) {
                     primaryBinding
                 } else {
                     val candidate = fallbackBindings.values
@@ -653,16 +671,26 @@ internal class MsnpP2pSession(
     private fun nextId(): Int = ids.incrementAndGet()
 
 
-    private companion object {
-        const val P2P_NO_FLAG = 0
-        const val P2P_ACK = 0x2
-        const val P2P_MSN_OBJECT_DATA = 0x20
-        const val MAX_CHUNK_BYTES = 1_202
-        const val MAX_SLP_BYTES = 16 * 1024
-        const val MAX_PICTURE_BYTES = org.aralozkaya.msngr.protocol.DisplayPictureLimits.MAX_BYTES
-        const val MAX_INCOMING_MESSAGES = 8
+    internal companion object {
+        private const val P2P_NO_FLAG = 0
+        private const val P2P_ACK = 0x2
+        private const val P2P_MSN_OBJECT_DATA = 0x20
+        private const val MAX_CHUNK_BYTES = 1_202
+        private const val MAX_SLP_BYTES = 16 * 1024
+        private const val MAX_PICTURE_BYTES = org.aralozkaya.msngr.protocol.DisplayPictureLimits.MAX_BYTES
+        private const val MAX_INCOMING_MESSAGES = 8
         const val MAX_PENDING_CALLS = 8
-        const val REQUEST_TIMEOUT_NANOS = 30_000_000_000L
+        private const val REQUEST_TIMEOUT_NANOS = 30_000_000_000L
+    }
+}
+
+internal fun isFileDataP2pPacket(bytes: ByteArray): Boolean {
+    val v2 = P2pV2Packet.parse(bytes)
+    return if (v2 != null) {
+        v2.sessionId != 0L && v2.tfCombination and 6 == 6
+    } else {
+        bytes.size >= 48 && ByteBuffer.wrap(bytes, 28, 4)
+            .order(ByteOrder.LITTLE_ENDIAN).int and 0x10 != 0
     }
 }
 
