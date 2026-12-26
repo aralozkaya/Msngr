@@ -1944,6 +1944,9 @@
     <string name="msnp_storage_action_failed">Depolama %1$s işlemi tamamlanamadı.</string>
     <string name="err_sb_no_contact">Santralde konuşma kişisi yok.</string>
     <string name="err_sb_closed">Santral kapalı.</string>
+    <string name="err_sb_invite_timeout">Sohbet sunucusu davete zamanında yanıt vermedi.</string>
+    <string name="err_sb_auth_timeout">Sohbet sunucusu oturum açma isteğine zamanında yanıt vermedi.</string>
+    <string name="err_sb_join_timeout">Kişi sohbete zamanında katılmadı. Daha sonra tekrar deneyin.</string>
     <string name="err_game_invite_ended">Bu oyun daveti sona erdi.</string>
     <string name="err_sb_disconnected_retry">Konuşma bağlantısı kesildi. Tekrar deneyin.</string>
     <string name="err_wink_sender_mismatch">Göz kırpması göndericisi bu konuşmayla eşleşmiyor.</string>

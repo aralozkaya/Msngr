@@ -122,28 +122,90 @@ internal class MsnpP2pV2Session(
     suspend fun cancelFile(id: String) { files.cancel(id) }
     fun closeFileTransfers() { if (photoApplicationLazy.isInitialized()) photos.disconnect(); if (gameApplicationLazy.isInitialized()) games.disconnect(); if (fileApplicationLazy.isInitialized()) files.close() }
 
+    internal fun reserveObjectRequest(
+        picture: MsnDisplayPicture,
+        retry: Boolean = false,
+        createdAtNanos: Long = System.nanoTime(),
+    ): ReservedObjectRequest? =
+        synchronized(pendingCalls) {
+            val now = System.nanoTime()
+            pendingCalls.entries
+                .filter {
+                    val anchor = it.value.sentAtNanos ?: it.value.reservedAtNanos
+                    now - anchor >= REQUEST_TIMEOUT_NANOS ||
+                        (retry && it.value.picture.sha1d == picture.sha1d)
+                }
+                .forEach { pendingCalls.remove(it.key, it.value) }
+            if (pendingCalls.values.any {
+                    it.picture.sha1d == picture.sha1d &&
+                        (it.sentAtNanos == null || now - it.createdAtNanos < REQUEST_TIMEOUT_NANOS)
+                }
+            ) return@synchronized null
+            val activeCount = pendingCalls.values.count {
+                it.sentAtNanos == null || now - it.createdAtNanos < REQUEST_TIMEOUT_NANOS
+            }
+            if (activeCount >= MAX_PENDING_CALLS) return@synchronized null
+            if (pendingCalls.size >= MAX_PENDING_CALLS * 2) {
+                pendingCalls.entries
+                    .filter { it.value.sentAtNanos != null && now - it.value.createdAtNanos >= REQUEST_TIMEOUT_NANOS }
+                    .minByOrNull { it.value.sentAtNanos ?: Long.MAX_VALUE }
+                    ?.let { pendingCalls.remove(it.key, it.value) }
+            }
+            val sessionId = nextSessionId()
+            val callId = MsnpP2pUtil.randomGuid()
+            pendingCalls[sessionId] = PendingObjectRequest(callId, picture, minOf(createdAtNanos, now), reservedAtNanos = now)
+            ReservedObjectRequest(sessionId, callId, picture)
+        }
+
+    private fun isObjectRequestActive(reserved: ReservedObjectRequest): Boolean =
+        synchronized(pendingCalls) {
+            pendingCalls[reserved.sessionId]?.callId == reserved.callId
+        }
+
+    private fun markObjectRequestSent(reserved: ReservedObjectRequest): Boolean =
+        synchronized(pendingCalls) {
+            val entry = pendingCalls[reserved.sessionId]
+            if (entry == null || entry.callId != reserved.callId) return false
+            entry.sentAtNanos = System.nanoTime()
+            true
+        }
+
+    internal suspend fun sendReservedObjectRequest(reserved: ReservedObjectRequest) {
+        if (!isObjectRequestActive(reserved)) return
+        val content = MsnpP2pUtil.displayPictureRequestContent(reserved.sessionId, reserved.picture)
+        val bytes = sipMessage(
+            firstLine = "INVITE MSNMSGR:$destination MSNSLP/1.0",
+            to = destination,
+            from = source,
+            branch = MsnpP2pUtil.randomGuid(),
+            callId = reserved.callId,
+            cseq = 0,
+            contentType = MsnpP2pUtil.SESSION_REQUEST_CONTENT_TYPE,
+            content = content,
+        )
+        withSendLock {
+            if (!markObjectRequestSent(reserved)) return@withSendLock
+            try {
+                sendApplicationControl(bytes)
+            } catch (error: Throwable) {
+                releaseObjectRequest(reserved)
+                throw error
+            }
+        }
+    }
+
+    internal fun releaseObjectRequest(reserved: ReservedObjectRequest) {
+        synchronized(pendingCalls) {
+            val entry = pendingCalls[reserved.sessionId]
+            if (entry != null && entry.callId == reserved.callId) {
+                pendingCalls.remove(reserved.sessionId, entry)
+            }
+        }
+    }
+
     suspend fun requestDisplayPicture(picture: MsnDisplayPicture, retry: Boolean = false) {
-        val now = System.nanoTime()
-        pendingCalls.entries
-            .filter { now - it.value.createdAtNanos >= REQUEST_TIMEOUT_NANOS ||
-                (retry && it.value.picture.sha1d == picture.sha1d) }
-            .forEach { pendingCalls.remove(it.key, it.value) }
-        if (pendingCalls.values.any { it.picture.sha1d == picture.sha1d }) return
-        if (pendingCalls.size >= MAX_PENDING_CALLS) return
-        val sessionId = nextSessionId()
-        val callId = MsnpP2pUtil.randomGuid()
-        pendingCalls[sessionId] = PendingObjectRequest(callId, picture, now)
-        val content = MsnpP2pUtil.displayPictureRequestContent(sessionId, picture)
-        sendApplicationControl(sipMessage(
-                firstLine = "INVITE MSNMSGR:$destination MSNSLP/1.0",
-                to = destination,
-                from = source,
-                branch = MsnpP2pUtil.randomGuid(),
-                callId = callId,
-                cseq = 0,
-                contentType = MsnpP2pUtil.SESSION_REQUEST_CONTENT_TYPE,
-                content = content,
-            ))
+        val reserved = reserveObjectRequest(picture, retry) ?: return
+        sendReservedObjectRequest(reserved)
     }
 
     suspend fun handle(bytes: ByteArray) {
@@ -305,6 +367,7 @@ internal class MsnpP2pV2Session(
                 val count = input.read(buffer, 0, minOf(buffer.size.toLong(), size - offset).toInt())
                 check(count > 0) { "The file changed during transfer." }
                 val remaining = size - offset - count
+                val holder = DeferredDeliveryHolder()
                 withSendLock {
                     val firstOnBridge = localSynSent.compareAndSet(false, true)
                     val op = (if (remaining == 0L) OP_RAK else OP_NONE) or
@@ -322,8 +385,9 @@ internal class MsnpP2pV2Session(
                     if (remaining == 0L) files.expectAcknowledgement(session, (packet.identifier + packet.messageSize) and UINT_MASK)
                     // Publish before sending: an in-memory or fast peer can acknowledge synchronously.
                     offset += count; progress(offset)
-                    sendPacket(packet.encode())
+                    withContext(holder) { sendPacket(packet.encode()) }
                 }
+                holder.awaitDelivery?.invoke()
             }
         }
     }
