@@ -119,9 +119,8 @@ internal class MsnpSwitchboardSession(
     private data class PendingObjectFetch(
         val peer: MsnpP2pSession,
         val destination: String,
-        val metadata: MsnDisplayPicture,
-        val isVoiceClip: Boolean,
-        val offeredAtNanos: Long = System.nanoTime(),
+        val reserved: ReservedObjectRequest,
+        val state: AtomicInteger = AtomicInteger(0),
     )
     private val pendingObjectFetches = LinkedHashMap<PendingObjectFetchKey, PendingObjectFetch>()
     private val chunkAssembler = SwitchboardChunkAssembler()
@@ -205,10 +204,17 @@ internal class MsnpSwitchboardSession(
         metadata: MsnDisplayPicture,
         isVoiceClip: Boolean,
     ) {
+        if (isVoiceClip) {
+            require(metadata.objectType == 11 &&
+                metadata.size in 1..org.aralozkaya.msngr.protocol.MsnVoiceClip.MAX_WAV_BYTES)
+        }
         val key = PendingObjectFetchKey(peer, metadata.sha1d)
-        if (pendingObjectFetches.containsKey(key)) return
-        if (pendingObjectFetches.keys.count { it.peer === peer } >= MsnpP2pSession.MAX_PENDING_CALLS) return
-        pendingObjectFetches[key] = PendingObjectFetch(peer, destination, metadata, isVoiceClip)
+        val offeredAtNanos = System.nanoTime()
+        synchronized(pendingObjectFetches) {
+            if (closed.get() || pendingObjectFetches.containsKey(key)) return
+            val reserved = peer.reserveObjectRequest(metadata, createdAtNanos = offeredAtNanos) ?: return
+            pendingObjectFetches[key] = PendingObjectFetch(peer, destination, reserved)
+        }
     }
 
     // Keep non-file primary ownership on the established board while a replacement waits for ANS.
@@ -306,18 +312,27 @@ internal class MsnpSwitchboardSession(
                 }
             }
         }
-        val queuedFetches = pendingObjectFetches.values.toList()
-        pendingObjectFetches.clear()
-        val reservedFetches = if (!closed.get()) {
-            queuedFetches.mapNotNull { fetch ->
-                if (fetch.isVoiceClip) {
-                    require(fetch.metadata.objectType == 11 &&
-                        fetch.metadata.size in 1..org.aralozkaya.msngr.protocol.MsnVoiceClip.MAX_WAV_BYTES)
+        val trackedFetches: List<PendingObjectFetch>
+        val releaseUnsent: (() -> Unit)?
+        synchronized(pendingObjectFetches) {
+            trackedFetches = pendingObjectFetches.values.toList()
+            pendingObjectFetches.clear()
+            if (closed.get() || trackedFetches.isEmpty()) {
+                trackedFetches.forEach { fetch ->
+                    if (fetch.state.compareAndSet(0, 2)) fetch.peer.releaseObjectRequest(fetch.reserved)
                 }
-                fetch.peer.reserveObjectRequest(fetch.metadata, createdAtNanos = fetch.offeredAtNanos)?.let { fetch to it }
+                releaseUnsent = null
+            } else {
+                val hook: () -> Unit = {
+                    for (fetch in trackedFetches) {
+                        if (fetch.state.compareAndSet(0, 2)) {
+                            fetch.peer.releaseObjectRequest(fetch.reserved)
+                        }
+                    }
+                }
+                releasePendingObjectFetchReservations.set(hook)
+                releaseUnsent = hook
             }
-        } else {
-            emptyList()
         }
         receiverJob = scope.launch {
             try {
@@ -330,51 +345,35 @@ internal class MsnpSwitchboardSession(
             }
         }
         if (closed.get()) receiverJob?.cancel()
-        if (reservedFetches.isNotEmpty()) {
-            if (closed.get()) {
-                reservedFetches.forEach { (fetch, reserved) -> fetch.peer.releaseObjectRequest(reserved) }
-            } else {
-                // 0 = pending, 1 = sending/sent, 2 = released before send
-                val trackedFetches = reservedFetches.map { (fetch, reserved) ->
-                    Triple(fetch, reserved, AtomicInteger(0))
-                }
-                val releaseUnsent: () -> Unit = {
-                    for ((fetch, reserved, state) in trackedFetches) {
-                        if (state.compareAndSet(0, 2)) {
-                            fetch.peer.releaseObjectRequest(reserved)
-                        }
-                    }
-                }
-                releasePendingObjectFetchReservations.set(releaseUnsent)
-                val job = scope.launch {
-                    for ((fetch, reserved, state) in trackedFetches) {
-                        if (!isActive || closed.get()) break
-                        if (!state.compareAndSet(0, 1)) continue
-                        var sent = false
-                        try {
-                            fetch.peer.withPacketSender({ queueP2pPacket(fetch.destination, it) }) {
-                                kotlinx.coroutines.withContext(PacketDiscardHook { fetch.peer.releaseObjectRequest(reserved) }) {
-                                    fetch.peer.sendReservedObjectRequest(reserved)
-                                }
+        if (releaseUnsent != null) {
+            val job = scope.launch {
+                for (fetch in trackedFetches) {
+                    if (!isActive || closed.get()) break
+                    if (!fetch.state.compareAndSet(0, 1)) continue
+                    var sent = false
+                    try {
+                        fetch.peer.withPacketSender({ queueP2pPacket(fetch.destination, it) }) {
+                            kotlinx.coroutines.withContext(PacketDiscardHook { fetch.peer.releaseObjectRequest(fetch.reserved) }) {
+                                fetch.peer.sendReservedObjectRequest(fetch.reserved)
                             }
-                            sent = true
-                        } catch (cancel: kotlinx.coroutines.CancellationException) {
-                            if (!sent) fetch.peer.releaseObjectRequest(reserved)
-                            throw cancel
-                        } catch (_: Exception) {
-                            if (!sent) fetch.peer.releaseObjectRequest(reserved)
                         }
+                        sent = true
+                    } catch (cancel: kotlinx.coroutines.CancellationException) {
+                        if (!sent) fetch.peer.releaseObjectRequest(fetch.reserved)
+                        throw cancel
+                    } catch (_: Exception) {
+                        if (!sent) fetch.peer.releaseObjectRequest(fetch.reserved)
                     }
                 }
-                job.invokeOnCompletion {
-                    releasePendingObjectFetchReservations.compareAndSet(releaseUnsent, null)
-                    releaseUnsent()
-                }
-                objectFetchJob = job
-                if (closed.get()) {
-                    job.cancel()
-                    releaseUnsent()
-                }
+            }
+            job.invokeOnCompletion {
+                releasePendingObjectFetchReservations.compareAndSet(releaseUnsent, null)
+                releaseUnsent()
+            }
+            objectFetchJob = job
+            if (closed.get()) {
+                job.cancel()
+                releaseUnsent()
             }
         }
     }
@@ -494,7 +493,13 @@ internal class MsnpSwitchboardSession(
         receiverJob = null
         objectFetchJob?.cancel()
         objectFetchJob = null
-        releasePendingObjectFetchReservations.getAndSet(null)?.invoke()
+        synchronized(pendingObjectFetches) {
+            pendingObjectFetches.values.forEach { fetch ->
+                if (fetch.state.compareAndSet(0, 2)) fetch.peer.releaseObjectRequest(fetch.reserved)
+            }
+            pendingObjectFetches.clear()
+            releasePendingObjectFetchReservations.getAndSet(null)?.invoke()
+        }
         p2pSenderJob?.cancel()
         p2pSenderJob = null
         outgoingP2pPackets.cancel()

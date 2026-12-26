@@ -2498,6 +2498,122 @@ class MsnpSwitchboardTest {
         }
     }
 
+    @Test fun liveBoardFillingSharedQuotaDuringReplacementHandshakeCannotStealPreAnswerVoiceClipSlot() = runBlocking {
+        val endpoint = "11111111-1111-1111-1111-111111111111"
+        val peers = java.util.concurrent.ConcurrentHashMap<String, MsnpP2pSession>()
+        val preClip = MsnDisplayPicture.create(contactEmail, ByteArray(80) { 121 }, 11)
+        val siblingClips = (1..8).map { i ->
+            MsnDisplayPicture.create(contactEmail, ByteArray(80) { (130 + i + it).toByte() }.also { it[0] = i.toByte() }, 11)
+        }
+        val liveEvents = CopyOnWriteArrayList<SwitchboardEvent>()
+        val liveTransport = ScriptedSwitchboardTransport(signedInEmail, contactEmail)
+        val liveBoard = MsnpSwitchboardSession(
+            signedInEmail, machineGuid, contactEmail,
+            SwitchboardInvitation("mock.example", 1864, "live-key"), liveTransport,
+            CoroutineScope(SupervisorJob() + Dispatchers.Default), liveEvents::add,
+            remoteEndpointId = endpoint, sharedP2pPeers = peers, handshakeTimeoutMillis = 2_000,
+        )
+        val preClipHandled = CompletableDeferred<Unit>()
+        val releaseAns = CompletableDeferred<Unit>()
+        val replacementTransport = ScriptedSwitchboardTransport(signedInEmail, contactEmail)
+        val waitingReplacement = object : MsnpTransport by replacementTransport {
+            private var receiveCount = 0
+            private var ansTxId: Int? = null
+            override suspend fun send(command: MsnpCommand) {
+                if (command.verb == "ANS") {
+                    ansTxId = command.transactionId
+                    replacementTransport.deliver(
+                        MsnpCommand("IRO", command.transactionId, listOf("1", "1", "$contactEmail;{$endpoint}", "NLN", "0:0")),
+                    )
+                    replacementTransport.deliver(
+                        MsnpCommand("MSG", parameters = listOf("$contactEmail;{$endpoint}"), payload =
+                            Msnp18Protocol.voiceClipPayload(preClip)),
+                    )
+                } else {
+                    replacementTransport.send(command)
+                }
+            }
+            override suspend fun receive(): MsnpCommand {
+                val idx = ++receiveCount
+                if (idx == 3) {
+                    preClipHandled.complete(Unit)
+                    releaseAns.await()
+                    return MsnpCommand("ANS", ansTxId, listOf("OK"))
+                }
+                return replacementTransport.receive()
+            }
+        }
+        try {
+            liveBoard.connect()
+            val replacement = MsnpSwitchboardSession(
+                signedInEmail, machineGuid, contactEmail,
+                SwitchboardInvitation("mock.example", 1864, "repl-key", "4242", contactEmail), waitingReplacement,
+                CoroutineScope(SupervisorJob() + Dispatchers.Default), {},
+                remoteEndpointId = endpoint, sharedP2pPeers = peers, handshakeTimeoutMillis = 2_000,
+            )
+            try {
+                val connecting = async { replacement.connect() }
+                withTimeout(2_000) { preClipHandled.await() }
+
+                // Live sibling board receives 8 distinct voice clips while replacement is still answering.
+                for (clip in siblingClips) {
+                    liveTransport.deliver(
+                        MsnpCommand("MSG", parameters = listOf("$contactEmail;{$endpoint}"), payload =
+                            Msnp18Protocol.voiceClipPayload(clip)),
+                    )
+                }
+                liveTransport.deliver(message(Msnp18Protocol.textPayload("sibling-done")))
+                withTimeout(2_000) {
+                    while (!liveEvents.contains(SwitchboardEvent.Text(contactEmail, "sibling-done"))) {
+                        kotlinx.coroutines.delay(5)
+                    }
+                }
+
+                releaseAns.complete(Unit)
+                connecting.await()
+                withTimeout(2_000) {
+                    while (replacementTransport.sent.none { it.isP2pRequestFor(preClip.sha1d) }) {
+                        kotlinx.coroutines.delay(5)
+                    }
+                }
+                assertEquals(1, replacementTransport.sent.count { it.isP2pRequestFor(preClip.sha1d) })
+            } finally {
+                releaseAns.complete(Unit)
+                replacement.close()
+            }
+        } finally {
+            liveBoard.close()
+        }
+    }
+
+    @Test fun hardRetentionLimitRejectsNewReservationWithoutEvictingLiveCorrelation() = runBlocking {
+        val clips = (1..17).map { i ->
+            MsnDisplayPicture.create(contactEmail, ByteArray(80) { (150 + i + it).toByte() }.also { it[0] = i.toByte() }, 11)
+        }
+        for (remoteEndpoint in listOf(null, "11111111-1111-1111-1111-111111111111")) {
+            val peer = MsnpP2pSession(
+                localEmail = signedInEmail,
+                remoteEmail = contactEmail,
+                sendPacket = {},
+                localPicture = { null },
+                onDisplayPicture = {},
+                localEndpointId = machineGuid,
+                remoteEndpointId = remoteEndpoint,
+            )
+            val expiredOfferTime = System.nanoTime() - 31_000_000_000L
+            val reserved = clips.take(16).map { clip ->
+                val r = requireNotNull(peer.reserveObjectRequest(clip, createdAtNanos = expiredOfferTime))
+                peer.sendReservedObjectRequest(r)
+                r
+            }
+            // Hard retention limit contains 16 live calls; clip 17 must be rejected without evicting call 0.
+            assertTrue("Expected clip 17 rejected at hard limit for remoteEndpoint=$remoteEndpoint",
+                peer.reserveObjectRequest(clips[16]) == null)
+            assertTrue("Expected live call 0 to stay routable for remoteEndpoint=$remoteEndpoint",
+                peer.hasActiveSessionId(reserved[0].sessionId))
+        }
+    }
+
     @Test fun closingSwitchboardWithQueuedDeferredObjectRequestBeforeWriteReleasesReservation() = runBlocking {
         val endpoint = "11111111-1111-1111-1111-111111111111"
         val clip = MsnDisplayPicture.create(contactEmail, ByteArray(80) { 83 }, 11)

@@ -145,12 +145,7 @@ internal class MsnpP2pV2Session(
                 it.sentAtNanos == null || now - it.createdAtNanos < REQUEST_TIMEOUT_NANOS
             }
             if (activeCount >= MAX_PENDING_CALLS) return@synchronized null
-            if (pendingCalls.size >= MAX_PENDING_CALLS * 2) {
-                pendingCalls.entries
-                    .filter { it.value.sentAtNanos != null && now - it.value.createdAtNanos >= REQUEST_TIMEOUT_NANOS }
-                    .minByOrNull { it.value.sentAtNanos ?: Long.MAX_VALUE }
-                    ?.let { pendingCalls.remove(it.key, it.value) }
-            }
+            if (pendingCalls.size >= MAX_PENDING_CALLS * 2) return@synchronized null
             val sessionId = nextSessionId()
             val callId = MsnpP2pUtil.randomGuid()
             pendingCalls[sessionId] = PendingObjectRequest(callId, picture, minOf(createdAtNanos, now), reservedAtNanos = now)
