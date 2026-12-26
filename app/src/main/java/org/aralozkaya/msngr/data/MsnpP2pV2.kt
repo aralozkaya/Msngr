@@ -137,18 +137,28 @@ internal class MsnpP2pV2Session(
             ReservedObjectRequest(sessionId, callId, picture)
         }
 
+    private fun isObjectRequestActive(reserved: ReservedObjectRequest): Boolean =
+        synchronized(pendingCalls) {
+            pendingCalls[reserved.sessionId]?.callId == reserved.callId
+        }
+
     internal suspend fun sendReservedObjectRequest(reserved: ReservedObjectRequest) {
+        if (!isObjectRequestActive(reserved)) return
         val content = MsnpP2pUtil.displayPictureRequestContent(reserved.sessionId, reserved.picture)
-        sendApplicationControl(sipMessage(
-                firstLine = "INVITE MSNMSGR:$destination MSNSLP/1.0",
-                to = destination,
-                from = source,
-                branch = MsnpP2pUtil.randomGuid(),
-                callId = reserved.callId,
-                cseq = 0,
-                contentType = MsnpP2pUtil.SESSION_REQUEST_CONTENT_TYPE,
-                content = content,
-            ))
+        val bytes = sipMessage(
+            firstLine = "INVITE MSNMSGR:$destination MSNSLP/1.0",
+            to = destination,
+            from = source,
+            branch = MsnpP2pUtil.randomGuid(),
+            callId = reserved.callId,
+            cseq = 0,
+            contentType = MsnpP2pUtil.SESSION_REQUEST_CONTENT_TYPE,
+            content = content,
+        )
+        withSendLock {
+            if (!isObjectRequestActive(reserved)) return@withSendLock
+            sendApplicationControl(bytes)
+        }
     }
 
     internal fun releaseObjectRequest(reserved: ReservedObjectRequest) {

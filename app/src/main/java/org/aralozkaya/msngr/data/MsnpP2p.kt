@@ -337,28 +337,36 @@ internal class MsnpP2pSession(
         }
     }
 
+    private fun isObjectRequestActive(reserved: ReservedObjectRequest): Boolean =
+        synchronized(pendingCalls) {
+            pendingCalls[reserved.sessionId.toInt()]?.callId == reserved.callId
+        }
+
     internal suspend fun sendReservedObjectRequest(reserved: ReservedObjectRequest) {
         v2?.let {
             it.sendReservedObjectRequest(reserved)
             return
         }
+        if (!isObjectRequestActive(reserved)) return
         val sessionId = reserved.sessionId.toInt()
         val branch = MsnpP2pUtil.randomGuid()
         val content = MsnpP2pUtil.displayPictureRequestContent(sessionId, reserved.picture)
+        val body = sipMessage(
+            firstLine = "INVITE MSNMSGR:$remoteEmail MSNSLP/1.0",
+            to = remoteEmail,
+            from = localEmail,
+            branch = branch,
+            callId = reserved.callId,
+            cseq = 0,
+            contentType = MsnpP2pUtil.SESSION_REQUEST_CONTENT_TYPE,
+            content = content,
+        )
+        if (!isObjectRequestActive(reserved)) return
         sendMessage(
             sessionId = 0,
             flags = P2P_NO_FLAG,
             appId = 0,
-            body = sipMessage(
-                firstLine = "INVITE MSNMSGR:$remoteEmail MSNSLP/1.0",
-                to = remoteEmail,
-                from = localEmail,
-                branch = branch,
-                callId = reserved.callId,
-                cseq = 0,
-                contentType = MsnpP2pUtil.SESSION_REQUEST_CONTENT_TYPE,
-                content = content,
-            ),
+            body = body,
         )
     }
 

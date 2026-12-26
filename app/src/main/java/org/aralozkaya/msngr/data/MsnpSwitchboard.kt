@@ -218,9 +218,10 @@ internal class MsnpSwitchboardSession(
             peer.withPacketSender({ queueP2pPacket(dest, it) }, block)
         }
 
-    private var receiverJob: Job? = null
-    private var p2pSenderJob: Job? = null
-    private var objectFetchJob: Job? = null
+    @Volatile private var receiverJob: Job? = null
+    @Volatile private var p2pSenderJob: Job? = null
+    @Volatile private var objectFetchJob: Job? = null
+    private val releasePendingObjectFetchReservations = java.util.concurrent.atomic.AtomicReference<(() -> Unit)?>(null)
     @Volatile private var senderReady = false
 
     suspend fun connect() {
@@ -258,6 +259,7 @@ internal class MsnpSwitchboardSession(
                 close()
             }
         }
+        if (closed.get()) p2pSenderJob?.cancel()
         senderReady = true
         val boundPeers = deferredBindings.keys.toSet()
         deferredBindings.forEach { (peer, deferred) ->
@@ -311,13 +313,27 @@ internal class MsnpSwitchboardSession(
                 close()
             }
         }
+        if (closed.get()) receiverJob?.cancel()
         if (reservedFetches.isNotEmpty()) {
-            objectFetchJob = scope.launch {
-                var index = 0
-                try {
-                    while (index < reservedFetches.size) {
+            if (closed.get()) {
+                reservedFetches.forEach { (fetch, reserved) -> fetch.peer.releaseObjectRequest(reserved) }
+            } else {
+                // 0 = pending, 1 = sending/sent, 2 = released before send
+                val trackedFetches = reservedFetches.map { (fetch, reserved) ->
+                    Triple(fetch, reserved, AtomicInteger(0))
+                }
+                val releaseUnsent: () -> Unit = {
+                    for ((fetch, reserved, state) in trackedFetches) {
+                        if (state.compareAndSet(0, 2)) {
+                            fetch.peer.releaseObjectRequest(reserved)
+                        }
+                    }
+                }
+                releasePendingObjectFetchReservations.set(releaseUnsent)
+                val job = scope.launch {
+                    for ((fetch, reserved, state) in trackedFetches) {
                         if (!isActive || closed.get()) break
-                        val (fetch, reserved) = reservedFetches[index++]
+                        if (!state.compareAndSet(0, 1)) continue
                         var sent = false
                         try {
                             fetch.peer.withPacketSender({ queueP2pPacket(fetch.destination, it) }) {
@@ -331,11 +347,15 @@ internal class MsnpSwitchboardSession(
                             if (!sent) fetch.peer.releaseObjectRequest(reserved)
                         }
                     }
-                } finally {
-                    while (index < reservedFetches.size) {
-                        val (fetch, reserved) = reservedFetches[index++]
-                        fetch.peer.releaseObjectRequest(reserved)
-                    }
+                }
+                job.invokeOnCompletion {
+                    releasePendingObjectFetchReservations.compareAndSet(releaseUnsent, null)
+                    releaseUnsent()
+                }
+                objectFetchJob = job
+                if (closed.get()) {
+                    job.cancel()
+                    releaseUnsent()
                 }
             }
         }
@@ -454,6 +474,7 @@ internal class MsnpSwitchboardSession(
         receiverJob = null
         objectFetchJob?.cancel()
         objectFetchJob = null
+        releasePendingObjectFetchReservations.getAndSet(null)?.invoke()
         p2pSenderJob?.cancel()
         p2pSenderJob = null
         outgoingP2pPackets.cancel()
