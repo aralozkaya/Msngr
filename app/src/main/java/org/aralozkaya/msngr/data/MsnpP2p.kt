@@ -333,14 +333,17 @@ internal class MsnpP2pSession(
         return synchronized(pendingCalls) {
             val now = System.nanoTime()
             pendingCalls.entries
-                .filter { now - it.value.createdAtNanos >= REQUEST_TIMEOUT_NANOS ||
-                    (retry && it.value.picture.sha1d == picture.sha1d) }
+                .filter {
+                    val anchor = if (it.value.sent) it.value.createdAtNanos else it.value.reservedAtNanos
+                    now - anchor >= REQUEST_TIMEOUT_NANOS ||
+                        (retry && it.value.picture.sha1d == picture.sha1d)
+                }
                 .forEach { pendingCalls.remove(it.key, it.value) }
             if (pendingCalls.values.any { it.picture.sha1d == picture.sha1d }) return@synchronized null
             if (pendingCalls.size >= MAX_PENDING_CALLS) return@synchronized null
             val sessionId = nextId()
             val callId = MsnpP2pUtil.randomGuid()
-            pendingCalls[sessionId] = PendingObjectRequest(callId, picture, minOf(createdAtNanos, now))
+            pendingCalls[sessionId] = PendingObjectRequest(callId, picture, minOf(createdAtNanos, now), reservedAtNanos = now, sent = false)
             ReservedObjectRequest(sessionId.toLong() and 0xffff_ffffL, callId, picture)
         }
     }
@@ -348,6 +351,14 @@ internal class MsnpP2pSession(
     private fun isObjectRequestActive(reserved: ReservedObjectRequest): Boolean =
         synchronized(pendingCalls) {
             pendingCalls[reserved.sessionId.toInt()]?.callId == reserved.callId
+        }
+
+    private fun markObjectRequestSent(reserved: ReservedObjectRequest): Boolean =
+        synchronized(pendingCalls) {
+            val entry = pendingCalls[reserved.sessionId.toInt()]
+            if (entry == null || entry.callId != reserved.callId) return false
+            entry.sent = true
+            true
         }
 
     internal suspend fun sendReservedObjectRequest(reserved: ReservedObjectRequest) {
@@ -369,7 +380,7 @@ internal class MsnpP2pSession(
             contentType = MsnpP2pUtil.SESSION_REQUEST_CONTENT_TYPE,
             content = content,
         )
-        if (!isObjectRequestActive(reserved)) return
+        if (!markObjectRequestSent(reserved)) return
         sendMessage(
             sessionId = 0,
             flags = P2P_NO_FLAG,

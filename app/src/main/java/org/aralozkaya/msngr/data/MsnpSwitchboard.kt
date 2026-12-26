@@ -92,16 +92,28 @@ internal class MsnpSwitchboardSession(
     private val sendMutex = Mutex()
     private val closed = AtomicBoolean(false)
     private val participants = mutableSetOf<String>()
-    private data class OutgoingPicturePacket(val destination: String, val bytes: ByteArray,
-        val delivered: CompletableDeferred<Unit>? = null)
+    private data class OutgoingPicturePacket(
+        val destination: String,
+        val bytes: ByteArray,
+        val delivered: CompletableDeferred<Unit>? = null,
+        val onDiscarded: (() -> Unit)? = null,
+    )
+    private class PacketDiscardHook(val onDiscarded: () -> Unit) :
+        kotlin.coroutines.AbstractCoroutineContextElement(Key) {
+        companion object Key : kotlin.coroutines.CoroutineContext.Key<PacketDiscardHook>
+    }
     private val outgoingP2pPackets = Channel<OutgoingPicturePacket>(Channel.UNLIMITED,
-        onUndeliveredElement = { it.delivered?.completeExceptionally(UnsentP2pPacketException()) })
+        onUndeliveredElement = {
+            it.onDiscarded?.invoke()
+            it.delivered?.completeExceptionally(UnsentP2pPacketException())
+        })
     private val otherPicturePeers = ConcurrentHashMap<String, MsnpP2pSession>()
     private val routedDestinations = ConcurrentHashMap<MsnpP2pSession, String>()
     private data class DeferredBinding(val destination: String, val routeSeq: Long)
     private val deferredBindings = ConcurrentHashMap<MsnpP2pSession, DeferredBinding>()
     private data class WinkRetryTarget(val peer: MsnpP2pSession, val destination: String, val offerRouteSeq: Long)
     private val winkPeers = LinkedHashMap<Pair<String, String>, WinkRetryTarget>()
+    private val winkSenderPeers = HashMap<String, WinkRetryTarget>()
     private val pendingOwnMessages = ArrayDeque<MsnpCommand>()
     private data class PendingObjectFetchKey(val peer: MsnpP2pSession, val sha1d: String)
     private data class PendingObjectFetch(
@@ -176,12 +188,14 @@ internal class MsnpSwitchboardSession(
 
     private fun recordWinkRetryTarget(sender: String, sha1d: String, peer: MsnpP2pSession, destination: String) {
         synchronized(winkPeers) {
+            val target = WinkRetryTarget(peer, destination, peer.currentRouteSeq())
             val key = sender to sha1d
             winkPeers.remove(key)
             if (winkPeers.size >= MAX_PENDING_OWN_MESSAGES) {
                 winkPeers.keys.firstOrNull()?.let(winkPeers::remove)
             }
-            winkPeers[key] = WinkRetryTarget(peer, destination, peer.currentRouteSeq())
+            winkPeers[key] = target
+            winkSenderPeers[sender] = target
         }
     }
 
@@ -249,6 +263,7 @@ internal class MsnpSwitchboardSession(
             try {
                 for (packet in outgoingP2pPackets) {
                     if (closed.get()) {
+                        packet.onDiscarded?.invoke()
                         packet.delivered?.completeExceptionally(UnsentP2pPacketException())
                         continue
                     }
@@ -338,7 +353,9 @@ internal class MsnpSwitchboardSession(
                         var sent = false
                         try {
                             fetch.peer.withPacketSender({ queueP2pPacket(fetch.destination, it) }) {
-                                fetch.peer.sendReservedObjectRequest(reserved)
+                                kotlinx.coroutines.withContext(PacketDiscardHook { fetch.peer.releaseObjectRequest(reserved) }) {
+                                    fetch.peer.sendReservedObjectRequest(reserved)
+                                }
                             }
                             sent = true
                         } catch (cancel: kotlinx.coroutines.CancellationException) {
@@ -447,7 +464,9 @@ internal class MsnpSwitchboardSession(
         if (cached != null) {
             eventSink(SwitchboardEvent.WinkReceived(sender, metadata, cached))
         } else {
-            val target = synchronized(winkPeers) { winkPeers[sender to metadata.sha1d] }
+            val target = synchronized(winkPeers) {
+                winkPeers[sender to metadata.sha1d] ?: winkSenderPeers[sender]
+            }
             if (target != null) {
                 if (target.peer.hasActiveRouteNewerThan(target.offerRouteSeq)) {
                     target.peer.requestDisplayPicture(metadata, retry = true)
@@ -833,11 +852,21 @@ internal class MsnpSwitchboardSession(
                 }
             }
             withTimeout(P2P_MESSAGE_ACK_TIMEOUT_MILLIS) { acknowledgement.await() }
+        } catch (error: UnsentP2pPacketException) {
+            packet.onDiscarded?.invoke()
+            throw error
         } catch (error: MessageNotSubmittedException) {
-            if (!writeStarted) throw UnsentP2pPacketException(error)
+            if (!writeStarted) {
+                packet.onDiscarded?.invoke()
+                throw UnsentP2pPacketException(error)
+            }
             throw error
         } catch (error: kotlinx.coroutines.CancellationException) {
+            if (!writeStarted) packet.onDiscarded?.invoke()
             if (!writeStarted && closed.get()) throw UnsentP2pPacketException(error)
+            throw error
+        } catch (error: Exception) {
+            if (!writeStarted) packet.onDiscarded?.invoke()
             throw error
         } finally {
             pendingMessageAcks.remove(transactionId, acknowledgement)
@@ -850,7 +879,8 @@ internal class MsnpSwitchboardSession(
         // File producers wait for delivery one chunk at a time. Control replies from the
         // receiver must always enqueue immediately so it can keep reading server ACKs.
         val delivered = if (isFileData) CompletableDeferred<Unit>() else null
-        val sent = outgoingP2pPackets.trySend(OutgoingPicturePacket(destination, bytes, delivered))
+        val onDiscarded = currentCoroutineContext()[PacketDiscardHook]?.onDiscarded
+        val sent = outgoingP2pPackets.trySend(OutgoingPicturePacket(destination, bytes, delivered, onDiscarded))
         if (sent.isFailure) throw UnsentP2pPacketException(sent.exceptionOrNull())
         onP2pPacketQueued?.invoke(bytes)
         if (delivered != null) {
