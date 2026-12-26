@@ -19,7 +19,7 @@ internal data class PendingObjectRequest(
     val picture: MsnDisplayPicture,
     val createdAtNanos: Long,
     val reservedAtNanos: Long = createdAtNanos,
-    @Volatile var sent: Boolean = false,
+    @Volatile var sentAtNanos: Long? = null,
 )
 
 /** Shared MSNSLP behavior; binary P2Pv1 and P2Pv2 framing stays in its versioned session. */

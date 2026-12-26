@@ -131,16 +131,20 @@ internal class MsnpP2pV2Session(
             val now = System.nanoTime()
             pendingCalls.entries
                 .filter {
-                    val anchor = if (it.value.sent) it.value.createdAtNanos else it.value.reservedAtNanos
+                    val anchor = it.value.sentAtNanos ?: it.value.reservedAtNanos
                     now - anchor >= REQUEST_TIMEOUT_NANOS ||
                         (retry && it.value.picture.sha1d == picture.sha1d)
                 }
                 .forEach { pendingCalls.remove(it.key, it.value) }
-            if (pendingCalls.values.any { it.picture.sha1d == picture.sha1d }) return@synchronized null
+            if (pendingCalls.values.any {
+                    it.picture.sha1d == picture.sha1d &&
+                        (it.sentAtNanos == null || now - it.createdAtNanos < REQUEST_TIMEOUT_NANOS)
+                }
+            ) return@synchronized null
             if (pendingCalls.size >= MAX_PENDING_CALLS) return@synchronized null
             val sessionId = nextSessionId()
             val callId = MsnpP2pUtil.randomGuid()
-            pendingCalls[sessionId] = PendingObjectRequest(callId, picture, minOf(createdAtNanos, now), reservedAtNanos = now, sent = false)
+            pendingCalls[sessionId] = PendingObjectRequest(callId, picture, minOf(createdAtNanos, now), reservedAtNanos = now)
             ReservedObjectRequest(sessionId, callId, picture)
         }
 
@@ -153,7 +157,7 @@ internal class MsnpP2pV2Session(
         synchronized(pendingCalls) {
             val entry = pendingCalls[reserved.sessionId]
             if (entry == null || entry.callId != reserved.callId) return false
-            entry.sent = true
+            entry.sentAtNanos = System.nanoTime()
             true
         }
 

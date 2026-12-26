@@ -2375,6 +2375,64 @@ class MsnpSwitchboardTest {
         }
     }
 
+    @Test fun sentObjectRequestOlderThan30SecondOfferSurvivesSiblingReservationAndRoutesResponse() = runBlocking {
+        val clipBytes1 = ByteArray(80) { 91 }
+        val clip1 = MsnDisplayPicture.create(contactEmail, clipBytes1, 11)
+        val clip2 = MsnDisplayPicture.create(contactEmail, ByteArray(80) { 92 }, 11)
+        for (remoteEndpoint in listOf(null, "11111111-1111-1111-1111-111111111111")) {
+            val voiceClipsReceived = CopyOnWriteArrayList<ByteArray>()
+            val displayPicturesReceived = CopyOnWriteArrayList<ByteArray>()
+            val peer = MsnpP2pSession(
+                localEmail = signedInEmail,
+                remoteEmail = contactEmail,
+                sendPacket = {},
+                localPicture = { null },
+                onDisplayPicture = { displayPicturesReceived += it },
+                onVoiceClip = { _, bytes -> voiceClipsReceived += bytes },
+                localEndpointId = machineGuid,
+                remoteEndpointId = remoteEndpoint,
+            )
+            val expiredOfferTime = System.nanoTime() - 31_000_000_000L
+            val reserved1 = requireNotNull(peer.reserveObjectRequest(clip1, createdAtNanos = expiredOfferTime))
+            peer.sendReservedObjectRequest(reserved1)
+            // Sibling reservation on the same session must NOT evict the newly sent clip1 call.
+            peer.requestDisplayPicture(clip2)
+            assertTrue("Expected clip1 session to stay active for remoteEndpoint=$remoteEndpoint",
+                peer.hasActiveSessionId(reserved1.sessionId))
+
+            val responsePacket = if (remoteEndpoint != null) {
+                org.aralozkaya.msngr.data.P2pV2Packet(
+                    operationCode = 0,
+                    identifier = 100,
+                    sessionId = reserved1.sessionId,
+                    tfCombination = 5,
+                    body = clipBytes1,
+                ).encode()
+            } else {
+                java.nio.ByteBuffer.allocate(48 + clipBytes1.size + 4)
+                    .order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                    .putInt(reserved1.sessionId.toInt())
+                    .putInt(100)
+                    .putLong(0L)
+                    .putLong(clipBytes1.size.toLong())
+                    .putInt(clipBytes1.size)
+                    .putInt(0x20)
+                    .putInt(0)
+                    .putInt(0)
+                    .putLong(0L)
+                    .put(clipBytes1)
+                    .order(java.nio.ByteOrder.BIG_ENDIAN)
+                    .putInt(12)
+                    .array()
+            }
+            peer.handle(responsePacket)
+            assertEquals("Expected clip1 routed to onVoiceClip for remoteEndpoint=$remoteEndpoint", 1, voiceClipsReceived.size)
+            assertArrayEquals(clipBytes1, voiceClipsReceived.single())
+            assertTrue("Expected no misrouting to onDisplayPicture for remoteEndpoint=$remoteEndpoint",
+                displayPicturesReceived.isEmpty())
+        }
+    }
+
     @Test fun closingSwitchboardWithQueuedDeferredObjectRequestBeforeWriteReleasesReservation() = runBlocking {
         val endpoint = "11111111-1111-1111-1111-111111111111"
         val clip = MsnDisplayPicture.create(contactEmail, ByteArray(80) { 83 }, 11)
