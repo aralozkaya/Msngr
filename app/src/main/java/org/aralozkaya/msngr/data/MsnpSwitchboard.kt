@@ -137,14 +137,22 @@ internal class MsnpSwitchboardSession(
     }
     internal val pictureSession: MsnpP2pSession get() = pictureSessionLazy.value
 
+    private val initialPrimaryPeer: MsnpP2pSession?
+    private val initialPrimarySeq: Long
+
     init {
-        sharedPictureSession?.registerFallbackPacketSender(
+        val existingPrimary = sharedPictureSession ?: if (this.contactEmail.isNotEmpty()) {
+            val identity = remoteEndpointId?.let { "${this.contactEmail};{${normalizeEndpointId(it)}}" } ?: this.contactEmail
+            sharedP2pPeers?.get(identity)
+        } else null
+        initialPrimaryPeer = existingPrimary
+        initialPrimarySeq = existingPrimary?.registerFallbackPacketSender(
             owner = this,
-            destination = sharedPictureSession.destination,
-            sender = { queueP2pPacket(sharedPictureSession.destination, it) },
+            destination = existingPrimary.destination,
+            sender = { queueP2pPacket(existingPrimary.destination, it) },
             isActive = { !closed.get() },
-            observedRoute = false,
-        )
+            observedRoute = true,
+        ) ?: 0L
     }
 
     // A replacement must not steal a live transfer while waiting for ANS.
@@ -215,7 +223,19 @@ internal class MsnpSwitchboardSession(
         deferredBindings.clear()
         if (contactEmail.isNotEmpty()) {
             val primary = pictureSession
-            if (primary !in boundPeers) bindSender(primary)
+            if (primary !in boundPeers) {
+                if (primary === initialPrimaryPeer) {
+                    primary.promotePacketSender(
+                        owner = this,
+                        destination = primary.destination,
+                        routeSeq = initialPrimarySeq,
+                        sender = { queueP2pPacket(primary.destination, it) },
+                        isActive = { !closed.get() },
+                    )
+                } else {
+                    bindSender(primary)
+                }
+            }
         }
         val queuedFetches = pendingObjectFetches.toList()
         pendingObjectFetches.clear()
@@ -537,13 +557,17 @@ internal class MsnpSwitchboardSession(
                     if (senderReady) {
                         p2pPeer(sender, sourceEndpoint)?.also { winkPeers[sender] = it }
                             ?.requestDisplayPicture(message.metadata)
-                    } else if (pendingObjectFetches.size < MAX_PENDING_OWN_MESSAGES) {
-                        pendingObjectFetches.addLast {
-                            if (!closed.get()) {
-                                lookupP2pPeer(sender, sourceEndpoint)?.let { (peer, dest) ->
-                                    winkPeers[sender] = peer
-                                    peer.withPacketSender({ queueP2pPacket(dest, it) }) {
-                                        peer.requestDisplayPicture(message.metadata)
+                    } else {
+                        val resolved = lookupP2pPeer(sender, sourceEndpoint)
+                        if (resolved != null) {
+                            val (peer, dest) = resolved
+                            winkPeers[sender] = peer
+                            if (pendingObjectFetches.size < MAX_PENDING_OWN_MESSAGES) {
+                                pendingObjectFetches.addLast {
+                                    if (!closed.get()) {
+                                        peer.withPacketSender({ queueP2pPacket(dest, it) }) {
+                                            peer.requestDisplayPicture(message.metadata)
+                                        }
                                     }
                                 }
                             }
