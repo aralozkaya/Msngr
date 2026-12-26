@@ -636,6 +636,40 @@ class LiveMsnp18ClientContractTest {
         } finally { repository.retire() }
     }
 
+    @Test fun notificationLossAbortingPendingOutgoingChatPreservesHealthyIncomingBoard() = runBlocking {
+        val notification = ContractNotificationTransport(email)
+        val outgoing = ContractSwitchboardTransport(email, contact.email).apply { stallJoining = true }
+        val incoming = ContractSwitchboardTransport(email, contact.email)
+        val created = java.util.concurrent.atomic.AtomicInteger(0)
+        val client = syncClient(notification, outgoing) {
+            if (created.getAndIncrement() == 0) outgoing else incoming
+        }
+        try {
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            val pendingSend = async { client.sendMessageWithResult(contact.id, "pending") }
+            withTimeout(2_000) {
+                while (outgoing.sent.none { it.verb == "CAL" && it.parameters.first() == contact.email }) yield()
+            }
+            notification.deliver(
+                MsnpCommand(
+                    "RNG",
+                    parameters = listOf("7777", "mock-switchboard.example:1864", "CKI", "incoming-key", contact.email, contact.email),
+                ),
+            )
+            withTimeout(2_000) {
+                while (incoming.sent.none { it.verb == "ANS" }) yield()
+            }
+            assertFalse(incoming.closed.isCompleted)
+            notification.failNextChg()
+            runCatching { client.changePresence(Presence.Away) }
+            withTimeout(2_000) {
+                outgoing.closed.await()
+                assertTrue(pendingSend.await().isFailure)
+            }
+            assertFalse("Healthy incoming board must survive aborted pending outgoing chat", incoming.closed.isCompleted)
+        } finally { client.close() }
+    }
+
     @Test fun failedSwitchboardSetupMarksTheReplyAsSafeToRetry() = runBlocking {
         val notification = ContractNotificationTransport(email)
         val switchboard = ContractSwitchboardTransport(email, contact.email).apply { rejectInvitations = true }

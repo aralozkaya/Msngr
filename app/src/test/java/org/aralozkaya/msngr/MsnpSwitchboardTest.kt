@@ -654,10 +654,11 @@ class MsnpSwitchboardTest {
         val endpoint1 = "11111111-1111-1111-1111-111111111111"
         val endpoint2 = "22222222-2222-2222-2222-222222222222"
         val establishedTransport = ScriptedSwitchboardTransport(signedInEmail, contactEmail)
+        val establishedEvents = CopyOnWriteArrayList<SwitchboardEvent>()
         val established = MsnpSwitchboardSession(
             signedInEmail, machineGuid, contactEmail,
             SwitchboardInvitation("mock.example", 1864, "key"), establishedTransport,
-            CoroutineScope(SupervisorJob() + Dispatchers.Default), {},
+            CoroutineScope(SupervisorJob() + Dispatchers.Default), establishedEvents::add,
             remoteEndpointId = endpoint1, fileDirectory = { java.io.File(directory, "local") }, sharedP2pPeers = peers,
         )
         val answering = CompletableDeferred<Unit>()
@@ -732,12 +733,12 @@ class MsnpSwitchboardTest {
                 MsnpCommand("MSG", parameters = listOf("$contactEmail;{$endpoint2}"), payload =
                     Msnp18Protocol.p2pPayload("$signedInEmail;{$machineGuid}", routePacket2, "$contactEmail;{$endpoint2}")),
             )
+            establishedTransport.deliver(message(Msnp18Protocol.textPayload("checkpoint")))
             withTimeout(2_000) {
-                while (establishedTransport.received.none { cmd ->
-                    cmd.verb == "MSG" && cmd.parameters.firstOrNull()?.contains(endpoint2, ignoreCase = true) == true
-                }) kotlinx.coroutines.delay(5)
+                while (!establishedEvents.contains(SwitchboardEvent.Text(contactEmail, "checkpoint"))) {
+                    kotlinx.coroutines.delay(5)
+                }
             }
-            kotlinx.coroutines.delay(50)
             val beforeEstablishedMsgs = establishedTransport.sent.count { it.verb == "MSG" }
             val beforeReplacementMsgs = replacementTransport.sent.count { it.verb == "MSG" }
             releaseAns.complete(Unit)
@@ -806,6 +807,268 @@ class MsnpSwitchboardTest {
         } finally {
             failedBoard.close(); healthyBoard.close()
         }
+    }
+
+    @Test fun replacementFallbackSurvivesCurrentOwnerRefreshAndClosing() = runBlocking {
+        val boardAOwner = Any()
+        val boardBOwner = Any()
+        var boardAActive = true
+        var boardBActive = true
+        val sentOnA = CopyOnWriteArrayList<ByteArray>()
+        val sentOnB = CopyOnWriteArrayList<ByteArray>()
+        val peer = MsnpP2pSession(
+            localEmail = signedInEmail,
+            remoteEmail = contactEmail,
+            sendPacket = { sentOnA += it },
+            localPicture = { null },
+            onDisplayPicture = {},
+            sendPacketActive = { boardAActive },
+        )
+        peer.bindPacketSender(boardAOwner, contactEmail, { sentOnA += it }, { boardAActive })
+        val bSeq = peer.registerFallbackPacketSender(boardBOwner, contactEmail, { sentOnB += it }, { boardBActive })
+        // Board A refreshes its own binding before B completes ANS.
+        peer.bindPacketSender(boardAOwner, contactEmail, { sentOnA += it }, { boardAActive })
+        peer.promotePacketSender(boardBOwner, contactEmail, bSeq, { sentOnB += it }, { boardBActive })
+
+        // Board A closes without any new inbound packet on B.
+        boardAActive = false
+        val picture = MsnDisplayPicture.create(contactEmail, mockDisplayPictureBytes())
+        peer.requestDisplayPicture(picture)
+        assertTrue("Expected outbound send to fall back to ready board B after A closed", sentOnB.isNotEmpty())
+        assertTrue("Expected no send on closed board A", sentOnA.isEmpty())
+    }
+
+    @Test fun deferredVoiceClipFetchDoesNotBlockFileAckOrOverwriteNewerEndpoint() = runBlocking {
+        val directory = createTestTempDir("msngr-deferred-fetch")
+        val events = CopyOnWriteArrayList<SwitchboardEvent>()
+        val remoteEvents = CopyOnWriteArrayList<org.aralozkaya.msngr.data.FileTransfer>()
+        val peers = java.util.concurrent.ConcurrentHashMap<String, MsnpP2pSession>()
+        val endpoint1 = "11111111-1111-1111-1111-111111111111"
+        val endpoint2 = "22222222-2222-2222-2222-222222222222"
+        val wavBytes = javaClass.getResourceAsStream("/voice-clips/native-siren.wav")!!.use { it.readBytes() }
+        val clip = MsnDisplayPicture.create(contactEmail, wavBytes, org.aralozkaya.msngr.protocol.MsnVoiceClip.OBJECT_TYPE)
+        val establishedEvents = CopyOnWriteArrayList<SwitchboardEvent>()
+        val establishedTransport = ScriptedSwitchboardTransport(signedInEmail, contactEmail)
+        val established = MsnpSwitchboardSession(
+            signedInEmail, machineGuid, contactEmail,
+            SwitchboardInvitation("mock.example", 1864, "key"), establishedTransport,
+            CoroutineScope(SupervisorJob() + Dispatchers.Default), establishedEvents::add,
+            remoteEndpointId = endpoint1, fileDirectory = { java.io.File(directory, "local") }, sharedP2pPeers = peers,
+        )
+        val answering = CompletableDeferred<Unit>()
+        val releaseAns = CompletableDeferred<Unit>()
+        val replacementTransport = ScriptedSwitchboardTransport(signedInEmail, contactEmail)
+        lateinit var routePacket1: ByteArray
+        val waiting = object : MsnpTransport by replacementTransport {
+            private var receiveCount = 0
+            private var ansTransactionId: Int? = null
+            override suspend fun send(command: MsnpCommand) {
+                if (command.verb == "ANS") {
+                    ansTransactionId = command.transactionId
+                    replacementTransport.deliver(
+                        MsnpCommand("IRO", command.transactionId, listOf("1", "1", "$contactEmail;{$endpoint1}", "NLN", "0:0")),
+                    )
+                    replacementTransport.deliver(
+                        MsnpCommand("MSG", parameters = listOf("$contactEmail;{$endpoint1}"), payload =
+                            Msnp18Protocol.voiceClipPayload(clip)),
+                    )
+                    replacementTransport.deliver(
+                        MsnpCommand("MSG", parameters = listOf("$contactEmail;{$endpoint1}"), payload =
+                            Msnp18Protocol.p2pPayload("$signedInEmail;{$machineGuid}", routePacket1, "$contactEmail;{$endpoint1}")),
+                    )
+                } else {
+                    replacementTransport.send(command)
+                }
+            }
+            override suspend fun receive(): MsnpCommand {
+                val index = ++receiveCount
+                if (index == 4) {
+                    answering.complete(Unit)
+                    releaseAns.await()
+                    return MsnpCommand("ANS", ansTransactionId, listOf("OK"))
+                }
+                return replacementTransport.receive()
+            }
+        }
+        val replacement = MsnpSwitchboardSession(
+            signedInEmail, machineGuid, contactEmail,
+            SwitchboardInvitation("mock.example", 1864, "new-key", "4242", contactEmail), waiting,
+            CoroutineScope(SupervisorJob() + Dispatchers.Default), events::add,
+            remoteEndpointId = endpoint1, fileDirectory = { java.io.File(directory, "local") }, sharedP2pPeers = peers,
+            handshakeTimeoutMillis = 2_000,
+        )
+        try {
+            established.connect()
+            val file = java.io.File(directory, "xfer.bin").apply { writeBytes(ByteArray(32) { it.toByte() }) }
+            established.offerFile(file, "xfer.bin")
+            val sessionId = withTimeout(2_000) {
+                while (true) {
+                    val inviteBody = establishedTransport.sent
+                        .filter { it.verb == "MSG" }
+                        .mapNotNull { cmd -> (parseSwitchboardMime(cmd.payload!!) as? SwitchboardMimeMessage.P2p)?.bytes }
+                        .mapNotNull { org.aralozkaya.msngr.data.P2pV2Packet.parse(it)?.body }
+                        .fold(byteArrayOf()) { acc, b -> acc + b }
+                        .toString(Charsets.UTF_8)
+                    val match = Regex("SessionID:\\s*(\\d+)").find(inviteBody)
+                    if (match != null) return@withTimeout match.groupValues[1].toLong()
+                    kotlinx.coroutines.delay(5)
+                }
+                error("Unreachable")
+            }
+            routePacket1 = org.aralozkaya.msngr.data.P2pV2Packet(
+                operationCode = 0, identifier = 20, sessionId = sessionId, tfCombination = 0, body = byteArrayOf(0),
+            ).encode()
+            val routePacket2 = org.aralozkaya.msngr.data.P2pV2Packet(
+                operationCode = 0, identifier = 21, sessionId = sessionId, tfCombination = 0, body = byteArrayOf(0),
+            ).encode()
+
+            val connecting = async { replacement.connect() }
+            withTimeout(2_000) { answering.await() }
+            establishedTransport.deliver(
+                MsnpCommand("MSG", parameters = listOf("$contactEmail;{$endpoint2}"), payload =
+                    Msnp18Protocol.p2pPayload("$signedInEmail;{$machineGuid}", routePacket2, "$contactEmail;{$endpoint2}")),
+            )
+            establishedTransport.deliver(message(Msnp18Protocol.textPayload("bound-endpoint2")))
+            withTimeout(2_000) {
+                while (!establishedEvents.contains(SwitchboardEvent.Text(contactEmail, "bound-endpoint2"))) {
+                    kotlinx.coroutines.delay(5)
+                }
+            }
+            releaseAns.complete(Unit)
+            connecting.await()
+            withTimeout(2_000) {
+                while (replacementTransport.sent.none { it.verb == "MSG" }) kotlinx.coroutines.delay(5)
+            }
+            // Verify deferred fetch did not overwrite endpoint2 binding on established board.
+            val beforeCount = establishedTransport.sent.count { it.verb == "MSG" }
+            val picture = MsnDisplayPicture.create(contactEmail, mockDisplayPictureBytes())
+            established.pictureSession.requestDisplayPicture(picture)
+            withTimeout(2_000) {
+                while (establishedTransport.sent.count { it.verb == "MSG" } == beforeCount) kotlinx.coroutines.delay(5)
+            }
+            val latest = establishedTransport.sent.last { it.verb == "MSG" }
+            val parsed = parseSwitchboardMime(latest.payload!!) as SwitchboardMimeMessage.P2p
+            assertTrue("Expected newer endpoint $endpoint2, got ${parsed.destination}",
+                parsed.destination?.contains(endpoint2, ignoreCase = true) == true)
+            assertTrue(events.any { it is SwitchboardEvent.VoiceClipOffered })
+            assertTrue(remoteEvents.isEmpty())
+        } finally {
+            releaseAns.complete(Unit)
+            established.closeFileTransfers(); replacement.closeFileTransfers()
+            established.close(); replacement.close(); directory.deleteRecursively()
+        }
+    }
+
+    @Test fun handshakeDeadlineInterruptsBlockedTransportRead() = runBlocking {
+        val blocked = java.util.concurrent.CountDownLatch(1)
+        val closed = CompletableDeferred<Unit>()
+        val transport = object : MsnpTransport {
+            override suspend fun connect(host: String, port: Int, timeoutMillis: Int) = Unit
+            override suspend fun send(command: MsnpCommand) = Unit
+            override suspend fun receive(): MsnpCommand {
+                kotlinx.coroutines.withContext(Dispatchers.IO) {
+                    blocked.await(10, java.util.concurrent.TimeUnit.SECONDS)
+                }
+                throw java.io.IOException("Socket closed")
+            }
+            override fun setReadTimeout(timeoutMillis: Int) = Unit
+            override fun close() {
+                closed.complete(Unit)
+                blocked.countDown()
+            }
+        }
+        val session = MsnpSwitchboardSession(
+            signedInEmail = signedInEmail,
+            machineGuid = machineGuid,
+            contactEmail = contactEmail,
+            invitation = SwitchboardInvitation("mock.example", 1864, "key", "4242", contactEmail),
+            transport = transport,
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+            eventSink = {},
+            handshakeTimeoutMillis = 150,
+        )
+        try {
+            val result = withTimeout(2_000) { runCatching { session.connect() } }
+            assertTrue(result.exceptionOrNull() is org.aralozkaya.msngr.data.SwitchboardException)
+            assertTrue(closed.isCompleted)
+        } finally {
+            blocked.countDown()
+            session.close()
+        }
+    }
+
+    @Test fun sharedPrimarySessionFallsBackToConnectingReplacementWhenOldBoardCloses() = runBlocking {
+        val oldBoardActive = java.util.concurrent.atomic.AtomicBoolean(true)
+        val sentOnOld = CopyOnWriteArrayList<ByteArray>()
+        val peer = MsnpP2pSession(
+            localEmail = signedInEmail,
+            remoteEmail = contactEmail,
+            sendPacket = { sentOnOld += it },
+            localPicture = { null },
+            onDisplayPicture = {},
+            sendPacketActive = { oldBoardActive.get() },
+        )
+        val transport = ScriptedSwitchboardTransport(signedInEmail, contactEmail)
+        val releaseAns = CompletableDeferred<Unit>()
+        val answering = CompletableDeferred<Unit>()
+        val waiting = object : MsnpTransport by transport {
+            override suspend fun send(command: MsnpCommand) {
+                if (command.verb == "ANS") {
+                    answering.complete(Unit)
+                    releaseAns.await()
+                }
+                transport.send(command)
+            }
+        }
+        val replacement = MsnpSwitchboardSession(
+            signedInEmail, machineGuid, contactEmail,
+            SwitchboardInvitation("mock.example", 1864, "key", "99", contactEmail), waiting,
+            CoroutineScope(SupervisorJob() + Dispatchers.Default), {},
+            sharedPictureSession = peer, handshakeTimeoutMillis = 2_000,
+        )
+        val connecting = async { replacement.connect() }
+        try {
+            withTimeout(2_000) { answering.await() }
+            // Old board closes before replacement sees any inbound packet or ANS OK.
+            oldBoardActive.set(false)
+            val picture = MsnDisplayPicture.create(contactEmail, mockDisplayPictureBytes())
+            peer.requestDisplayPicture(picture)
+            assertTrue("Expected no send on closed old board", sentOnOld.isEmpty())
+            releaseAns.complete(Unit)
+            connecting.await()
+            withTimeout(2_000) {
+                while (transport.sent.none { it.verb == "MSG" }) kotlinx.coroutines.delay(5)
+            }
+            assertTrue(transport.sent.any { it.verb == "MSG" })
+        } finally {
+            releaseAns.complete(Unit)
+            replacement.close()
+        }
+    }
+
+    @Test fun newerPreAnswerEndpointObservationWinsWhenOlderReplacementAnswersFirst() = runBlocking {
+        val boardA = Any()
+        val olderB = Any()
+        val newerC = Any()
+        val sentA = CopyOnWriteArrayList<String>()
+        val sentB = CopyOnWriteArrayList<String>()
+        val sentC = CopyOnWriteArrayList<String>()
+        val peer = MsnpP2pSession(
+            localEmail = signedInEmail,
+            remoteEmail = contactEmail,
+            sendPacket = { sentA += "initial" },
+            localPicture = { null },
+            onDisplayPicture = {},
+        )
+        peer.bindPacketSender(boardA, "a", { sentA += "a" }, { true })
+        val seqB = peer.registerFallbackPacketSender(olderB, "b", { sentB += "b" }, { true }, observedRoute = true)
+        val seqC = peer.registerFallbackPacketSender(newerC, "c", { sentC += "c" }, { true }, observedRoute = true)
+        // Older observation B completes ANS first, then newer observation C completes ANS.
+        peer.promotePacketSender(olderB, "b", seqB, { sentB += "b" }, { true })
+        assertTrue(peer.promotePacketSender(newerC, "c", seqC, { sentC += "c" }, { true }))
+        peer.requestDisplayPicture(MsnDisplayPicture.create(contactEmail, mockDisplayPictureBytes()))
+        assertTrue("Expected newer observation C to win", sentC.isNotEmpty())
+        assertTrue(sentB.isEmpty())
     }
 
     @Test

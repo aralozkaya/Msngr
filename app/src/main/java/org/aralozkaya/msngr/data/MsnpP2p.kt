@@ -55,56 +55,88 @@ internal class MsnpP2pSession(
     }
     val destination: String get() = v2?.destination ?: remoteEmail
 
+    private class SenderBinding(
+        val owner: Any,
+        val destination: String,
+        val sender: suspend (ByteArray) -> Unit,
+        val isActive: () -> Boolean,
+        val routeSeq: Long,
+        val ready: Boolean,
+    )
+
     private val bindingLock = Any()
-    @Volatile private var isSendPacketActive: () -> Boolean = sendPacketActive
-    @Volatile private var fallbackSendPacket: (suspend (ByteArray) -> Unit)? = null
-    @Volatile private var fallbackSendPacketActive: () -> Boolean = { false }
-    private var bindingVersion: Long = 0L
+    private var nextRouteSeq: Long = 1L
+    private var primaryBinding = SenderBinding(
+        owner = Any(),
+        destination = "",
+        sender = sendPacket,
+        isActive = sendPacketActive,
+        routeSeq = 0L,
+        ready = true,
+    )
+    private val fallbackBindings = LinkedHashMap<Any, SenderBinding>()
 
     fun bindPacketSender(sender: suspend (ByteArray) -> Unit) =
-        bindPacketSender(sender, { true })
+        bindPacketSender(Any(), "", sender, { true })
 
     internal fun bindPacketSender(
+        owner: Any,
+        destination: String,
         sender: suspend (ByteArray) -> Unit,
         isActive: () -> Boolean,
     ) {
         synchronized(bindingLock) {
+            fallbackBindings.entries.removeIf { !it.value.isActive() }
+            val seq = nextRouteSeq++
+            if (primaryBinding.owner !== owner && primaryBinding.isActive()) {
+                fallbackBindings[primaryBinding.owner] = primaryBinding
+            }
+            fallbackBindings.remove(owner)
+            primaryBinding = SenderBinding(owner, destination, sender, isActive, seq, ready = true)
             sendPacket = sender
-            isSendPacketActive = isActive
-            fallbackSendPacket = null
-            fallbackSendPacketActive = { false }
-            bindingVersion++
         }
     }
 
-    internal fun bindPacketSenderIfUnchanged(
-        expectedVersion: Long,
+    internal fun registerFallbackPacketSender(
+        owner: Any,
+        destination: String,
         sender: suspend (ByteArray) -> Unit,
-        isActive: () -> Boolean = { true },
-    ): Boolean = synchronized(bindingLock) {
-        if (bindingVersion != expectedVersion) return false
-        sendPacket = sender
-        isSendPacketActive = isActive
-        fallbackSendPacket = null
-        fallbackSendPacketActive = { false }
-        bindingVersion++
-        true
+        isActive: () -> Boolean,
+        observedRoute: Boolean = true,
+    ): Long = synchronized(bindingLock) {
+        fallbackBindings.entries.removeIf { !it.value.isActive() }
+        val seq = if (observedRoute) nextRouteSeq++ else 0L
+        val binding = SenderBinding(owner, destination, sender, isActive, seq, ready = false)
+        if (!primaryBinding.isActive()) {
+            fallbackBindings.remove(owner)
+            primaryBinding = binding
+            sendPacket = sender
+        } else {
+            fallbackBindings[owner] = binding
+        }
+        seq
     }
 
-    internal fun registerFallbackPacketSender(
-        isActive: () -> Boolean,
+    internal fun promotePacketSender(
+        owner: Any,
+        destination: String,
+        routeSeq: Long,
         sender: suspend (ByteArray) -> Unit,
-    ): Long = synchronized(bindingLock) {
-        if (!isSendPacketActive()) {
+        isActive: () -> Boolean,
+    ): Boolean = synchronized(bindingLock) {
+        fallbackBindings.entries.removeIf { !it.value.isActive() }
+        val binding = SenderBinding(owner, destination, sender, isActive, routeSeq, ready = true)
+        if (!primaryBinding.isActive() || primaryBinding.owner === owner || primaryBinding.routeSeq <= routeSeq) {
+            if (primaryBinding.owner !== owner && primaryBinding.isActive()) {
+                fallbackBindings[primaryBinding.owner] = primaryBinding
+            }
+            fallbackBindings.remove(owner)
+            primaryBinding = binding
             sendPacket = sender
-            isSendPacketActive = isActive
-            fallbackSendPacket = null
-            fallbackSendPacketActive = { false }
-            ++bindingVersion
+            true
         } else {
-            fallbackSendPacket = sender
-            fallbackSendPacketActive = isActive
-            bindingVersion
+            fallbackBindings[owner] = binding
+            false
         }
     }
 
@@ -125,9 +157,22 @@ internal class MsnpP2pSession(
             return
         }
         val sender = synchronized(bindingLock) {
-            if (isSendPacketActive()) sendPacket
-            else if (fallbackSendPacketActive()) fallbackSendPacket ?: sendPacket
-            else sendPacket
+            if (primaryBinding.isActive()) {
+                primaryBinding.sender
+            } else {
+                fallbackBindings.entries.removeIf { !it.value.isActive() }
+                val candidate = fallbackBindings.values.maxWithOrNull(
+                    compareBy<SenderBinding> { it.ready }.thenBy { it.routeSeq },
+                )
+                if (candidate != null) {
+                    fallbackBindings.remove(candidate.owner)
+                    primaryBinding = candidate
+                    sendPacket = candidate.sender
+                    candidate.sender
+                } else {
+                    primaryBinding.sender
+                }
+            }
         }
         sender(packet)
     }

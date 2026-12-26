@@ -1709,6 +1709,7 @@ internal class LiveMsnp18Client(
 
     private suspend fun deliverMessage(message: ChatMessage): Result<Unit> {
         val email = contactEmail(message.contactId)
+        var usedBoard: MsnpSwitchboardSession? = null
         val result = runCatching {
             if (signedInEmail.isEmpty()) throw MessageNotSubmittedException("The Messenger session is not connected.")
             checkGroupAvailable(email)
@@ -1742,7 +1743,11 @@ internal class LiveMsnp18Client(
                     sendCircleMessages(message, MsnpCircles.winkMessages(
                         email, signedInEmail, machineGuid, metadata, ::nextTransactionId,
                     ))
-                } else switchboardFor(email).sendWink(metadata)
+                } else {
+                    val board = switchboardFor(email)
+                    usedBoard = board
+                    board.sendWink(metadata)
+                }
             } else if (message.voiceClip != null) {
                 check(!isGroup(email)) { "Voice clips are not supported in group chats." }
                 val contact = contactForFeatureCheck(email)
@@ -1760,7 +1765,9 @@ internal class LiveMsnp18Client(
                 if (sharedVoiceClips.size >= 64) sharedVoiceClips.entries.minByOrNull { it.value.createdAt }
                     ?.let { sharedVoiceClips.remove(it.key, it.value) }
                 sharedVoiceClips["${email.lowercase()}\n${metadata.sha1d}"] = SharedVoice(LocalDisplayPicture(metadata, bytes), now)
-                switchboardFor(email).sendVoiceClip(metadata)
+                val board = switchboardFor(email)
+                usedBoard = board
+                board.sendVoiceClip(metadata)
             } else if (message.inkDrawing != null) {
                 val target = contactForFeatureCheck(email)
                 if (isGroup(email)) {
@@ -1792,6 +1799,7 @@ internal class LiveMsnp18Client(
                         }
                         throw error
                     }
+                    usedBoard = board
                     board.sendInk(message.inkDrawing, useGif = format == GroupInkFormat.Gif)
                 }
             } else if (isGroup(email)) {
@@ -1821,6 +1829,7 @@ internal class LiveMsnp18Client(
                     sendOfflineMessage(email, message)
                     null
                 }
+                usedBoard = board
                 board?.sendText(message.text, message.nativeStyle)
             }
             Unit
@@ -1842,7 +1851,7 @@ internal class LiveMsnp18Client(
         result.onFailure {
             // A switchboard has its own socket. Notification failures are reported
             // by send(), requestNotification() and the notification reader.
-            if (signedInEmail.isNotEmpty()) discardSwitchboard(email)
+            if (signedInEmail.isNotEmpty()) usedBoard?.let { board -> discardSwitchboard(email, board) }
         }
         return result
     }
@@ -1889,7 +1898,7 @@ internal class LiveMsnp18Client(
             } else switchboard?.sendTyping()
         } catch (_: Exception) {
             lastTypingSentAt.remove(id, now)
-            discardSwitchboard(email)
+            switchboard?.let { discardSwitchboard(email, it) }
         }
     }
 
@@ -1897,8 +1906,9 @@ internal class LiveMsnp18Client(
         sendNudgeWithResult(contactId)
     }
 
-    override suspend fun sendNudgeWithResult(contactId: String): Result<Unit> =
-        runCatching {
+    override suspend fun sendNudgeWithResult(contactId: String): Result<Unit> {
+        var usedBoard: MsnpSwitchboardSession? = null
+        return runCatching {
             if (signedInEmail.isEmpty()) throw MessageNotSubmittedException("The Messenger session is not connected.")
             val email = contactEmail(contactId)
             check(mutableContacts.value.firstOrNull { it.id == email.lowercase() }?.presence != Presence.Offline) {
@@ -1918,7 +1928,11 @@ internal class LiveMsnp18Client(
             try {
                 if (isGroup(email)) {
                     send(MsnpCircles.message(nextTransactionId(), email, signedInEmail, machineGuid, type = "Nudge"))
-                } else switchboardForDelivery(email).sendNudge()
+                } else {
+                    val board = switchboardForDelivery(email)
+                    usedBoard = board
+                    board.sendNudge()
+                }
                 succeeded = true
             } finally {
                 nudgeLimiter.finishSend(reservation, succeeded)
@@ -1938,7 +1952,7 @@ internal class LiveMsnp18Client(
             if (error is NudgeCooldownException) return@onFailure
             if (signedInEmail.isNotEmpty()) {
                 val email = runCatching { contactEmail(contactId) }.getOrDefault(contactId)
-                discardSwitchboard(email)
+                usedBoard?.let { board -> discardSwitchboard(email, board) }
                 appendDeliveryFailure(
                     contactId = email.lowercase(),
                     operation = "Nudge",
@@ -1946,6 +1960,7 @@ internal class LiveMsnp18Client(
                 )
             }
         }
+    }
 
     override suspend fun blockContact(contactId: String) = rosterMutationMutex.withLock {
         changeContactBlocking(contactId, blocked = true)
@@ -4707,8 +4722,9 @@ internal class LiveMsnp18Client(
         }
     }
 
-    private fun discardSwitchboard(email: String) {
-        closeSwitchboards(email.lowercase())
+    private fun discardSwitchboard(email: String, session: MsnpSwitchboardSession) {
+        switchboards.remove(email.lowercase(), session)
+        session.close()
     }
 
     private fun closeSwitchboards(contactId: String) {
