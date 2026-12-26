@@ -123,16 +123,19 @@ internal class MsnpP2pV2Session(
     fun closeFileTransfers() { if (photoApplicationLazy.isInitialized()) photos.disconnect(); if (gameApplicationLazy.isInitialized()) games.disconnect(); if (fileApplicationLazy.isInitialized()) files.close() }
 
     suspend fun requestDisplayPicture(picture: MsnDisplayPicture, retry: Boolean = false) {
-        val now = System.nanoTime()
-        pendingCalls.entries
-            .filter { now - it.value.createdAtNanos >= REQUEST_TIMEOUT_NANOS ||
-                (retry && it.value.picture.sha1d == picture.sha1d) }
-            .forEach { pendingCalls.remove(it.key, it.value) }
-        if (pendingCalls.values.any { it.picture.sha1d == picture.sha1d }) return
-        if (pendingCalls.size >= MAX_PENDING_CALLS) return
-        val sessionId = nextSessionId()
-        val callId = MsnpP2pUtil.randomGuid()
-        pendingCalls[sessionId] = PendingObjectRequest(callId, picture, now)
+        val (sessionId, callId) = synchronized(pendingCalls) {
+            val now = System.nanoTime()
+            pendingCalls.entries
+                .filter { now - it.value.createdAtNanos >= REQUEST_TIMEOUT_NANOS ||
+                    (retry && it.value.picture.sha1d == picture.sha1d) }
+                .forEach { pendingCalls.remove(it.key, it.value) }
+            if (pendingCalls.values.any { it.picture.sha1d == picture.sha1d }) return@synchronized null
+            if (pendingCalls.size >= MAX_PENDING_CALLS) return@synchronized null
+            val sessionId = nextSessionId()
+            val callId = MsnpP2pUtil.randomGuid()
+            pendingCalls[sessionId] = PendingObjectRequest(callId, picture, now)
+            sessionId to callId
+        } ?: return
         val content = MsnpP2pUtil.displayPictureRequestContent(sessionId, picture)
         sendApplicationControl(sipMessage(
                 firstLine = "INVITE MSNMSGR:$destination MSNSLP/1.0",

@@ -92,14 +92,15 @@ internal class MsnpSwitchboardSession(
     private data class OutgoingPicturePacket(val destination: String, val bytes: ByteArray,
         val delivered: CompletableDeferred<Unit>? = null)
     private val outgoingP2pPackets = Channel<OutgoingPicturePacket>(Channel.UNLIMITED,
-        onUndeliveredElement = { it.delivered?.cancel() })
+        onUndeliveredElement = { it.delivered?.completeExceptionally(UnsentP2pPacketException()) })
     private val otherPicturePeers = ConcurrentHashMap<String, MsnpP2pSession>()
     private val routedDestinations = ConcurrentHashMap<MsnpP2pSession, String>()
     private data class DeferredBinding(val destination: String, val routeSeq: Long)
     private val deferredBindings = ConcurrentHashMap<MsnpP2pSession, DeferredBinding>()
-    private val winkPeers = ConcurrentHashMap<String, MsnpP2pSession>()
+    private data class WinkRetryTarget(val peer: MsnpP2pSession, val destination: String)
+    private val winkPeers = ConcurrentHashMap<String, WinkRetryTarget>()
     private val pendingOwnMessages = ArrayDeque<MsnpCommand>()
-    private val pendingObjectFetches = ArrayDeque<suspend () -> Unit>()
+    private val pendingObjectFetches = LinkedHashMap<Pair<String, String>, suspend () -> Unit>()
     private val chunkAssembler = SwitchboardChunkAssembler()
     private val pendingMessageAcks = ConcurrentHashMap<Int, CompletableDeferred<Unit>>()
     private val pictureSessionLazy = lazy {
@@ -199,6 +200,10 @@ internal class MsnpSwitchboardSession(
         p2pSenderJob = scope.launch {
             try {
                 for (packet in outgoingP2pPackets) {
+                    if (closed.get()) {
+                        packet.delivered?.completeExceptionally(UnsentP2pPacketException())
+                        continue
+                    }
                     try { sendP2pPacket(packet); packet.delivered?.complete(Unit) }
                     catch (error: Exception) { packet.delivered?.completeExceptionally(error); throw error }
                 }
@@ -237,7 +242,7 @@ internal class MsnpSwitchboardSession(
                 }
             }
         }
-        val queuedFetches = pendingObjectFetches.toList()
+        val queuedFetches = pendingObjectFetches.values.toList()
         pendingObjectFetches.clear()
         receiverJob = scope.launch {
             try {
@@ -341,8 +346,16 @@ internal class MsnpSwitchboardSession(
         val sender = metadata.creator.normalizedSwitchboardIdentity()
         check(sender == contactEmail) { "The wink sender does not match this conversation." }
         val cached = cachedWink(metadata)
-        if (cached != null) eventSink(SwitchboardEvent.WinkReceived(sender, metadata, cached))
-        else (winkPeers[sender] ?: pictureSession).requestDisplayPicture(metadata, retry = true)
+        if (cached != null) {
+            eventSink(SwitchboardEvent.WinkReceived(sender, metadata, cached))
+        } else {
+            val target = winkPeers[sender]
+            val peer = target?.peer ?: pictureSession
+            val dest = target?.destination ?: peer.destination
+            peer.withPacketSender({ queueP2pPacket(dest, it) }) {
+                peer.requestDisplayPicture(metadata, retry = true)
+            }
+        }
     }
 
     suspend fun sendVoiceClip(metadata: MsnDisplayPicture) {
@@ -534,12 +547,15 @@ internal class MsnpSwitchboardSession(
                     val sourceEndpoint = normalizeEndpointId(rawSender.substringAfter(';', ""))
                     if (senderReady) {
                         p2pPeer(sender, sourceEndpoint)?.requestVoiceClip(message.metadata)
-                    } else if (pendingObjectFetches.size < MAX_PENDING_OWN_MESSAGES) {
-                        pendingObjectFetches.addLast {
-                            if (!closed.get()) {
-                                lookupP2pPeer(sender, sourceEndpoint)?.let { (peer, dest) ->
-                                    peer.withPacketSender({ queueP2pPacket(dest, it) }) {
-                                        peer.requestVoiceClip(message.metadata)
+                    } else {
+                        val key = sender to message.metadata.sha1d
+                        if (pendingObjectFetches.containsKey(key) || pendingObjectFetches.size < MAX_PENDING_OWN_MESSAGES) {
+                            pendingObjectFetches[key] = {
+                                if (!closed.get()) {
+                                    lookupP2pPeer(sender, sourceEndpoint)?.let { (peer, dest) ->
+                                        peer.withPacketSender({ queueP2pPacket(dest, it) }) {
+                                            peer.requestVoiceClip(message.metadata)
+                                        }
                                     }
                                 }
                             }
@@ -555,15 +571,19 @@ internal class MsnpSwitchboardSession(
                 else if (!closed.get()) {
                     val sourceEndpoint = normalizeEndpointId(rawSender.substringAfter(';', ""))
                     if (senderReady) {
-                        p2pPeer(sender, sourceEndpoint)?.also { winkPeers[sender] = it }
-                            ?.requestDisplayPicture(message.metadata)
+                        lookupP2pPeer(sender, sourceEndpoint)?.let { (peer, dest) ->
+                            bindSender(peer, dest)
+                            winkPeers[sender] = WinkRetryTarget(peer, dest)
+                            peer.requestDisplayPicture(message.metadata)
+                        }
                     } else {
                         val resolved = lookupP2pPeer(sender, sourceEndpoint)
                         if (resolved != null) {
                             val (peer, dest) = resolved
-                            winkPeers[sender] = peer
-                            if (pendingObjectFetches.size < MAX_PENDING_OWN_MESSAGES) {
-                                pendingObjectFetches.addLast {
+                            winkPeers[sender] = WinkRetryTarget(peer, dest)
+                            val key = sender to message.metadata.sha1d
+                            if (pendingObjectFetches.containsKey(key) || pendingObjectFetches.size < MAX_PENDING_OWN_MESSAGES) {
+                                pendingObjectFetches[key] = {
                                     if (!closed.get()) {
                                         peer.withPacketSender({ queueP2pPacket(dest, it) }) {
                                             peer.requestDisplayPicture(message.metadata)
@@ -709,21 +729,29 @@ internal class MsnpSwitchboardSession(
         val transactionId = nextTransactionId()
         val acknowledgement = CompletableDeferred<Unit>()
         check(pendingMessageAcks.putIfAbsent(transactionId, acknowledgement) == null)
+        var sentToTransport = false
         try {
-            send(
-                Msnp18Protocol.switchboardMessage(
-                    transactionId = transactionId,
-                    payload = payload,
-                    acknowledgement = "D",
-                ),
+            val command = Msnp18Protocol.switchboardMessage(
+                transactionId = transactionId,
+                payload = payload,
+                acknowledgement = "D",
             )
+            sendMutex.withLock {
+                if (closed.get()) throw UnsentP2pPacketException()
+                sentToTransport = true
+                transport.send(command)
+            }
             withTimeout(P2P_MESSAGE_ACK_TIMEOUT_MILLIS) { acknowledgement.await() }
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            if (!sentToTransport && closed.get()) throw UnsentP2pPacketException(error)
+            throw error
         } finally {
             pendingMessageAcks.remove(transactionId, acknowledgement)
         }
     }
 
     private suspend fun queueP2pPacket(destination: String, bytes: ByteArray) {
+        if (closed.get()) throw UnsentP2pPacketException()
         val v2 = P2pV2Packet.parse(bytes)
         val isFileData = if (v2 != null) v2.sessionId != 0L && v2.tfCombination and 6 == 6
             else bytes.size >= 48 && java.nio.ByteBuffer.wrap(bytes, 28, 4)
@@ -731,7 +759,8 @@ internal class MsnpSwitchboardSession(
         // File producers wait for delivery one chunk at a time. Control replies from the
         // receiver must always enqueue immediately so it can keep reading server ACKs.
         val delivered = if (isFileData) CompletableDeferred<Unit>() else null
-        outgoingP2pPackets.send(OutgoingPicturePacket(destination, bytes, delivered))
+        val sent = outgoingP2pPackets.trySend(OutgoingPicturePacket(destination, bytes, delivered))
+        if (sent.isFailure) throw UnsentP2pPacketException(sent.exceptionOrNull())
         delivered?.await()
     }
 

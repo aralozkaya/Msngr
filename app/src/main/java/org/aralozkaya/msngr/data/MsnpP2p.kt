@@ -10,6 +10,9 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 
+internal class UnsentP2pPacketException(cause: Throwable? = null) :
+    IllegalStateException("The switchboard closed before sending the packet.", cause)
+
 /** Minimal MSNSLP/P2Pv1 user-tile transport used by MSNP switchboards. */
 internal class MsnpP2pSession(
     private val localEmail: String,
@@ -156,25 +159,46 @@ internal class MsnpP2pSession(
             override.sender(packet)
             return
         }
-        val sender = synchronized(bindingLock) {
-            if (primaryBinding.isActive()) {
-                primaryBinding.sender
-            } else {
+        val attemptedOwners = HashSet<Any>()
+        while (true) {
+            val binding = synchronized(bindingLock) {
                 fallbackBindings.entries.removeIf { !it.value.isActive() }
-                val candidate = fallbackBindings.values.maxWithOrNull(
-                    compareBy<SenderBinding> { it.ready }.thenBy { it.routeSeq },
-                )
-                if (candidate != null) {
-                    fallbackBindings.remove(candidate.owner)
-                    primaryBinding = candidate
-                    sendPacket = candidate.sender
-                    candidate.sender
+                if (primaryBinding.isActive() && primaryBinding.owner !in attemptedOwners) {
+                    primaryBinding
                 } else {
-                    primaryBinding.sender
+                    val candidate = fallbackBindings.values
+                        .filter { it.owner !in attemptedOwners }
+                        .maxWithOrNull(compareBy<SenderBinding> { it.ready }.thenBy { it.routeSeq })
+                    if (candidate != null) {
+                        fallbackBindings.remove(candidate.owner)
+                        if (primaryBinding.isActive() && primaryBinding.owner !== candidate.owner &&
+                            primaryBinding.owner !in attemptedOwners
+                        ) {
+                            fallbackBindings[primaryBinding.owner] = primaryBinding
+                        }
+                        primaryBinding = candidate
+                        sendPacket = candidate.sender
+                        candidate
+                    } else if (attemptedOwners.isEmpty()) {
+                        primaryBinding
+                    } else {
+                        null
+                    }
                 }
+            } ?: throw UnsentP2pPacketException()
+            try {
+                binding.sender(packet)
+                return
+            } catch (error: UnsentP2pPacketException) {
+                attemptedOwners += binding.owner
+                val hasFallback = synchronized(bindingLock) {
+                    fallbackBindings.entries.removeIf { !it.value.isActive() }
+                    (primaryBinding.isActive() && primaryBinding.owner !in attemptedOwners) ||
+                        fallbackBindings.values.any { it.owner !in attemptedOwners }
+                }
+                if (!hasFallback) throw error
             }
         }
-        sender(packet)
     }
     private val ids = AtomicInteger(1_000)
     private val incoming = ConcurrentHashMap<Pair<Int, Int>, IncomingP2pMessage>()
@@ -244,17 +268,20 @@ internal class MsnpP2pSession(
             it.requestDisplayPicture(picture, retry)
             return
         }
-        val now = System.nanoTime()
-        pendingCalls.entries
-            .filter { now - it.value.createdAtNanos >= REQUEST_TIMEOUT_NANOS ||
-                (retry && it.value.picture.sha1d == picture.sha1d) }
-            .forEach { pendingCalls.remove(it.key, it.value) }
-        if (pendingCalls.values.any { it.picture.sha1d == picture.sha1d }) return
-        if (pendingCalls.size >= MAX_PENDING_CALLS) return
-        val sessionId = nextId()
-        val callId = MsnpP2pUtil.randomGuid()
+        val (sessionId, callId) = synchronized(pendingCalls) {
+            val now = System.nanoTime()
+            pendingCalls.entries
+                .filter { now - it.value.createdAtNanos >= REQUEST_TIMEOUT_NANOS ||
+                    (retry && it.value.picture.sha1d == picture.sha1d) }
+                .forEach { pendingCalls.remove(it.key, it.value) }
+            if (pendingCalls.values.any { it.picture.sha1d == picture.sha1d }) return@synchronized null
+            if (pendingCalls.size >= MAX_PENDING_CALLS) return@synchronized null
+            val sessionId = nextId()
+            val callId = MsnpP2pUtil.randomGuid()
+            pendingCalls[sessionId] = PendingObjectRequest(callId, picture, now)
+            sessionId to callId
+        } ?: return
         val branch = MsnpP2pUtil.randomGuid()
-        pendingCalls[sessionId] = PendingObjectRequest(callId, picture, now)
         val content = MsnpP2pUtil.displayPictureRequestContent(sessionId, picture)
         sendMessage(
             sessionId = 0,
