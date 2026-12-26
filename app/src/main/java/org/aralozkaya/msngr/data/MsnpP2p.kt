@@ -344,7 +344,16 @@ internal class MsnpP2pSession(
                         (it.sentAtNanos == null || now - it.createdAtNanos < REQUEST_TIMEOUT_NANOS)
                 }
             ) return@synchronized null
-            if (pendingCalls.size >= MAX_PENDING_CALLS) return@synchronized null
+            val activeCount = pendingCalls.values.count {
+                it.sentAtNanos == null || now - it.createdAtNanos < REQUEST_TIMEOUT_NANOS
+            }
+            if (activeCount >= MAX_PENDING_CALLS) return@synchronized null
+            if (pendingCalls.size >= MAX_PENDING_CALLS * 2) {
+                pendingCalls.entries
+                    .filter { it.value.sentAtNanos != null && now - it.value.createdAtNanos >= REQUEST_TIMEOUT_NANOS }
+                    .minByOrNull { it.value.sentAtNanos ?: Long.MAX_VALUE }
+                    ?.let { pendingCalls.remove(it.key, it.value) }
+            }
             val sessionId = nextId()
             val callId = MsnpP2pUtil.randomGuid()
             pendingCalls[sessionId] = PendingObjectRequest(callId, picture, minOf(createdAtNanos, now), reservedAtNanos = now)
@@ -385,12 +394,17 @@ internal class MsnpP2pSession(
             content = content,
         )
         if (!markObjectRequestSent(reserved)) return
-        sendMessage(
-            sessionId = 0,
-            flags = P2P_NO_FLAG,
-            appId = 0,
-            body = body,
-        )
+        try {
+            sendMessage(
+                sessionId = 0,
+                flags = P2P_NO_FLAG,
+                appId = 0,
+                body = body,
+            )
+        } catch (error: Throwable) {
+            releaseObjectRequest(reserved)
+            throw error
+        }
     }
 
     internal fun releaseObjectRequest(reserved: ReservedObjectRequest) {

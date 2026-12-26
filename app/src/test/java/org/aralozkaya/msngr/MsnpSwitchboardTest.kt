@@ -2433,6 +2433,71 @@ class MsnpSwitchboardTest {
         }
     }
 
+    @Test fun failedInviteSendReleasesObjectReservationForImmediateNonRetryRequest() = runBlocking {
+        val clip = MsnDisplayPicture.create(contactEmail, ByteArray(80) { 95 }, 11)
+        for (remoteEndpoint in listOf(null, "11111111-1111-1111-1111-111111111111")) {
+            val failFirst = java.util.concurrent.atomic.AtomicBoolean(true)
+            val inviteCount = java.util.concurrent.atomic.AtomicInteger(0)
+            val peer = MsnpP2pSession(
+                localEmail = signedInEmail,
+                remoteEmail = contactEmail,
+                sendPacket = { packet ->
+                    if (failFirst.compareAndSet(true, false)) throw java.io.IOException("send failed")
+                    val body = org.aralozkaya.msngr.data.P2pV2Packet.parse(packet)?.body
+                        ?: if (packet.size >= 52) {
+                            val len = java.nio.ByteBuffer.wrap(packet, 24, 4).order(java.nio.ByteOrder.LITTLE_ENDIAN).int
+                            if (len >= 0 && 48 + len + 4 == packet.size) packet.copyOfRange(48, 48 + len) else byteArrayOf()
+                        } else byteArrayOf()
+                    if (body.toString(Charsets.UTF_8).startsWith("INVITE ")) inviteCount.incrementAndGet()
+                },
+                localPicture = { null },
+                onDisplayPicture = {},
+                localEndpointId = machineGuid,
+                remoteEndpointId = remoteEndpoint,
+            )
+            assertTrue(runCatching { peer.requestDisplayPicture(clip) }.isFailure)
+            assertEquals(0, inviteCount.get())
+            peer.requestDisplayPicture(clip)
+            assertEquals("Expected immediate non-retry INVITE after failed send for remoteEndpoint=$remoteEndpoint",
+                1, inviteCount.get())
+        }
+    }
+
+    @Test fun offerExpiredSentCallsDoNotCrowdOutNewUnrelatedObjectRequest() = runBlocking {
+        val clips = (1..9).map { i ->
+            MsnDisplayPicture.create(contactEmail, ByteArray(80) { (100 + i + it).toByte() }.also { it[0] = i.toByte() }, 11)
+        }
+        for (remoteEndpoint in listOf(null, "11111111-1111-1111-1111-111111111111")) {
+            val inviteCount = java.util.concurrent.atomic.AtomicInteger(0)
+            val peer = MsnpP2pSession(
+                localEmail = signedInEmail,
+                remoteEmail = contactEmail,
+                sendPacket = { packet ->
+                    val body = org.aralozkaya.msngr.data.P2pV2Packet.parse(packet)?.body
+                        ?: if (packet.size >= 52) {
+                            val len = java.nio.ByteBuffer.wrap(packet, 24, 4).order(java.nio.ByteOrder.LITTLE_ENDIAN).int
+                            if (len >= 0 && 48 + len + 4 == packet.size) packet.copyOfRange(48, 48 + len) else byteArrayOf()
+                        } else byteArrayOf()
+                    if (body.toString(Charsets.UTF_8).startsWith("INVITE ")) inviteCount.incrementAndGet()
+                },
+                localPicture = { null },
+                onDisplayPicture = {},
+                localEndpointId = machineGuid,
+                remoteEndpointId = remoteEndpoint,
+            )
+            val expiredOfferTime = System.nanoTime() - 31_000_000_000L
+            val reserved = clips.take(8).map { clip ->
+                requireNotNull(peer.reserveObjectRequest(clip, createdAtNanos = expiredOfferTime))
+            }
+            reserved.forEach { peer.sendReservedObjectRequest(it) }
+            peer.requestDisplayPicture(clips[8])
+            assertEquals("Expected 9 INVITEs without crowding out clip9 for remoteEndpoint=$remoteEndpoint",
+                9, inviteCount.get())
+            assertTrue("Expected first delayed call to stay routable for remoteEndpoint=$remoteEndpoint",
+                peer.hasActiveSessionId(reserved.first().sessionId))
+        }
+    }
+
     @Test fun closingSwitchboardWithQueuedDeferredObjectRequestBeforeWriteReleasesReservation() = runBlocking {
         val endpoint = "11111111-1111-1111-1111-111111111111"
         val clip = MsnDisplayPicture.create(contactEmail, ByteArray(80) { 83 }, 11)
