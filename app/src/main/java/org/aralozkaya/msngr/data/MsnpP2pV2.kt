@@ -122,7 +122,11 @@ internal class MsnpP2pV2Session(
     suspend fun cancelFile(id: String) { files.cancel(id) }
     fun closeFileTransfers() { if (photoApplicationLazy.isInitialized()) photos.disconnect(); if (gameApplicationLazy.isInitialized()) games.disconnect(); if (fileApplicationLazy.isInitialized()) files.close() }
 
-    internal fun reserveObjectRequest(picture: MsnDisplayPicture, retry: Boolean = false): ReservedObjectRequest? =
+    internal fun reserveObjectRequest(
+        picture: MsnDisplayPicture,
+        retry: Boolean = false,
+        createdAtNanos: Long = System.nanoTime(),
+    ): ReservedObjectRequest? =
         synchronized(pendingCalls) {
             val now = System.nanoTime()
             pendingCalls.entries
@@ -133,7 +137,7 @@ internal class MsnpP2pV2Session(
             if (pendingCalls.size >= MAX_PENDING_CALLS) return@synchronized null
             val sessionId = nextSessionId()
             val callId = MsnpP2pUtil.randomGuid()
-            pendingCalls[sessionId] = PendingObjectRequest(callId, picture, now)
+            pendingCalls[sessionId] = PendingObjectRequest(callId, picture, minOf(createdAtNanos, now))
             ReservedObjectRequest(sessionId, callId, picture)
         }
 

@@ -192,6 +192,10 @@ internal class MsnpP2pSession(
             val binding = synchronized(bindingLock) {
                 fallbackBindings.entries.removeIf { !it.value.isActive() }
                 val newerFallback = if (preferNewerFallback) {
+                    // File data chunks intentionally stage on a newer connecting replacement (even while
+                    // !it.ready) so closing the retiring board cannot drop an in-flight chunk already written
+                    // to its socket before server ACK. If the replacement handshake fails, its queue cancels
+                    // with UnsentP2pPacketException and this loop retries the chunk on the live primary board.
                     fallbackBindings.values
                         .filter { it.owner !in attemptedOwners && it.routeSeq > primaryBinding.routeSeq }
                         .maxWithOrNull(compareBy<SenderBinding> { it.ready }.thenBy { it.routeSeq })
@@ -320,8 +324,12 @@ internal class MsnpP2pSession(
     suspend fun cancelFile(id: String) { if (v2?.hasFileTransfer(id) == true) v2.cancelFile(id) else files.cancel(id) }
     fun closeFileTransfers() { if (photoApplicationLazy.isInitialized()) photos.disconnect(); if (gameApplicationLazy.isInitialized()) games.disconnect(); v2?.closeFileTransfers(); if (fileApplicationLazy.isInitialized()) files.close() }
 
-    internal fun reserveObjectRequest(picture: MsnDisplayPicture, retry: Boolean = false): ReservedObjectRequest? {
-        v2?.let { return it.reserveObjectRequest(picture, retry) }
+    internal fun reserveObjectRequest(
+        picture: MsnDisplayPicture,
+        retry: Boolean = false,
+        createdAtNanos: Long = System.nanoTime(),
+    ): ReservedObjectRequest? {
+        v2?.let { return it.reserveObjectRequest(picture, retry, createdAtNanos) }
         return synchronized(pendingCalls) {
             val now = System.nanoTime()
             pendingCalls.entries
@@ -332,7 +340,7 @@ internal class MsnpP2pSession(
             if (pendingCalls.size >= MAX_PENDING_CALLS) return@synchronized null
             val sessionId = nextId()
             val callId = MsnpP2pUtil.randomGuid()
-            pendingCalls[sessionId] = PendingObjectRequest(callId, picture, now)
+            pendingCalls[sessionId] = PendingObjectRequest(callId, picture, minOf(createdAtNanos, now))
             ReservedObjectRequest(sessionId.toLong() and 0xffff_ffffL, callId, picture)
         }
     }

@@ -2253,6 +2253,40 @@ class MsnpSwitchboardTest {
         }
     }
 
+    @Test fun preAnswerVoiceClipReservationUsesOfferTimestampForDeduplicationTimeout() = runBlocking {
+        val clip = MsnDisplayPicture.create(contactEmail, ByteArray(80) { 61 }, 11)
+        for (remoteEndpoint in listOf(null, "11111111-1111-1111-1111-111111111111")) {
+            val inviteCount = java.util.concurrent.atomic.AtomicInteger(0)
+            val peer = MsnpP2pSession(
+                localEmail = signedInEmail,
+                remoteEmail = contactEmail,
+                sendPacket = { packet ->
+                    val body = org.aralozkaya.msngr.data.P2pV2Packet.parse(packet)?.body
+                        ?: if (packet.size >= 52) {
+                            val len = java.nio.ByteBuffer.wrap(packet, 24, 4).order(java.nio.ByteOrder.LITTLE_ENDIAN).int
+                            if (len >= 0 && 48 + len + 4 == packet.size) packet.copyOfRange(48, 48 + len) else byteArrayOf()
+                        } else byteArrayOf()
+                    if (body.toString(Charsets.UTF_8).startsWith("INVITE ")) inviteCount.incrementAndGet()
+                },
+                localPicture = { null },
+                onDisplayPicture = {},
+                localEndpointId = machineGuid,
+                remoteEndpointId = remoteEndpoint,
+            )
+            // Simulate a pre-ANS offer that arrived 31 seconds before reservation at ANS time.
+            val reserved = requireNotNull(
+                peer.reserveObjectRequest(clip, createdAtNanos = System.nanoTime() - 31_000_000_000L),
+            )
+            peer.sendReservedObjectRequest(reserved)
+            assertEquals("Expected initial INVITE for remoteEndpoint=$remoteEndpoint", 1, inviteCount.get())
+
+            // Re-offer after UI timeout must expire the offer-anchored reservation and send a fresh INVITE.
+            peer.requestDisplayPicture(clip)
+            assertEquals("Expected re-offer INVITE after offer-anchored timeout for remoteEndpoint=$remoteEndpoint",
+                2, inviteCount.get())
+        }
+    }
+
     @Test fun preAnswerWinkRetryUsesReceivingBoardEvenWhenSharedPeerOwnedByClosedBoard() = runBlocking {
         val peers = java.util.concurrent.ConcurrentHashMap<String, MsnpP2pSession>()
         val endpoint1 = "11111111-1111-1111-1111-111111111111"

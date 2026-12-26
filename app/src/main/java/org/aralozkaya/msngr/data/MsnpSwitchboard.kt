@@ -109,6 +109,7 @@ internal class MsnpSwitchboardSession(
         val destination: String,
         val metadata: MsnDisplayPicture,
         val isVoiceClip: Boolean,
+        val offeredAtNanos: Long = System.nanoTime(),
     )
     private val pendingObjectFetches = LinkedHashMap<PendingObjectFetchKey, PendingObjectFetch>()
     private val chunkAssembler = SwitchboardChunkAssembler()
@@ -196,7 +197,7 @@ internal class MsnpSwitchboardSession(
         pendingObjectFetches[key] = PendingObjectFetch(peer, destination, metadata, isVoiceClip)
     }
 
-    // A replacement must not steal a live transfer while waiting for ANS.
+    // Keep non-file primary ownership on the established board while a replacement waits for ANS.
     private fun bindSender(peer: MsnpP2pSession, destination: String = peer.destination) {
         if (senderReady && !closed.get()) {
             peer.bindPacketSender(this, destination, { queueP2pPacket(destination, it) }, { !closed.get() })
@@ -298,7 +299,7 @@ internal class MsnpSwitchboardSession(
                     require(fetch.metadata.objectType == 11 &&
                         fetch.metadata.size in 1..org.aralozkaya.msngr.protocol.MsnVoiceClip.MAX_WAV_BYTES)
                 }
-                fetch.peer.reserveObjectRequest(fetch.metadata)?.let { fetch to it }
+                fetch.peer.reserveObjectRequest(fetch.metadata, createdAtNanos = fetch.offeredAtNanos)?.let { fetch to it }
             }
         } else {
             emptyList()
