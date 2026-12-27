@@ -126,13 +126,15 @@ internal class MsnpP2pV2Session(
         picture: MsnDisplayPicture,
         retry: Boolean = false,
         createdAtNanos: Long = System.nanoTime(),
+        reservedAtNanos: Long = System.nanoTime(),
+        pinUntilReady: Boolean = false,
     ): ReservedObjectRequest? =
         synchronized(pendingCalls) {
             val now = System.nanoTime()
             pendingCalls.entries
                 .filter {
                     val anchor = it.value.sentAtNanos ?: it.value.reservedAtNanos
-                    now - anchor >= REQUEST_TIMEOUT_NANOS ||
+                    (!it.value.pinnedUntilReady && now - anchor >= REQUEST_TIMEOUT_NANOS) ||
                         (retry && it.value.picture.sha1d == picture.sha1d)
                 }
                 .forEach { pendingCalls.remove(it.key, it.value) }
@@ -148,7 +150,13 @@ internal class MsnpP2pV2Session(
             if (pendingCalls.size >= MAX_PENDING_CALLS * 2) return@synchronized null
             val sessionId = nextSessionId()
             val callId = MsnpP2pUtil.randomGuid()
-            pendingCalls[sessionId] = PendingObjectRequest(callId, picture, minOf(createdAtNanos, now), reservedAtNanos = now)
+            pendingCalls[sessionId] = PendingObjectRequest(
+                callId = callId,
+                picture = picture,
+                createdAtNanos = minOf(createdAtNanos, now),
+                reservedAtNanos = minOf(reservedAtNanos, now),
+                pinnedUntilReady = pinUntilReady,
+            )
             ReservedObjectRequest(sessionId, callId, picture)
         }
 
@@ -161,6 +169,7 @@ internal class MsnpP2pV2Session(
         synchronized(pendingCalls) {
             val entry = pendingCalls[reserved.sessionId]
             if (entry == null || entry.callId != reserved.callId) return false
+            entry.pinnedUntilReady = false
             entry.sentAtNanos = System.nanoTime()
             true
         }
@@ -178,14 +187,21 @@ internal class MsnpP2pV2Session(
             contentType = MsnpP2pUtil.SESSION_REQUEST_CONTENT_TYPE,
             content = content,
         )
-        withSendLock {
-            if (!markObjectRequestSent(reserved)) return@withSendLock
-            try {
-                sendApplicationControl(bytes)
-            } catch (error: Throwable) {
-                releaseObjectRequest(reserved)
-                throw error
+        var markedSent = false
+        try {
+            withSendLock {
+                if (!markObjectRequestSent(reserved)) return@withSendLock
+                markedSent = true
+                try {
+                    sendApplicationControl(bytes)
+                } catch (error: Throwable) {
+                    releaseObjectRequest(reserved)
+                    throw error
+                }
             }
+        } catch (error: Throwable) {
+            if (!markedSent) releaseObjectRequest(reserved)
+            throw error
         }
     }
 
@@ -194,6 +210,16 @@ internal class MsnpP2pV2Session(
             val entry = pendingCalls[reserved.sessionId]
             if (entry != null && entry.callId == reserved.callId) {
                 pendingCalls.remove(reserved.sessionId, entry)
+            }
+        }
+    }
+
+    internal fun unpinObjectRequest(reserved: ReservedObjectRequest) {
+        synchronized(pendingCalls) {
+            val entry = pendingCalls[reserved.sessionId]
+            if (entry != null && entry.callId == reserved.callId && entry.pinnedUntilReady) {
+                entry.pinnedUntilReady = false
+                entry.reservedAtNanos = System.nanoTime()
             }
         }
     }
@@ -382,7 +408,7 @@ internal class MsnpP2pV2Session(
                     offset += count; progress(offset)
                     withContext(holder) { sendPacket(packet.encode()) }
                 }
-                holder.awaitDelivery?.invoke()
+                holder.awaitDelivery()
             }
         }
     }

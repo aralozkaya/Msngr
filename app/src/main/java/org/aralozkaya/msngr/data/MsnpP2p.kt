@@ -6,6 +6,7 @@ import org.aralozkaya.msngr.protocol.MsnDisplayPicture
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
@@ -19,9 +20,35 @@ internal data class ReservedObjectRequest(
     val picture: MsnDisplayPicture,
 )
 
-internal class DeferredDeliveryHolder : AbstractCoroutineContextElement(Key) {
-    var awaitDelivery: (suspend () -> Unit)? = null
-    companion object Key : CoroutineContext.Key<DeferredDeliveryHolder>
+internal class DeferredDeliveryHolder(
+    private val deferring: AtomicBoolean = AtomicBoolean(true),
+) : AbstractCoroutineContextElement(Key) {
+    @Volatile
+    private var pendingWaiter: (suspend () -> Unit)? = null
+
+    fun install(waiter: suspend () -> Unit): Boolean {
+        if (!deferring.get()) return false
+        pendingWaiter = waiter
+        return true
+    }
+
+    fun takeWaiter(): (suspend () -> Unit)? {
+        val waiter = pendingWaiter
+        pendingWaiter = null
+        return waiter
+    }
+
+    suspend fun awaitDelivery() {
+        deferring.set(false)
+        while (true) {
+            val waiter = takeWaiter() ?: return
+            waiter()
+        }
+    }
+
+    companion object Key : CoroutineContext.Key<DeferredDeliveryHolder> {
+        val Disabled = DeferredDeliveryHolder(AtomicBoolean(false))
+    }
 }
 
 /** Minimal MSNSLP/P2Pv1 user-tile transport used by MSNP switchboards. */
@@ -232,9 +259,9 @@ internal class MsnpP2pSession(
             try {
                 binding.sender(packet)
                 val holder = currentCoroutineContext()[DeferredDeliveryHolder]
-                val pendingAwait = holder?.awaitDelivery
+                val pendingAwait = holder?.takeWaiter()
                 if (holder != null && pendingAwait != null) {
-                    holder.awaitDelivery = {
+                    val wrapped: suspend () -> Unit = {
                         try {
                             pendingAwait()
                         } catch (error: UnsentP2pPacketException) {
@@ -245,8 +272,13 @@ internal class MsnpP2pSession(
                                     fallbackBindings.values.any { it.owner !in attemptedOwners }
                             }
                             if (!hasFallback) throw error
-                            dispatchPacket(packet, attemptedOwners)
+                            withContext(DeferredDeliveryHolder.Disabled) {
+                                dispatchPacket(packet, attemptedOwners)
+                            }
                         }
+                    }
+                    if (!holder.install(wrapped)) {
+                        wrapped()
                     }
                 }
                 return
@@ -328,14 +360,16 @@ internal class MsnpP2pSession(
         picture: MsnDisplayPicture,
         retry: Boolean = false,
         createdAtNanos: Long = System.nanoTime(),
+        reservedAtNanos: Long = System.nanoTime(),
+        pinUntilReady: Boolean = false,
     ): ReservedObjectRequest? {
-        v2?.let { return it.reserveObjectRequest(picture, retry, createdAtNanos) }
+        v2?.let { return it.reserveObjectRequest(picture, retry, createdAtNanos, reservedAtNanos, pinUntilReady) }
         return synchronized(pendingCalls) {
             val now = System.nanoTime()
             pendingCalls.entries
                 .filter {
                     val anchor = it.value.sentAtNanos ?: it.value.reservedAtNanos
-                    now - anchor >= REQUEST_TIMEOUT_NANOS ||
+                    (!it.value.pinnedUntilReady && now - anchor >= REQUEST_TIMEOUT_NANOS) ||
                         (retry && it.value.picture.sha1d == picture.sha1d)
                 }
                 .forEach { pendingCalls.remove(it.key, it.value) }
@@ -351,7 +385,13 @@ internal class MsnpP2pSession(
             if (pendingCalls.size >= MAX_PENDING_CALLS * 2) return@synchronized null
             val sessionId = nextId()
             val callId = MsnpP2pUtil.randomGuid()
-            pendingCalls[sessionId] = PendingObjectRequest(callId, picture, minOf(createdAtNanos, now), reservedAtNanos = now)
+            pendingCalls[sessionId] = PendingObjectRequest(
+                callId = callId,
+                picture = picture,
+                createdAtNanos = minOf(createdAtNanos, now),
+                reservedAtNanos = minOf(reservedAtNanos, now),
+                pinnedUntilReady = pinUntilReady,
+            )
             ReservedObjectRequest(sessionId.toLong() and 0xffff_ffffL, callId, picture)
         }
     }
@@ -365,6 +405,7 @@ internal class MsnpP2pSession(
         synchronized(pendingCalls) {
             val entry = pendingCalls[reserved.sessionId.toInt()]
             if (entry == null || entry.callId != reserved.callId) return false
+            entry.pinnedUntilReady = false
             entry.sentAtNanos = System.nanoTime()
             true
         }
@@ -412,6 +453,20 @@ internal class MsnpP2pSession(
             val entry = pendingCalls[key]
             if (entry != null && entry.callId == reserved.callId) {
                 pendingCalls.remove(key, entry)
+            }
+        }
+    }
+
+    internal fun unpinObjectRequest(reserved: ReservedObjectRequest) {
+        v2?.let {
+            it.unpinObjectRequest(reserved)
+            return
+        }
+        synchronized(pendingCalls) {
+            val entry = pendingCalls[reserved.sessionId.toInt()]
+            if (entry != null && entry.callId == reserved.callId && entry.pinnedUntilReady) {
+                entry.pinnedUntilReady = false
+                entry.reservedAtNanos = System.nanoTime()
             }
         }
     }

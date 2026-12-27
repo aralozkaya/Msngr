@@ -3106,6 +3106,349 @@ class MsnpSwitchboardTest {
         session.close()
     }
 
+    @Test
+    fun v2FileFallbackAwaitsFallbackAcknowledgementAndPropagatesFallbackFailure() = runBlocking {
+        // Subtest A: fallback closes before ACK -> transfer fails and chunk 2 is never sent.
+        run {
+            val directory = createTestTempDir("msngr-fallback-ack-fail")
+            val events = CopyOnWriteArrayList<SwitchboardEvent>()
+            val remoteEvents = CopyOnWriteArrayList<org.aralozkaya.msngr.data.FileTransfer>()
+            val peers = java.util.concurrent.ConcurrentHashMap<String, MsnpP2pSession>()
+            val endpoint = "11111111-1111-1111-1111-111111111111"
+            val replacementAnswering = CompletableDeferred<Unit>()
+            val releaseReplacementAns = CompletableDeferred<Unit>()
+            val firstChunkQueuedOnReplacement = CompletableDeferred<Unit>()
+            val fallbackChunkReceived = CompletableDeferred<Unit>()
+            val oldFileDataQueued = java.util.concurrent.atomic.AtomicInteger(0)
+            val oldFileDataCount = java.util.concurrent.atomic.AtomicInteger(0)
+            lateinit var remote: MsnpP2pSession
+
+            val first = ScriptedSwitchboardTransport(signedInEmail, contactEmail, p2pSink = { remote.handle(it) })
+            val holdAckFirst = object : MsnpTransport by first {
+                override suspend fun send(command: MsnpCommand) {
+                    if (command.verb == "MSG") {
+                        val mime = parseSwitchboardMime(command.payload ?: return)
+                        if (mime is SwitchboardMimeMessage.P2p && org.aralozkaya.msngr.data.isFileDataP2pPacket(mime.bytes)) {
+                            oldFileDataCount.incrementAndGet()
+                            first.sent += command
+                            fallbackChunkReceived.complete(Unit)
+                            return // Hold ACK until we close the fallback board.
+                        }
+                    }
+                    first.send(command)
+                }
+            }
+            val second = ScriptedSwitchboardTransport(signedInEmail, contactEmail, p2pSink = { remote.handle(it) })
+            val failingSecond = object : MsnpTransport by second {
+                override suspend fun send(command: MsnpCommand) {
+                    if (command.verb == "ANS") {
+                        replacementAnswering.complete(Unit)
+                        releaseReplacementAns.await()
+                        second.deliver(MsnpCommand("BYE", parameters = listOf(contactEmail)))
+                    } else {
+                        second.send(command)
+                    }
+                }
+            }
+            remote = MsnpP2pSession(
+                contactEmail, signedInEmail,
+                sendPacket = { packet ->
+                    first.deliver(
+                        MsnpCommand("MSG", parameters = listOf("$contactEmail;{$endpoint}"), payload =
+                            Msnp18Protocol.p2pPayload("$signedInEmail;{$machineGuid}", packet, "$contactEmail;{$endpoint}")),
+                    )
+                },
+                localPicture = { null }, onDisplayPicture = {},
+                localEndpointId = endpoint, remoteEndpointId = machineGuid,
+                fileDirectory = { java.io.File(directory, "remote") }, onFileTransfer = { remoteEvents.add(it) },
+            )
+            val oldBoard = MsnpSwitchboardSession(
+                signedInEmail, machineGuid, contactEmail,
+                SwitchboardInvitation("mock.example", 1864, "old-key"), holdAckFirst,
+                CoroutineScope(SupervisorJob() + Dispatchers.Default), events::add,
+                remoteEndpointId = endpoint, fileDirectory = { java.io.File(directory, "local") }, sharedP2pPeers = peers,
+                handshakeTimeoutMillis = 2_000,
+                onP2pPacketQueued = { chunk ->
+                    if (org.aralozkaya.msngr.data.isFileDataP2pPacket(chunk)) oldFileDataQueued.incrementAndGet()
+                },
+            )
+            var replacement: MsnpSwitchboardSession? = null
+            try {
+                oldBoard.connect()
+                val bytes = ByteArray(4_500) { (it * 29).toByte() }
+                val file = java.io.File(directory, "fallback-fail.bin").apply { writeBytes(bytes) }
+                val id = oldBoard.offerFile(file, "fallback-fail.bin")
+                withTimeout(2_000) { while (remoteEvents.none { it.id == id }) kotlinx.coroutines.delay(5) }
+
+                val created = MsnpSwitchboardSession(
+                    signedInEmail, machineGuid, contactEmail,
+                    SwitchboardInvitation("mock.example", 1864, "new-key", "4242", contactEmail), failingSecond,
+                    CoroutineScope(SupervisorJob() + Dispatchers.Default), events::add,
+                    remoteEndpointId = endpoint, fileDirectory = { java.io.File(directory, "local") }, sharedP2pPeers = peers,
+                    handshakeTimeoutMillis = 2_000,
+                    onP2pPacketQueued = { chunk ->
+                        if (org.aralozkaya.msngr.data.isFileDataP2pPacket(chunk)) firstChunkQueuedOnReplacement.complete(Unit)
+                    },
+                )
+                replacement = created
+                val connecting = async { runCatching { created.connect() } }
+                withTimeout(2_000) { replacementAnswering.await() }
+
+                remote.acceptFile(id)
+                withTimeout(2_000) { firstChunkQueuedOnReplacement.await() }
+
+                releaseReplacementAns.complete(Unit)
+                connecting.await()
+                withTimeout(2_000) { fallbackChunkReceived.await() }
+
+                // Give the producer time to wrongly advance if it did not await fallback ACK.
+                kotlinx.coroutines.delay(150)
+                assertEquals("Chunk 2 must not be queued before fallback ACKs chunk 1", 1, oldFileDataQueued.get())
+                assertEquals("Chunk 2 must not be sent before fallback ACKs chunk 1", 1, oldFileDataCount.get())
+
+                // Close the fallback board before ACK; producer must fail rather than continue.
+                oldBoard.close()
+                withTimeout(2_000) {
+                    while (events.filterIsInstance<SwitchboardEvent.FileChanged>().none {
+                            it.transfer.id == id && it.transfer.status == org.aralozkaya.msngr.data.FileTransferStatus.Failed
+                        }) {
+                        kotlinx.coroutines.delay(10)
+                    }
+                }
+                assertEquals("Chunk 2 must never be queued after fallback closes before ACK", 1, oldFileDataQueued.get())
+                assertEquals("Chunk 2 must never be sent after fallback closes before ACK", 1, oldFileDataCount.get())
+            } finally {
+                releaseReplacementAns.complete(Unit)
+                oldBoard.closeFileTransfers(); replacement?.closeFileTransfers()
+                oldBoard.close(); replacement?.close(); remote.closeFileTransfers()
+                directory.deleteRecursively()
+            }
+        }
+
+        // Subtest B: fallback holds ACK for chunk 1, then ACKs -> chunk 2 waits and transfer completes.
+        run {
+            val directory = createTestTempDir("msngr-fallback-ack-ok")
+            val events = CopyOnWriteArrayList<SwitchboardEvent>()
+            val remoteEvents = CopyOnWriteArrayList<org.aralozkaya.msngr.data.FileTransfer>()
+            val peers = java.util.concurrent.ConcurrentHashMap<String, MsnpP2pSession>()
+            val endpoint = "11111111-1111-1111-1111-111111111111"
+            val replacementAnswering = CompletableDeferred<Unit>()
+            val releaseReplacementAns = CompletableDeferred<Unit>()
+            val firstChunkQueuedOnReplacement = CompletableDeferred<Unit>()
+            val fallbackChunkTxId = CompletableDeferred<Int>()
+            val oldFileDataQueued = java.util.concurrent.atomic.AtomicInteger(0)
+            val oldFileDataCount = java.util.concurrent.atomic.AtomicInteger(0)
+            lateinit var remote: MsnpP2pSession
+
+            val first = ScriptedSwitchboardTransport(signedInEmail, contactEmail, p2pSink = { remote.handle(it) })
+            val holdAckFirst = object : MsnpTransport by first {
+                override suspend fun send(command: MsnpCommand) {
+                    if (command.verb == "MSG") {
+                        val mime = parseSwitchboardMime(command.payload ?: return)
+                        if (mime is SwitchboardMimeMessage.P2p && org.aralozkaya.msngr.data.isFileDataP2pPacket(mime.bytes)) {
+                            val count = oldFileDataCount.incrementAndGet()
+                            if (count == 1) {
+                                first.sent += command
+                                remote.handle(mime.bytes)
+                                fallbackChunkTxId.complete(requireNotNull(command.transactionId))
+                                return // Hold ACK until test verifies producer did not enqueue chunk 2.
+                            }
+                        }
+                    }
+                    first.send(command)
+                }
+            }
+            val second = ScriptedSwitchboardTransport(signedInEmail, contactEmail, p2pSink = { remote.handle(it) })
+            val failingSecond = object : MsnpTransport by second {
+                override suspend fun send(command: MsnpCommand) {
+                    if (command.verb == "ANS") {
+                        replacementAnswering.complete(Unit)
+                        releaseReplacementAns.await()
+                        second.deliver(MsnpCommand("BYE", parameters = listOf(contactEmail)))
+                    } else {
+                        second.send(command)
+                    }
+                }
+            }
+            remote = MsnpP2pSession(
+                contactEmail, signedInEmail,
+                sendPacket = { packet ->
+                    first.deliver(
+                        MsnpCommand("MSG", parameters = listOf("$contactEmail;{$endpoint}"), payload =
+                            Msnp18Protocol.p2pPayload("$signedInEmail;{$machineGuid}", packet, "$contactEmail;{$endpoint}")),
+                    )
+                },
+                localPicture = { null }, onDisplayPicture = {},
+                localEndpointId = endpoint, remoteEndpointId = machineGuid,
+                fileDirectory = { java.io.File(directory, "remote") }, onFileTransfer = { remoteEvents.add(it) },
+            )
+            val oldBoard = MsnpSwitchboardSession(
+                signedInEmail, machineGuid, contactEmail,
+                SwitchboardInvitation("mock.example", 1864, "old-key"), holdAckFirst,
+                CoroutineScope(SupervisorJob() + Dispatchers.Default), events::add,
+                remoteEndpointId = endpoint, fileDirectory = { java.io.File(directory, "local") }, sharedP2pPeers = peers,
+                handshakeTimeoutMillis = 2_000,
+                onP2pPacketQueued = { chunk ->
+                    if (org.aralozkaya.msngr.data.isFileDataP2pPacket(chunk)) oldFileDataQueued.incrementAndGet()
+                },
+            )
+            var replacement: MsnpSwitchboardSession? = null
+            try {
+                oldBoard.connect()
+                val bytes = ByteArray(4_500) { (it * 31).toByte() }
+                val file = java.io.File(directory, "fallback-ok.bin").apply { writeBytes(bytes) }
+                val id = oldBoard.offerFile(file, "fallback-ok.bin")
+                withTimeout(2_000) { while (remoteEvents.none { it.id == id }) kotlinx.coroutines.delay(5) }
+
+                val created = MsnpSwitchboardSession(
+                    signedInEmail, machineGuid, contactEmail,
+                    SwitchboardInvitation("mock.example", 1864, "new-key", "4242", contactEmail), failingSecond,
+                    CoroutineScope(SupervisorJob() + Dispatchers.Default), events::add,
+                    remoteEndpointId = endpoint, fileDirectory = { java.io.File(directory, "local") }, sharedP2pPeers = peers,
+                    handshakeTimeoutMillis = 2_000,
+                    onP2pPacketQueued = { chunk ->
+                        if (org.aralozkaya.msngr.data.isFileDataP2pPacket(chunk)) firstChunkQueuedOnReplacement.complete(Unit)
+                    },
+                )
+                replacement = created
+                val connecting = async { runCatching { created.connect() } }
+                withTimeout(2_000) { replacementAnswering.await() }
+
+                remote.acceptFile(id)
+                withTimeout(2_000) { firstChunkQueuedOnReplacement.await() }
+
+                releaseReplacementAns.complete(Unit)
+                connecting.await()
+                val txId = withTimeout(2_000) { fallbackChunkTxId.await() }
+
+                kotlinx.coroutines.delay(150)
+                assertEquals("Chunk 2 must not be queued before fallback ACK of chunk 1", 1, oldFileDataQueued.get())
+                assertEquals("Chunk 2 must wait for fallback ACK of chunk 1", 1, oldFileDataCount.get())
+
+                first.deliver(MsnpCommand("ACK", txId))
+                withTimeout(5_000) {
+                    while (remoteEvents.none { it.status == org.aralozkaya.msngr.data.FileTransferStatus.Complete } ||
+                        events.filterIsInstance<SwitchboardEvent.FileChanged>().none {
+                            it.transfer.status == org.aralozkaya.msngr.data.FileTransferStatus.Complete
+                        }) {
+                        kotlinx.coroutines.delay(10)
+                    }
+                }
+                assertTrue("Expected subsequent chunk(s) after fallback ACK", oldFileDataCount.get() > 1)
+                val received = remoteEvents.last { it.status == org.aralozkaya.msngr.data.FileTransferStatus.Complete }
+                assertArrayEquals(bytes, java.io.File(received.localPath!!).readBytes())
+            } finally {
+                releaseReplacementAns.complete(Unit)
+                oldBoard.closeFileTransfers(); replacement?.closeFileTransfers()
+                oldBoard.close(); replacement?.close(); remote.closeFileTransfers()
+                directory.deleteRecursively()
+            }
+        }
+    }
+
+    @Test
+    fun pinnedPreReadyObjectReservationSurvivesSiblingReservationAfter30Seconds() = runBlocking {
+        val clip1 = MsnDisplayPicture.create(contactEmail, ByteArray(80) { 41 }, 11)
+        val clip2 = MsnDisplayPicture.create(contactEmail, ByteArray(80) { 42 }, 11)
+        val clip3 = MsnDisplayPicture.create(contactEmail, ByteArray(80) { 43 }, 11)
+        for (remoteEndpoint in listOf(null, "11111111-1111-1111-1111-111111111111")) {
+            val inviteCount = java.util.concurrent.atomic.AtomicInteger(0)
+            val peer = MsnpP2pSession(
+                localEmail = signedInEmail,
+                remoteEmail = contactEmail,
+                sendPacket = { packet ->
+                    val body = org.aralozkaya.msngr.data.P2pV2Packet.parse(packet)?.body
+                        ?: if (packet.size >= 52) {
+                            val len = java.nio.ByteBuffer.wrap(packet, 24, 4).order(java.nio.ByteOrder.LITTLE_ENDIAN).int
+                            if (len >= 0 && 48 + len + 4 == packet.size) packet.copyOfRange(48, 48 + len) else byteArrayOf()
+                        } else byteArrayOf()
+                    if (body.toString(Charsets.UTF_8).startsWith("INVITE ")) inviteCount.incrementAndGet()
+                },
+                localPicture = { null },
+                onDisplayPicture = {},
+                localEndpointId = machineGuid,
+                remoteEndpointId = remoteEndpoint,
+            )
+            val oldTime = System.nanoTime() - 31_000_000_000L
+            val reserved1 = requireNotNull(
+                peer.reserveObjectRequest(clip1, createdAtNanos = oldTime, reservedAtNanos = oldTime, pinUntilReady = true),
+            )
+            val reserved2 = requireNotNull(
+                peer.reserveObjectRequest(clip2, pinUntilReady = true),
+            )
+            assertTrue("Pinned clip1 must survive distinct sibling reservation for remoteEndpoint=$remoteEndpoint",
+                peer.hasActiveSessionId(reserved1.sessionId))
+
+            peer.unpinObjectRequest(reserved1)
+            peer.unpinObjectRequest(reserved2)
+            peer.sendReservedObjectRequest(reserved1)
+            peer.sendReservedObjectRequest(reserved2)
+            assertEquals("Expected both INVITEs after unpinning for remoteEndpoint=$remoteEndpoint", 2, inviteCount.get())
+
+            // Unpinned 31s-old unsent reservation IS evicted by a distinct clip reservation.
+            val unpinnedOld = requireNotNull(
+                peer.reserveObjectRequest(clip3, createdAtNanos = oldTime, reservedAtNanos = oldTime, pinUntilReady = false),
+            )
+            val clip4 = MsnDisplayPicture.create(contactEmail, ByteArray(80) { 44 }, 11)
+            requireNotNull(peer.reserveObjectRequest(clip4))
+            assertTrue("Unpinned expired reservation must be evicted for remoteEndpoint=$remoteEndpoint",
+                !peer.hasActiveSessionId(unpinnedOld.sessionId))
+
+            // Explicit retry=true still replaces a pinned reservation for the same hash.
+            val clip5 = MsnDisplayPicture.create(contactEmail, ByteArray(80) { 45 }, 11)
+            val pinnedClip5 = requireNotNull(
+                peer.reserveObjectRequest(clip5, createdAtNanos = oldTime, reservedAtNanos = oldTime, pinUntilReady = true),
+            )
+            val retriedClip5 = requireNotNull(peer.reserveObjectRequest(clip5, retry = true))
+            assertTrue("Expected retry=true to replace pinned reservation for remoteEndpoint=$remoteEndpoint",
+                retriedClip5.callId != pinnedClip5.callId && !peer.hasActiveSessionId(pinnedClip5.sessionId))
+        }
+    }
+
+    @Test
+    fun cancellingV2SendReservedObjectRequestWhileWaitingForSendLockReleasesReservation() = runBlocking {
+        val clip1 = MsnDisplayPicture.create(contactEmail, ByteArray(80) { 61 }, 11)
+        val clip2 = MsnDisplayPicture.create(contactEmail, ByteArray(80) { 62 }, 11)
+        val firstSendEntered = CompletableDeferred<Unit>()
+        val releaseFirstSend = CompletableDeferred<Unit>()
+        val sentClip2 = java.util.concurrent.atomic.AtomicInteger(0)
+        val peer = MsnpP2pSession(
+            localEmail = signedInEmail,
+            remoteEmail = contactEmail,
+            sendPacket = { packet ->
+                val body = org.aralozkaya.msngr.data.P2pV2Packet.parse(packet)?.body?.toString(Charsets.UTF_8).orEmpty()
+                if (body.startsWith("INVITE ") && firstSendEntered.complete(Unit)) {
+                    releaseFirstSend.await()
+                }
+                val context = Regex("Context:\\s*([A-Za-z0-9+/=]+)").find(body)?.groupValues?.get(1)
+                if (context != null) {
+                    val xml = String(java.util.Base64.getDecoder().decode(context), Charsets.UTF_8)
+                    if (xml.contains(clip2.sha1d)) sentClip2.incrementAndGet()
+                }
+            },
+            localPicture = { null },
+            onDisplayPicture = {},
+            localEndpointId = machineGuid,
+            remoteEndpointId = "11111111-1111-1111-1111-111111111111",
+        )
+
+        val firstJob = async(Dispatchers.Default) { peer.requestDisplayPicture(clip1) }
+        withTimeout(2_000) { firstSendEntered.await() }
+
+        val reserved2 = requireNotNull(peer.reserveObjectRequest(clip2))
+        val waitingJob = async(Dispatchers.Default) { peer.sendReservedObjectRequest(reserved2) }
+        kotlinx.coroutines.delay(50)
+        assertTrue("Expected second request to stay blocked waiting for sendMutex", waitingJob.isActive)
+        waitingJob.cancel()
+        waitingJob.join()
+
+        releaseFirstSend.complete(Unit)
+        firstJob.await()
+
+        peer.requestDisplayPicture(clip2)
+        assertEquals("Expected non-retry request for clip2 to succeed after cancelled lock wait", 1, sentClip2.get())
+    }
+
     private fun outgoingSession(transport: MsnpTransport) = MsnpSwitchboardSession(
         signedInEmail = signedInEmail,
         machineGuid = machineGuid,

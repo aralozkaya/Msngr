@@ -212,7 +212,11 @@ internal class MsnpSwitchboardSession(
         val offeredAtNanos = System.nanoTime()
         synchronized(pendingObjectFetches) {
             if (closed.get() || pendingObjectFetches.containsKey(key)) return
-            val reserved = peer.reserveObjectRequest(metadata, createdAtNanos = offeredAtNanos) ?: return
+            val reserved = peer.reserveObjectRequest(
+                metadata,
+                createdAtNanos = offeredAtNanos,
+                pinUntilReady = true,
+            ) ?: return
             pendingObjectFetches[key] = PendingObjectFetch(peer, destination, reserved)
         }
     }
@@ -323,6 +327,9 @@ internal class MsnpSwitchboardSession(
                 }
                 releaseUnsent = null
             } else {
+                trackedFetches.forEach { fetch ->
+                    fetch.peer.unpinObjectRequest(fetch.reserved)
+                }
                 val hook: () -> Unit = {
                     for (fetch in trackedFetches) {
                         if (fetch.state.compareAndSet(0, 2)) {
@@ -890,9 +897,7 @@ internal class MsnpSwitchboardSession(
         onP2pPacketQueued?.invoke(bytes)
         if (delivered != null) {
             val holder = currentCoroutineContext()[DeferredDeliveryHolder]
-            if (holder != null) {
-                holder.awaitDelivery = { delivered.await() }
-            } else {
+            if (holder == null || !holder.install { delivered.await() }) {
                 delivered.await()
             }
         }
