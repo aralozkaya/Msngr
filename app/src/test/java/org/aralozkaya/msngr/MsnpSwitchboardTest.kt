@@ -3436,8 +3436,9 @@ class MsnpSwitchboardTest {
         withTimeout(2_000) { firstSendEntered.await() }
 
         val reserved2 = requireNotNull(peer.reserveObjectRequest(clip2))
-        val waitingJob = async(Dispatchers.Default) { peer.sendReservedObjectRequest(reserved2) }
-        kotlinx.coroutines.delay(50)
+        val waitingJob = async(Dispatchers.Default, start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            peer.sendReservedObjectRequest(reserved2)
+        }
         assertTrue("Expected second request to stay blocked waiting for sendMutex", waitingJob.isActive)
         waitingJob.cancel()
         waitingJob.join()
