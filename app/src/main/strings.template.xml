@@ -3659,6 +3659,9 @@
     <string name="err_sb_no_contact"></string>
     <!-- Reference (en): The switchboard is closed. -->
     <string name="err_sb_closed"></string>
+    <string name="err_sb_invite_timeout"></string>
+    <string name="err_sb_auth_timeout"></string>
+    <string name="err_sb_join_timeout"></string>
     <!-- Reference (en): This game invitation has ended. -->
     <string name="err_game_invite_ended"></string>
     <!-- Reference (en): The conversation is disconnected. Try again. -->

@@ -442,9 +442,10 @@ class LiveMsnp18ClientContractTest {
 
     private fun syncClient(notification: ContractNotificationTransport, switchboard: ContractSwitchboardTransport,
         blocked: Boolean = false, nudgeLimiter: NudgeRateLimiter = NudgeRateLimiter(),
-        winkStore: org.aralozkaya.msngr.data.WinkStore? = null) = LiveMsnp18Client(
+        winkStore: org.aralozkaya.msngr.data.WinkStore? = null,
+        switchboardFactory: () -> MsnpTransport = { switchboard }) = LiveMsnp18Client(
         transport = notification,
-        switchboardTransportFactory = { switchboard },
+        switchboardTransportFactory = switchboardFactory,
         authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
         fetchAddressBook = { _, _, _ -> AddressBookSnapshot(listOf(contact.copy(
             presence = Presence.Online,
@@ -490,6 +491,183 @@ class LiveMsnp18ClientContractTest {
             assertEquals(listOf(received), client.messages.value.getValue(contact.id))
             assertEquals(requestsBefore, winkRequests())
         } finally { client.close(); directory.deleteRecursively() }
+    }
+
+    @Test fun retryAfterJoinTimeoutKeepsNotificationSessionAndUsesFreshSwitchboard() = runBlocking {
+        val notification = ContractNotificationTransport(email)
+        val stalled = ContractSwitchboardTransport(email, contact.email).apply { timeoutJoining = true }
+        val ready = ContractSwitchboardTransport(email, contact.email)
+        val client = syncClient(notification, stalled) { if (stalled.closed.isCompleted) ready else stalled }
+        val events = CopyOnWriteArrayList<MessengerEvent>()
+        val collector = launch(start = CoroutineStart.UNDISPATCHED) { client.events.collect { events += it } }
+        try {
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            val failed = org.aralozkaya.msngr.data.ChatMessage(42, contact.id, MessageAuthor.Me,
+                "retry me", 123, deliveryError = "Read timed out")
+            assertTrue(client.retryMessage(failed).exceptionOrNull() is MessageNotSubmittedException)
+            yield()
+            assertTrue(events.none { it is MessengerEvent.ConnectionLost })
+            assertEquals(failed.copy(deliveryError = "The contact did not join the chat in time. Try again later."),
+                client.messages.value.getValue(contact.id).single())
+            assertTrue(stalled.closed.isCompleted)
+            assertTrue(stalled.sent.none { it.verb == "MSG" })
+            assertTrue(notification.sent.none { it.verb == "UUM" })
+            client.retryMessage(failed).getOrThrow()
+            assertEquals(failed.copy(deliveryError = null), client.messages.value.getValue(contact.id).single())
+            assertEquals(1, ready.sent.count { it.verb == "MSG" && it.parameters.firstOrNull() == "A" })
+        } finally { collector.cancel(); client.close() }
+    }
+
+    @Test fun delayedLossCannotInterruptANewConnectionsPendingChat() = runBlocking {
+        val notification = ContractNotificationTransport(email)
+        val closing = CompletableDeferred<Unit>()
+        val resume = java.util.concurrent.CountDownLatch(1)
+        val old = ContractSwitchboardTransport(email, contact.email).apply {
+            stallJoining = true
+            afterClose = {
+                closing.complete(Unit)
+                check(resume.await(10, java.util.concurrent.TimeUnit.SECONDS))
+            }
+        }
+        val fresh = ContractSwitchboardTransport(email, contact.email).apply { stallJoining = true }
+        val client = syncClient(notification, old) { if (old.closed.isCompleted) fresh else old }
+        val events = CopyOnWriteArrayList<MessengerEvent>()
+        val collector = launch(start = CoroutineStart.UNDISPATCHED) { client.events.collect { events += it } }
+        val request = SignInRequest(email, password, serverConfig)
+        suspend fun waitForInvite(board: ContractSwitchboardTransport) = withTimeout(2_000) {
+            while (board.sent.none { it.verb == "CAL" && it.parameters.first() == contact.email }) yield()
+        }
+        try {
+            client.signIn(request).getOrThrow()
+            val first = async { client.sendMessageWithResult(contact.id, "first") }
+            waitForInvite(old)
+            notification.failNextChg()
+            val loss = async(Dispatchers.IO) { client.changePresence(Presence.Away) }
+            withTimeout(2_000) { closing.await() }
+            assertTrue(first.await().isFailure)
+            client.signIn(request).getOrThrow()
+            val second = async { client.sendMessageWithResult(contact.id, "second") }
+            waitForInvite(fresh)
+            resume.countDown()
+            loss.await()
+            yield()
+            assertTrue(events.none { it is MessengerEvent.ConnectionLost })
+            assertFalse(fresh.closed.isCompleted)
+            fresh.deliver(MsnpCommand("JOI", parameters = listOf(contact.email, "NLN", "0:0")))
+            withTimeout(2_000) { second.await().getOrThrow() }
+        } finally { resume.countDown(); collector.cancel(); client.close() }
+    }
+
+    @Test fun staleNotificationRequestQueuedAcrossReconnectDoesNotWriteToNewConnection() = runBlocking {
+        val notification = ContractNotificationTransport(email)
+        var holdNextChg = false
+        val chgStarted = CompletableDeferred<Unit>()
+        val chgGate = CompletableDeferred<Unit>()
+        val gatedTransport = object : MsnpTransport by notification {
+            override suspend fun send(command: MsnpCommand) {
+                if (holdNextChg && command.verb == "CHG") {
+                    holdNextChg = false
+                    chgStarted.complete(Unit)
+                    chgGate.await()
+                }
+                notification.send(command)
+            }
+        }
+        val switchboard = ContractSwitchboardTransport(email, contact.email)
+        val client = LiveMsnp18Client(
+            transport = gatedTransport,
+            switchboardTransportFactory = { switchboard },
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(listOf(contact.copy(
+                presence = Presence.Online,
+                clientCapabilities = Msnp18Protocol.CLIENT_ID,
+                extendedCapabilities = Msnp18Protocol.EXTENDED_CAPABILITIES.toLong(),
+            ))) },
+            fetchStorageProfile = { _, _ -> StorageProfile() },
+        )
+        val events = CopyOnWriteArrayList<MessengerEvent>()
+        val collector = launch(start = CoroutineStart.UNDISPATCHED) { client.events.collect { events += it } }
+        val request = SignInRequest(email, password, serverConfig)
+        try {
+            client.signIn(request).getOrThrow()
+            holdNextChg = true
+            val presenceChange = async(start = CoroutineStart.UNDISPATCHED) { client.changePresence(Presence.Away) }
+            withTimeout(2_000) { chgStarted.await() }
+            val staleSend = async(start = CoroutineStart.UNDISPATCHED) {
+                client.sendMessageWithResult(contact.id, "stale")
+            }
+            val reconnect = async(start = CoroutineStart.UNDISPATCHED) { client.signIn(request) }
+            yield()
+            chgGate.complete(Unit)
+            presenceChange.await()
+            assertTrue(staleSend.await().isFailure)
+            assertTrue(notification.sent.none { it.verb == "XFR" })
+            reconnect.await().getOrThrow()
+            assertTrue(events.none { it is MessengerEvent.ConnectionLost })
+            notification.failNextChg()
+            runCatching { client.changePresence(Presence.Busy) }
+            yield()
+            assertTrue(events.any { it is MessengerEvent.ConnectionLost })
+        } finally {
+            chgGate.complete(Unit)
+            collector.cancel()
+            client.close()
+        }
+    }
+
+    @Test fun notificationLossInterruptsQueuedChatHandshakeBeforeReconnect() = runBlocking {
+        val notification = ContractNotificationTransport(email)
+        val stalled = ContractSwitchboardTransport(email, contact.email).apply { stallJoining = true }
+        val repository = MessengerRepository(syncClient(notification, stalled))
+        try {
+            repository.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            repository.sendMessage(contact.id, "waiting for join")
+            withTimeout(2_000) {
+                while (stalled.sent.none { it.verb == "CAL" && it.parameters.first() == contact.email }) yield()
+            }
+            notification.disconnect(IOException("Broken pipe"))
+            withTimeout(5_000) {
+                stalled.closed.await()
+                while (notification.sent.count { it.verb == "VER" } < 2) yield()
+                repository.connectionIssue.first { it == null }
+            }
+            assertTrue(stalled.sent.none { it.verb == "MSG" })
+            assertTrue(notification.sent.none { it.verb == "UUM" })
+        } finally { repository.retire() }
+    }
+
+    @Test fun notificationLossAbortingPendingOutgoingChatPreservesHealthyIncomingBoard() = runBlocking {
+        val notification = ContractNotificationTransport(email)
+        val outgoing = ContractSwitchboardTransport(email, contact.email).apply { stallJoining = true }
+        val incoming = ContractSwitchboardTransport(email, contact.email)
+        val created = java.util.concurrent.atomic.AtomicInteger(0)
+        val client = syncClient(notification, outgoing) {
+            if (created.getAndIncrement() == 0) outgoing else incoming
+        }
+        try {
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            val pendingSend = async { client.sendMessageWithResult(contact.id, "pending") }
+            withTimeout(2_000) {
+                while (outgoing.sent.none { it.verb == "CAL" && it.parameters.first() == contact.email }) yield()
+            }
+            notification.deliver(
+                MsnpCommand(
+                    "RNG",
+                    parameters = listOf("7777", "mock-switchboard.example:1864", "CKI", "incoming-key", contact.email, contact.email),
+                ),
+            )
+            withTimeout(2_000) {
+                while (incoming.sent.none { it.verb == "ANS" }) yield()
+            }
+            assertFalse(incoming.closed.isCompleted)
+            notification.failNextChg()
+            runCatching { client.changePresence(Presence.Away) }
+            withTimeout(2_000) {
+                outgoing.closed.await()
+                assertTrue(pendingSend.await().isFailure)
+            }
+            assertFalse("Healthy incoming board must survive aborted pending outgoing chat", incoming.closed.isCompleted)
+        } finally { client.close() }
     }
 
     @Test fun failedSwitchboardSetupMarksTheReplyAsSafeToRetry() = runBlocking {
@@ -4519,6 +4697,9 @@ private class ContractSwitchboardTransport(
     var nudgeDeliveryGate: CompletableDeferred<Unit>? = null
     var rejectText: Boolean = false
     var rejectInvitations: Boolean = false
+    var timeoutJoining: Boolean = false
+    var stallJoining: Boolean = false
+    var afterClose: (() -> Unit)? = null
     private var remotePeer: MsnpP2pSession? = null
     private val receivedPictures = Channel<ByteArray>(Channel.UNLIMITED)
 
@@ -4545,6 +4726,11 @@ private class ContractSwitchboardTransport(
                 if (rejectInvitations) throw IOException("Switchboard invitation failed")
                 val invitee = command.parameters.first()
                 deliver(MsnpCommand("CAL", command.transactionId, listOf("RINGING", "4242")))
+                if (stallJoining && invitee == contactEmail) return
+                if (timeoutJoining && invitee == contactEmail) {
+                    incoming.close(java.net.SocketTimeoutException("Read timed out"))
+                    return
+                }
                 deliver(MsnpCommand("JOI", parameters = listOf(invitee, "NLN", "0:0")))
             }
             "MSG" -> {
@@ -4593,7 +4779,7 @@ private class ContractSwitchboardTransport(
 
     override fun close() {
         incoming.close()
-        closed.complete(Unit)
+        if (closed.complete(Unit)) afterClose?.invoke()
     }
 }
 

@@ -14,7 +14,14 @@ internal data class LocalDisplayPicture(
     val bytes: ByteArray,
 )
 
-internal data class PendingObjectRequest(val callId: String, val picture: MsnDisplayPicture, val createdAtNanos: Long)
+internal data class PendingObjectRequest(
+    val callId: String,
+    val picture: MsnDisplayPicture,
+    val createdAtNanos: Long,
+    @Volatile var reservedAtNanos: Long = createdAtNanos,
+    @Volatile var sentAtNanos: Long? = null,
+    @Volatile var pinnedUntilReady: Boolean = false,
+)
 
 /** Shared MSNSLP behavior; binary P2Pv1 and P2Pv2 framing stays in its versioned session. */
 internal object MsnpP2pUtil {

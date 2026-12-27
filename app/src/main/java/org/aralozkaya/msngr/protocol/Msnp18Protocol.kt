@@ -619,6 +619,10 @@ interface MsnpTransport : Closeable {
     fun setReadTimeout(timeoutMillis: Int) = Unit
 }
 
+internal interface WriteAwareMsnpTransport : MsnpTransport {
+    suspend fun send(command: MsnpCommand, onWriteStart: () -> Unit)
+}
+
 /** Incremental decoder for TCP reads where headers and payloads can be split arbitrarily. */
 class MsnpFrameDecoder {
     private val header = ByteArrayOutputStream()
@@ -675,11 +679,11 @@ class MsnpFrameDecoder {
  * Authentication remains in the client layer because SSO uses separate HTTP services. MSNP wire
  * traffic never uses those services as a tunnel and explicitly bypasses configured socket proxies.
  */
-class Msnp18SocketTransport : MsnpTransport {
+class Msnp18SocketTransport : WriteAwareMsnpTransport {
     private val traceId = nextTraceId.incrementAndGet()
-    private var socket: Socket? = null
-    private var input: BufferedInputStream? = null
-    private var output: BufferedOutputStream? = null
+    @Volatile private var socket: Socket? = null
+    @Volatile private var input: BufferedInputStream? = null
+    @Volatile private var output: BufferedOutputStream? = null
     private var decoder = MsnpFrameDecoder()
     private val decodedQueue = ArrayDeque<MsnpCommand>()
 
@@ -701,10 +705,14 @@ class Msnp18SocketTransport : MsnpTransport {
         trace("CONNECT ready port=$port")
     }
 
-    override suspend fun send(command: MsnpCommand) = withContext(Dispatchers.IO) {
+    override suspend fun send(command: MsnpCommand) = send(command) {}
+
+    override suspend fun send(command: MsnpCommand, onWriteStart: () -> Unit) = withContext(Dispatchers.IO) {
         val stream = output ?: throw MessageNotSubmittedException("MSNP socket is not connected")
+        val encoded = MsnpFrameCodec.encode(command)
         trace("SEND ${command.verb} payload=${command.payload?.size ?: 0}")
-        stream.write(MsnpFrameCodec.encode(command))
+        onWriteStart()
+        stream.write(encoded)
         stream.flush()
     }
 

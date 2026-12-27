@@ -1944,6 +1944,9 @@
     <string name="msnp_storage_action_failed">Could not complete storage %1$s.</string>
     <string name="err_sb_no_contact">The switchboard has no conversation contact.</string>
     <string name="err_sb_closed">The switchboard is closed.</string>
+    <string name="err_sb_invite_timeout">The chat server did not answer the invitation in time.</string>
+    <string name="err_sb_auth_timeout">The chat server did not answer the sign-in request in time.</string>
+    <string name="err_sb_join_timeout">The contact did not join the chat in time. Try again later.</string>
     <string name="err_game_invite_ended">This game invitation has ended.</string>
     <string name="err_sb_disconnected_retry">The conversation is disconnected. Try again.</string>
     <string name="err_wink_sender_mismatch">The wink sender does not match this conversation.</string>
