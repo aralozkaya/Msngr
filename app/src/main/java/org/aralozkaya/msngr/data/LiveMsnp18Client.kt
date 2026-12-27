@@ -216,6 +216,7 @@ internal class LiveMsnp18Client(
         val pendingSwitchboards = ConcurrentHashMap.newKeySet<MsnpSwitchboardSession>()
         val transactions = ConcurrentHashMap<Int, CompletableDeferred<MsnpCommand>>()
         val sessionLogoutMutexes = ConcurrentHashMap<String, Mutex>()
+        val confirmedRetiredEndpoints = ConcurrentHashMap.newKeySet<String>()
         val retirementJobs = ConcurrentHashMap.newKeySet<Job>()
     }
     @Volatile private var notificationConnection = NotificationConnection()
@@ -2695,19 +2696,20 @@ internal class LiveMsnp18Client(
         val connection = notificationConnection
         val sessionEndpoint = machineGuid
         val normalizedId = sessionId.lowercase()
+        val selectedSession = mutableSessions.value.firstOrNull { it.id.equals(sessionId, ignoreCase = true) } ?: return
+        require(!selectedSession.isCurrent) { "Use local logout to end the current session." }
         retirementAttemptedEndpoints.add(normalizedId)
         val logoutMutex = connection.sessionLogoutMutexes.computeIfAbsent(normalizedId) { Mutex() }
         logoutMutex.withLock {
-            val session = mutableSessions.value.firstOrNull { it.id.equals(sessionId, ignoreCase = true) }
-            if (session == null) {
-                check(
-                    connection === notificationConnection &&
-                        machineGuid == sessionEndpoint &&
-                        signedInEmail.isNotEmpty() &&
-                        !connection.lossReported.get(),
-                ) { "This session has already ended." }
-                return
-            }
+            check(
+                connection === notificationConnection &&
+                    machineGuid == sessionEndpoint &&
+                    signedInEmail.isNotEmpty() &&
+                    !connection.lossReported.get(),
+            ) { "This session has already ended." }
+            val liveSession = mutableSessions.value.firstOrNull { it.id.equals(sessionId, ignoreCase = true) }
+            if (liveSession == null && normalizedId in connection.confirmedRetiredEndpoints) return
+            val session = liveSession ?: selectedSession
             require(!session.isCurrent) { "Use local logout to end the current session." }
             val response = requestNotification(
                 command = Msnp18Protocol.logOutSession(nextTransactionId(), signedInEmail, session.id),
@@ -3697,6 +3699,7 @@ internal class LiveMsnp18Client(
                         val reportedRemoteIds = parsed.filterNot(AccountSession::isCurrent)
                             .map { it.id.lowercase() }
                             .toSet()
+                        connection.confirmedRetiredEndpoints.removeAll(reportedRemoteIds)
                         supersededLocalEndpoints.retainAll(reportedRemoteIds)
                         if (signedInStorageAccount.isNotBlank()) {
                             localEndpointStore.retain(
@@ -3743,10 +3746,19 @@ internal class LiveMsnp18Client(
                             return@launch
                         }
                         if (response.verb == "UUN" && response.parameters.firstOrNull() == "OK") {
-                            withTimeoutOrNull(staleEndpointRetirementTimeoutMillis) {
+                            val retired = withTimeoutOrNull(staleEndpointRetirementTimeoutMillis) {
                                 mutableSessions.first { list ->
                                     list.none { it.id.equals(staleId, ignoreCase = true) }
                                 }
+                            }
+                            if (
+                                retired != null &&
+                                connection === notificationConnection &&
+                                machineGuid == sessionEndpoint &&
+                                signedInEmail.isNotEmpty() &&
+                                !connection.lossReported.get()
+                            ) {
+                                connection.confirmedRetiredEndpoints.add(staleId)
                             }
                         }
                     } finally {
