@@ -456,7 +456,12 @@ class Msnp18ProtocolTest {
                     }
                 }.apply { isDaemon = true; start() }
                 assertTrue(writeStarted.await(2, java.util.concurrent.TimeUnit.SECONDS))
-                Thread.sleep(150)
+                val peer = requireNotNull(accepted.get()) { "Expected accepted peer socket" }
+                val waitUntil = System.nanoTime() + 2_000_000_000L
+                while (peer.getInputStream().available() == 0 && System.nanoTime() < waitUntil) {
+                    Thread.sleep(10)
+                }
+                assertTrue("Expected the write to reach the peer before close", peer.getInputStream().available() > 0)
                 assertEquals("Expected writer to remain stalled before graceful close", 1L, writerFailed.count)
                 assertNull("Expected no pre-close send failure", sendFailure.get())
                 val startedAt = System.nanoTime()

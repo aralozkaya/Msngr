@@ -2319,8 +2319,8 @@ class LiveMsnp18ClientContractTest {
             withTimeout(1_000) {
                 client.sessions.first { it.map(AccountSession::id).toSet() == setOf(currentGuid, oldLocalGhost, desktopGuid) }
             }
-            // Never reply to the retirement UUN; wait past the 100ms timeout.
-            delay(200)
+            // Never reply to the retirement UUN; wait deterministically for retirement completion.
+            withTimeout(2_000) { client.awaitBackgroundEndpointRetirements() }
             assertEquals(setOf(currentGuid, oldLocalGhost, desktopGuid), client.sessions.value.map(AccountSession::id).toSet())
             assertTrue(events.none { it is MessengerEvent.ConnectionLost })
         } finally {
@@ -2542,6 +2542,145 @@ class LiveMsnp18ClientContractTest {
             assertEquals(setOf(oldLocalGhost, currentGuid), store.load(accountId))
         } finally {
             repository.logout()
+        }
+    }
+
+    @Test fun acknowledgedBackgroundRetirementWithoutDisappearanceAllowsFreshManualLogout(): Unit = runBlocking {
+        val store = org.aralozkaya.msngr.data.InMemoryLocalEndpointStore()
+        val accountId = AccountIdentity.forServer(email, serverConfig, useMockServer = false).storageId
+        val oldLocalGhost = "abababab-1111-4111-8111-111111111111"
+        val currentGuid = "cdcdcdcd-2222-4222-8222-222222222222"
+        val desktopGuid = "efefefef-3333-4333-8333-333333333333"
+        store.record(accountId, oldLocalGhost)
+
+        val notification = ContractNotificationTransport(email)
+        val client = LiveMsnp18Client(
+            transport = notification,
+            endpointName = { "Phone" },
+            endpointId = { currentGuid },
+            localEndpointStore = store,
+            staleEndpointRetirementTimeoutMillis = 100L,
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList(), ownerDisplayName = "You") },
+            fetchStorageProfile = { _, _ -> StorageProfile() },
+            useRoamingProfile = { false },
+        )
+        try {
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            fun publish(ids: List<String>) = notification.deliver(
+                MsnpCommand(
+                    "UBX",
+                    parameters = listOf("1:$email"),
+                    payload = ("<Data>" + ids.joinToString("") {
+                        "<PrivateEndpointData id=\"{$it}\"><EpName>$it</EpName><State>NLN</State></PrivateEndpointData>"
+                    } + "</Data>").toByteArray(),
+                ),
+            )
+            publish(listOf(currentGuid, oldLocalGhost, desktopGuid))
+
+            withTimeout(1_000) {
+                while (notification.sent.none { it.verb == "UUN" && it.parameters.first() == "$email;{$oldLocalGhost}" }) yield()
+            }
+            val firstLogout = notification.sent.single { it.verb == "UUN" && it.parameters.first() == "$email;{$oldLocalGhost}" }
+            // Acknowledge UUN OK without removing the predecessor from UBX; let background retirement time out.
+            notification.deliver(MsnpCommand("UUN", firstLogout.transactionId, listOf("OK")))
+            withTimeout(2_000) { client.awaitBackgroundEndpointRetirements() }
+            assertEquals(setOf(currentGuid, oldLocalGhost, desktopGuid), client.sessions.value.map(AccountSession::id).toSet())
+
+            val manual = async { client.logOutSession(oldLocalGhost) }
+            withTimeout(1_000) {
+                while (notification.sent.count { it.verb == "UUN" && it.parameters.first() == "$email;{$oldLocalGhost}" } < 2) yield()
+            }
+            val secondLogout = notification.sent.last { it.verb == "UUN" && it.parameters.first() == "$email;{$oldLocalGhost}" }
+            notification.deliver(MsnpCommand("UUN", secondLogout.transactionId, listOf("OK")))
+            publish(listOf(currentGuid, desktopGuid))
+            withTimeout(1_000) { manual.await() }
+            assertEquals(setOf(currentGuid, desktopGuid), client.sessions.value.map(AccountSession::id).toSet())
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test fun backgroundRetirementCannotWriteToReplacementConnectionAfterSignIn(): Unit = runBlocking {
+        val store = org.aralozkaya.msngr.data.InMemoryLocalEndpointStore()
+        val accountId = AccountIdentity.forServer(email, serverConfig, useMockServer = false).storageId
+        val oldLocalGhost = "13131313-1111-4111-8111-111111111111"
+        val currentGuid = "24242424-2222-4222-8222-222222222222"
+        val otherEmail = "other@example.com"
+        val otherServerConfig = serverConfig.copy(mainServer = "replacement.example.com")
+        store.record(accountId, oldLocalGhost)
+
+        val base = ContractNotificationTransport(email)
+        val uunInSend = CompletableDeferred<Unit>()
+        val releaseUunSend = CompletableDeferred<Unit>()
+        val connectionIndex = java.util.concurrent.atomic.AtomicInteger(0)
+        val sendsByConnection = java.util.concurrent.CopyOnWriteArrayList<Pair<Int, MsnpCommand>>()
+        var pausedFirstUun = false
+        val notification = object : MsnpTransport by base {
+            override suspend fun connect(host: String, port: Int, timeoutMillis: Int) {
+                base.connect(host, port, timeoutMillis)
+                connectionIndex.incrementAndGet()
+            }
+
+            override suspend fun send(command: MsnpCommand) {
+                val idx = connectionIndex.get()
+                if (!pausedFirstUun && command.verb == "UUN" && command.parameters.firstOrNull() == "$email;{$oldLocalGhost}") {
+                    pausedFirstUun = true
+                    sendsByConnection += idx to command
+                    base.send(command)
+                    uunInSend.complete(Unit)
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { releaseUunSend.await() }
+                    return
+                }
+                sendsByConnection += idx to command
+                base.send(command)
+            }
+        }
+        val client = LiveMsnp18Client(
+            transport = notification,
+            endpointName = { "Phone" },
+            endpointId = { currentGuid },
+            localEndpointStore = store,
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList(), ownerDisplayName = "You") },
+            fetchStorageProfile = { _, _ -> StorageProfile() },
+            useRoamingProfile = { false },
+        )
+        try {
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            base.deliver(
+                MsnpCommand(
+                    "UBX",
+                    parameters = listOf("1:$email"),
+                    payload = (
+                        "<Data>" +
+                            "<PrivateEndpointData id=\"{$currentGuid}\"><EpName>Phone</EpName><State>NLN</State></PrivateEndpointData>" +
+                            "<PrivateEndpointData id=\"{$oldLocalGhost}\"><EpName>OldPhone</EpName><State>NLN</State></PrivateEndpointData>" +
+                            "</Data>"
+                        ).toByteArray(),
+                ),
+            )
+            withTimeout(1_000) { uunInSend.await() }
+
+            val replacementSignIn = async { client.signIn(SignInRequest(otherEmail, password, otherServerConfig)) }
+            delay(50)
+            // connect() must wait on sendMutex until the in-flight UUN write completes.
+            assertEquals(1, connectionIndex.get())
+
+            releaseUunSend.complete(Unit)
+            withTimeout(2_000) { replacementSignIn.await().getOrThrow() }
+            assertTrue(connectionIndex.get() >= 2)
+            val replacementSends = sendsByConnection.filter { (idx, _) -> idx >= 2 }.map { it.second }
+            assertTrue(
+                "Expected no stale UUN on replacement connection, got $replacementSends",
+                replacementSends.none { cmd ->
+                    cmd.verb == "UUN" ||
+                        cmd.parameters.any { it.contains(oldLocalGhost, ignoreCase = true) || it.contains(email, ignoreCase = true) }
+                },
+            )
+        } finally {
+            releaseUunSend.complete(Unit)
+            client.close()
         }
     }
 
