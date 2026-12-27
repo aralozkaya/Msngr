@@ -2713,22 +2713,13 @@ internal class LiveMsnp18Client(
                 command = Msnp18Protocol.logOutSession(nextTransactionId(), signedInEmail, session.id),
                 connection = connection,
             )
-            val endpointGoneOnActiveConnection =
-                connection === notificationConnection &&
-                    machineGuid == sessionEndpoint &&
-                    signedInEmail.isNotEmpty() &&
-                    !connection.lossReported.get() &&
-                    mutableSessions.value.any(AccountSession::isCurrent) &&
-                    mutableSessions.value.none { it.id.equals(session.id, ignoreCase = true) }
             if (response.verb == "217") {
-                if (endpointGoneOnActiveConnection) return
                 throw LiveMsnpException(
                     "The server could not deliver remote sign-out (MSNP 217). " +
                         "If all sessions appear offline, change your status to Online and try again.",
                 )
             }
             if (response.verb != "UUN" || response.parameters.firstOrNull() != "OK") {
-                if (endpointGoneOnActiveConnection) return
                 throw response.toProtocolError()
             }
             val ended = withTimeoutOrNull(10_000) {

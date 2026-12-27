@@ -2113,6 +2113,40 @@ class LiveMsnp18ClientContractTest {
         } finally { client.close() }
     }
 
+    @Test fun rejectedLogoutStillFailsAfterProvisionalEmptyOwnUbx() = runBlocking {
+        val notification = ContractNotificationTransport(email)
+        val client = sessionClient(notification)
+        val desktop = "12345678-90ab-cdef-0123-456789abcdef"
+        try {
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            val own = client.sessions.value.single().id
+            notification.deliver(
+                MsnpCommand(
+                    "UBX",
+                    parameters = listOf("1:$email"),
+                    payload = (
+                        "<Data>" +
+                            "<EndpointData id=\"{$own}\"/>" +
+                            "<PrivateEndpointData id=\"{$desktop}\"><EpName>Desktop</EpName><State>NLN</State></PrivateEndpointData>" +
+                            "</Data>"
+                        ).toByteArray(),
+                ),
+            )
+            withTimeout(1_000) { client.sessions.first { it.size == 2 } }
+            val action = async { runCatching { client.logOutSession(desktop) } }
+            withTimeout(1_000) { while (notification.sent.none { it.verb == "UUN" }) yield() }
+            val sent = notification.sent.last { it.verb == "UUN" }
+            // A provisional zero-byte UBX must not mask a subsequent rejection of the pending UUN.
+            notification.deliver(MsnpCommand("UBX", parameters = listOf("1:$email"), payload = byteArrayOf()))
+            withTimeout(1_000) { client.sessions.first { it.size == 1 } }
+            notification.deliver(MsnpCommand("217", sent.transactionId))
+            val failure = withTimeout(1_000) { action.await() }.exceptionOrNull()
+            assertTrue(requireNotNull(failure).message.orEmpty().contains("MSNP 217"))
+        } finally {
+            client.close()
+        }
+    }
+
     @Test fun remoteLogoutClosesConnectionWithoutReportingConnectionLoss() = runBlocking {
         val notification = ContractNotificationTransport(email)
         val client = sessionClient(notification)
