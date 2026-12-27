@@ -567,7 +567,9 @@ class MessengerRepository(
                 } else if (event is MessengerEvent.ConnectionLost) {
                     val reason = event.reason?.takeIf(String::isNotBlank) ?: "Connection interrupted"
                     val shouldReconnect = synchronized(sessionLock) {
-                        if (retired) return@synchronized false
+                        if (retired || (event.sessionToken != null && event.sessionToken !== client.activeSessionToken)) {
+                            return@synchronized false
+                        }
                         if (pendingSignInGeneration == sessionGeneration) {
                             val matchesReplacement = event.sessionToken == null ||
                                 (event.sessionToken === client.activeSessionToken && event.sessionToken !== pendingSignInPreviousToken)

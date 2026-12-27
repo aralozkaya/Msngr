@@ -780,6 +780,47 @@ class MessengerRepositoryTest {
     }
 
     @Test
+    fun stalePredecessorConnectionLostDoesNotVetoReplacementSignIn() = runBlocking {
+        val client = RecordingMsnpClient()
+        val repository = MessengerRepository(client)
+        val serverConfig = ServerPresets.resolveForProvider(
+            ProviderOptions.ESCARGOT,
+            ServerOverrides(),
+        )
+        val firstRequest = SignInRequest(
+            email = MockServerData.ACCOUNT_EMAIL,
+            password = MockServerData.ACCOUNT_PASSWORD,
+            serverConfig = serverConfig,
+        )
+        val replacementRequest = firstRequest.copy(email = "replacement@example.com")
+        val oldToken = Any()
+        val replacementToken = Any()
+        try {
+            client.activeSessionToken = oldToken
+            repository.signIn(firstRequest).getOrThrow()
+
+            val enteredSignIn = CompletableDeferred<Unit>()
+            val releaseSignIn = CompletableDeferred<Unit>()
+            client.signInGate = {
+                client.activeSessionToken = replacementToken
+                enteredSignIn.complete(Unit)
+                releaseSignIn.await()
+            }
+            val replacement = async { repository.signIn(replacementRequest) }
+            withTimeout(1_000) { enteredSignIn.await() }
+            // A delayed loss reported by the predecessor carries oldToken, not replacementToken.
+            client.events.emit(MessengerEvent.ConnectionLost("old connection dropped", sessionToken = oldToken))
+            releaseSignIn.complete(Unit)
+
+            assertTrue(replacement.await().isSuccess)
+            assertTrue(repository.hasSignedInSession)
+            assertNull(repository.connectionIssue.value)
+        } finally {
+            repository.logout()
+        }
+    }
+
+    @Test
     fun repeatedSignInForTheSameHealthySessionDoesNotRestartTheClient() = runBlocking {
         val client = RecordingMsnpClient()
         val repository = MessengerRepository(client)
@@ -1224,6 +1265,7 @@ private class RecordingMsnpClient : MsnpClient {
     override val messages: StateFlow<Map<String, List<ChatMessage>>> = mutableMessages
     override val typing: StateFlow<Map<String, Boolean>> = MutableStateFlow(emptyMap())
     override val events = MutableSharedFlow<MessengerEvent>()
+    override var activeSessionToken: Any? = null
     override val sessions = MutableStateFlow<List<org.aralozkaya.msngr.data.AccountSession>>(emptyList())
     val loggedOutSessions = mutableListOf<String>()
     val sessionActions = mutableListOf<String>()

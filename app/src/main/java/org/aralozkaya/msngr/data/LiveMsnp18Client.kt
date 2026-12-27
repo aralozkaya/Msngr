@@ -211,6 +211,7 @@ internal class LiveMsnp18Client(
     private val messageIds = AtomicLong(System.currentTimeMillis() shl 16)
     // A late reader or writer must only fail work owned by its notification connection.
     private class NotificationConnection {
+        val sessionToken: Any = Any()
         val lossReported = AtomicBoolean(false)
         val pendingSwitchboards = ConcurrentHashMap.newKeySet<MsnpSwitchboardSession>()
         val transactions = ConcurrentHashMap<Int, CompletableDeferred<MsnpCommand>>()
@@ -443,7 +444,7 @@ internal class LiveMsnp18Client(
         signedInStorageAccount = AccountIdentity.forServer(email, request.serverConfig, false).storageId
         winkLimiter.selectAccount(signedInStorageAccount)
         signedInIdentity = AccountIdentity.forServer(email, request.serverConfig, false)
-        currentSessionToken = Any()
+        currentSessionToken = connection.sessionToken
         machineGuid = endpointGuid
         val initialSession = AccountSession(
             endpointGuid,
@@ -4940,7 +4941,7 @@ internal class LiveMsnp18Client(
             if (connection.pendingSwitchboards.remove(session)) session.close()
         }
         if (connection === notificationConnection) {
-            mutableEvents.tryEmit(MessengerEvent.ConnectionLost(error.message, sessionToken = currentSessionToken))
+            mutableEvents.tryEmit(MessengerEvent.ConnectionLost(error.message, sessionToken = connection.sessionToken))
         }
     }
 
