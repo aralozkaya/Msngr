@@ -20,13 +20,15 @@ excluded from Android cloud backup and device transfer. Recent local endpoint GU
 are tracked per account in `noBackupFilesDir` (`msnp_session_endpoints`) so that if an
 abrupt drop or process restart leaves a stale session from this device listed in `UBX`,
 Msngr skips it for sibling presence checks and own-display-picture fetches, sends a
-single bounded best-effort `UUN` logout for that stale GUID (suppressing it from the
-active session dialog only while cleanup is in flight), and prunes it once the server
-drops it. If best-effort retirement is rejected (such as MSNP `217`) or times out while
-the server still lists that predecessor, it reappears in the session dialog so it stays
-manually actionable. The opt-in **Sign me out of all other places when I sign in to
-Msngr** setting always checks and confirms logout against the full server-reported
-session list.
+single bounded best-effort `UUN` logout for that stale GUID, and prunes it once a
+non-empty account `UBX` publication drops it. Still-listed predecessors remain visible
+and manually actionable in the active session list until the server confirms removal.
+Best-effort background retirement shares per-endpoint revocation coordination with manual
+and opt-in sign-out so they do not issue competing `UUN` requests for the same
+predecessor. The opt-in **Sign me out of all other places when I sign in to Msngr**
+setting always checks and confirms logout against the full server-reported session list,
+and still accepts a zero-byte own-account `UBX` as a current-device-only publication
+without prematurely pruning stored endpoint history.
 
 ## Messages from other sessions
 
