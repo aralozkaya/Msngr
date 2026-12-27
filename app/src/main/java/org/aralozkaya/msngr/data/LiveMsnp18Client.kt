@@ -682,6 +682,7 @@ internal class LiveMsnp18Client(
         resetConnection(
             preserveRequests = requestsAccountId == accountId,
             preserveContactPresence = presenceAccountId == accountId,
+            sendLogout = signedInEmail.isNotEmpty() && !notificationConnection.lossReported.get(),
         )
     }
 
@@ -3620,22 +3621,24 @@ internal class LiveMsnp18Client(
                 val reportedRemoteIds = parsed.filterNot(AccountSession::isCurrent)
                     .map { it.id.lowercase() }
                     .toSet()
-                val sessionEndpoint = machineGuid
-                supersededLocalEndpoints.retainAll(reportedRemoteIds)
-                if (signedInStorageAccount.isNotBlank()) {
-                    localEndpointStore.retain(
-                        signedInStorageAccount,
-                        supersededLocalEndpoints + current.id.lowercase(),
-                    )
-                }
-                for (staleId in supersededLocalEndpoints) {
-                    if (staleId in reportedRemoteIds && retirementAttemptedEndpoints.add(staleId)) {
-                        scope.launch {
-                            if (machineGuid != sessionEndpoint || signedInEmail.isEmpty()) return@launch
-                            runCatching {
-                                requestNotification(
-                                    Msnp18Protocol.logOutSession(nextTransactionId(), email, staleId),
-                                )
+                if (payload.isNotEmpty()) {
+                    val sessionEndpoint = machineGuid
+                    supersededLocalEndpoints.retainAll(reportedRemoteIds)
+                    if (signedInStorageAccount.isNotBlank()) {
+                        localEndpointStore.retain(
+                            signedInStorageAccount,
+                            supersededLocalEndpoints + current.id.lowercase(),
+                        )
+                    }
+                    for (staleId in supersededLocalEndpoints) {
+                        if (staleId in reportedRemoteIds && retirementAttemptedEndpoints.add(staleId)) {
+                            scope.launch {
+                                if (machineGuid != sessionEndpoint || signedInEmail.isEmpty()) return@launch
+                                runCatching {
+                                    requestNotification(
+                                        Msnp18Protocol.logOutSession(nextTransactionId(), email, staleId),
+                                    )
+                                }
                             }
                         }
                     }

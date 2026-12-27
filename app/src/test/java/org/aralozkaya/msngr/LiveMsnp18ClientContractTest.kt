@@ -2255,6 +2255,71 @@ class LiveMsnp18ClientContractTest {
         }
     }
 
+    @Test fun emptyOwnUbxDoesNotPrematurelyPruneSupersededLocalEndpoint() = runBlocking {
+        val store = org.aralozkaya.msngr.data.InMemoryLocalEndpointStore()
+        val accountId = AccountIdentity.forServer(email, serverConfig, useMockServer = false).storageId
+        val oldLocalGhost = "dddddddd-4444-4444-8444-444444444444"
+        val currentGuid = "eeeeeeee-5555-4555-8555-555555555555"
+        val desktopGuid = "ffffffff-6666-4666-8666-666666666666"
+        store.record(accountId, oldLocalGhost)
+
+        val notification = ContractNotificationTransport(email)
+        val client = LiveMsnp18Client(
+            transport = notification,
+            endpointName = { "Phone" },
+            endpointId = { currentGuid },
+            localEndpointStore = store,
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList(), ownerDisplayName = "You") },
+            fetchStorageProfile = { _, _ -> StorageProfile() },
+            useRoamingProfile = { false },
+        )
+        try {
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            // An empty UBX payload arrives before the full <Data> session list.
+            notification.deliver(
+                MsnpCommand("UBX", parameters = listOf("1:$email"), payload = byteArrayOf()),
+            )
+            delay(30)
+            assertEquals(setOf(oldLocalGhost, currentGuid), store.load(accountId))
+
+            notification.deliver(
+                MsnpCommand(
+                    "UBX",
+                    parameters = listOf("1:$email"),
+                    payload = (
+                        "<Data>" +
+                            "<PrivateEndpointData id=\"{$currentGuid}\"><EpName>Phone</EpName><State>NLN</State></PrivateEndpointData>" +
+                            "<PrivateEndpointData id=\"{$oldLocalGhost}\"><EpName>OldPhone</EpName><State>NLN</State></PrivateEndpointData>" +
+                            "<PrivateEndpointData id=\"{$desktopGuid}\"><EpName>Desktop</EpName><State>NLN</State></PrivateEndpointData>" +
+                            "</Data>"
+                        ).toByteArray(),
+                ),
+            )
+            withTimeout(1_000) {
+                while (notification.sent.none { it.verb == "UUN" && it.parameters.first() == "$email;{$oldLocalGhost}" }) yield()
+            }
+            assertEquals(setOf(currentGuid, desktopGuid), client.sessions.value.map { it.id }.toSet())
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test fun signInFailureAfterUsrOkSendsGracefulOut() = runBlocking {
+        val notification = ContractNotificationTransport(email)
+        val client = LiveMsnp18Client(
+            transport = notification,
+            endpointName = { "Phone" },
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> throw IOException("address book unavailable") },
+            fetchStorageProfile = { _, _ -> StorageProfile() },
+            useRoamingProfile = { false },
+        )
+        val result = client.signIn(SignInRequest(email, password, serverConfig))
+        assertTrue(result.isFailure)
+        assertEquals(listOf("OUT"), notification.gracefulCloseCommands.map(MsnpCommand::verb))
+    }
+
     @Test fun desktopPresenceChangesUpdateOwnPresenceWithoutRePublishingChg() = runBlocking {
         val notification = ContractNotificationTransport(email)
         val client = LiveMsnp18Client(
