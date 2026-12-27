@@ -776,19 +776,35 @@ class Msnp18SocketTransport : WriteAwareMsnpTransport {
         runCatching { oldSocket.shutdownInput() }
         trace("SEND ${command.verb} payload=${command.payload?.size ?: 0}")
         val encoded = MsnpFrameCodec.encode(command)
+        val closed = java.util.concurrent.atomic.AtomicBoolean(false)
+        val deadline = gracefulCloseDeadlineScheduler.schedule(
+            {
+                if (closed.compareAndSet(false, true)) {
+                    runCatching { oldSocket.close() }
+                }
+            },
+            GRACEFUL_CLOSE_TIMEOUT_MILLIS.toLong(),
+            java.util.concurrent.TimeUnit.MILLISECONDS,
+        )
         gracefulCloseExecutor.execute {
             try {
-                runCatching { oldSocket.soTimeout = GRACEFUL_CLOSE_TIMEOUT_MILLIS }
-                runCatching {
-                    synchronized(oldOutput) {
-                        oldOutput.write(encoded)
-                        oldOutput.flush()
+                if (!closed.get()) {
+                    runCatching { oldSocket.soTimeout = GRACEFUL_CLOSE_TIMEOUT_MILLIS }
+                    runCatching {
+                        synchronized(oldOutput) {
+                            if (!closed.get()) {
+                                oldOutput.write(encoded)
+                                oldOutput.flush()
+                            }
+                        }
                     }
                 }
             } finally {
+                deadline.cancel(false)
+                closed.set(true)
+                runCatching { oldSocket.close() }
                 runCatching { oldOutput.close() }
                 runCatching { oldInput?.close() }
-                runCatching { oldSocket.close() }
             }
         }
     }
@@ -814,7 +830,7 @@ class Msnp18SocketTransport : WriteAwareMsnpTransport {
     }
 
     private fun trace(message: String) {
-        if (BuildConfig.DEBUG) Log.i("MsnpWire", "$traceId $message")
+        if (BuildConfig.DEBUG) runCatching { Log.i("MsnpWire", "$traceId $message") }
     }
 
     private companion object {
@@ -823,6 +839,10 @@ class Msnp18SocketTransport : WriteAwareMsnpTransport {
         val gracefulCloseExecutor: java.util.concurrent.ExecutorService =
             java.util.concurrent.Executors.newCachedThreadPool { runnable ->
                 Thread(runnable, "msnp-graceful-close").apply { isDaemon = true }
+            }
+        val gracefulCloseDeadlineScheduler: java.util.concurrent.ScheduledExecutorService =
+            java.util.concurrent.Executors.newSingleThreadScheduledExecutor { runnable ->
+                Thread(runnable, "msnp-graceful-close-deadline").apply { isDaemon = true }
             }
     }
 }

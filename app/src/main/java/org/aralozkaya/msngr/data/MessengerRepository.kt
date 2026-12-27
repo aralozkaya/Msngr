@@ -213,7 +213,10 @@ sealed interface MessengerEvent {
         val presence: Presence,
         val previousPresence: Presence,
     ) : MessengerEvent
-    data class ConnectionLost(val reason: String?) : MessengerEvent
+    data class ConnectionLost(
+        val reason: String?,
+        internal val sessionToken: Any? = null,
+    ) : MessengerEvent
     data class SignedOut(val reason: String) : MessengerEvent
     data class OwnDisplayPictureChanged(val account: AccountIdentity, val personalMessage: String? = null) : MessengerEvent
     data class OwnPersonalStatusChanged(val account: AccountIdentity, val statusMessage: String) : MessengerEvent
@@ -311,6 +314,8 @@ class MessengerRepository(
     }
     private var pendingSignInGeneration: Long? = null
     private var pendingSignInAccount: AccountIdentity? = null
+    private var pendingSignInPreviousToken: Any? = null
+    private var pendingSignInConnectionLost: String? = null
     private val pendingMessageRequestEvents = mutableListOf<PendingMessageRequestEvent>()
     private val mutableConnectionIssue = MutableStateFlow<String?>(null)
     private val mutableSignOutReason = MutableStateFlow<String?>(null)
@@ -559,10 +564,25 @@ class MessengerRepository(
                             mutableSignOutReason.value = event.reason
                         }
                     }
-                } else if (event is MessengerEvent.ConnectionLost && lastSignInRequest != null) {
-                    mutableConnectionIssue.value =
-                        event.reason?.takeIf(String::isNotBlank) ?: "Connection interrupted"
-                    startAutomaticReconnect()
+                } else if (event is MessengerEvent.ConnectionLost) {
+                    val reason = event.reason?.takeIf(String::isNotBlank) ?: "Connection interrupted"
+                    val shouldReconnect = synchronized(sessionLock) {
+                        if (retired) return@synchronized false
+                        if (pendingSignInGeneration == sessionGeneration) {
+                            val matchesReplacement = event.sessionToken == null ||
+                                (event.sessionToken === client.activeSessionToken && event.sessionToken !== pendingSignInPreviousToken)
+                            if (matchesReplacement) {
+                                pendingSignInConnectionLost = reason
+                            }
+                        }
+                        if (lastSignInRequest != null) {
+                            mutableConnectionIssue.value = reason
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (shouldReconnect) startAutomaticReconnect()
                 }
             }
         }
@@ -674,6 +694,8 @@ class MessengerRepository(
                 requireCurrentSession(generation)
                 pendingSignInGeneration = generation
                 pendingSignInAccount = account
+                pendingSignInPreviousToken = client.activeSessionToken
+                pendingSignInConnectionLost = null
                 pendingMessageRequestEvents.clear()
                 observedSeqBeforeSignIn = observedMediaSequence.get()
             }
@@ -694,6 +716,7 @@ class MessengerRepository(
             withContext(Dispatchers.IO) {
                 synchronized(sessionLock) {
                     requireCurrentSession(generation)
+                    pendingSignInConnectionLost?.let { reason -> throw IllegalStateException(reason) }
                     draftStore.selectAccount(account.storageId)
                     styleStore.selectAccount(account.storageId)
                     messageRequestStore.selectAccount(account.storageId)
@@ -725,6 +748,8 @@ class MessengerRepository(
                     if (pendingSignInGeneration == generation) {
                         pendingSignInGeneration = null
                         pendingSignInAccount = null
+                        pendingSignInPreviousToken = null
+                        pendingSignInConnectionLost = null
                     }
                     buffered.forEach { pending ->
                         if (pending.sessionToken != null && pending.sessionToken !== client.activeSessionToken) {
@@ -759,6 +784,8 @@ class MessengerRepository(
                 if (pendingSignInGeneration == generation) {
                     pendingSignInGeneration = null
                     pendingSignInAccount = null
+                    pendingSignInPreviousToken = null
+                    pendingSignInConnectionLost = null
                 }
                 pendingMessageRequestEvents.removeAll { it.generation == generation }
                 if (clientAccepted || error is CancellationException) client.close()
@@ -1406,6 +1433,8 @@ class MessengerRepository(
         sessionGeneration++
         pendingSignInGeneration = null
         pendingSignInAccount = null
+        pendingSignInPreviousToken = null
+        pendingSignInConnectionLost = null
         pendingMessageRequestEvents.clear()
         if (mutableRequestAccount.value != null) deselectStores()
         mutablePendingWinks.value = emptyMap()

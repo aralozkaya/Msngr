@@ -418,6 +418,55 @@ class Msnp18ProtocolTest {
         assertEquals(10, decoded[1].transactionId)
         assertTrue(decoded[1].parameters.isEmpty())
     }
+
+    @Test
+    fun socketTransportGracefulCloseEnforcesDeadlineWhenWriteStalls() {
+        java.net.ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress()).use { server ->
+            val transport = org.aralozkaya.msngr.protocol.Msnp18SocketTransport()
+            val accepted = java.util.concurrent.atomic.AtomicReference<java.net.Socket?>()
+            val acceptThread = Thread {
+                runCatching { accepted.set(server.accept()) }
+            }.apply { isDaemon = true; start() }
+            try {
+                kotlinx.coroutines.runBlocking {
+                    transport.connect("127.0.0.1", server.localPort, timeoutMillis = 2_000)
+                }
+                acceptThread.join(2_000)
+                val largePayload = ByteArray(4 * 1024 * 1024) { 'A'.code.toByte() }
+                val writerFailed = java.util.concurrent.CountDownLatch(1)
+                val writerStarted = java.util.concurrent.CountDownLatch(1)
+                val writerThread = Thread {
+                    try {
+                        kotlinx.coroutines.runBlocking {
+                            writerStarted.countDown()
+                            repeat(16) {
+                                transport.send(
+                                    MsnpCommand("MSG", parameters = listOf(largePayload.size.toString()), payload = largePayload),
+                                )
+                            }
+                        }
+                    } catch (_: Throwable) {
+                        // Expected once the independent close deadline closes the socket.
+                    } finally {
+                        writerFailed.countDown()
+                    }
+                }.apply { isDaemon = true; start() }
+                assertTrue(writerStarted.await(1, java.util.concurrent.TimeUnit.SECONDS))
+                Thread.sleep(150)
+                val startedAt = System.nanoTime()
+                transport.closeGracefully(Msnp18Protocol.logout())
+                assertTrue(
+                    "Expected stalled write to be released by the independent graceful-close deadline",
+                    writerFailed.await(4, java.util.concurrent.TimeUnit.SECONDS),
+                )
+                val elapsedMillis = (System.nanoTime() - startedAt) / 1_000_000L
+                assertTrue("Expected deadline under 4000ms, was ${elapsedMillis}ms", elapsedMillis < 4_000L)
+            } finally {
+                transport.close()
+                runCatching { accepted.get()?.close() }
+            }
+        }
+    }
 }
 
 internal fun mockDisplayPictureBytes(): ByteArray = byteArrayOf(

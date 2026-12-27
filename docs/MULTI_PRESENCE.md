@@ -19,9 +19,14 @@ MSNP `OUT` before closing the socket, and legacy `msnp_endpoint.xml` preferences
 excluded from Android cloud backup and device transfer. Recent local endpoint GUIDs
 are tracked per account in `noBackupFilesDir` (`msnp_session_endpoints`) so that if an
 abrupt drop or process restart leaves a stale session from this device listed in `UBX`,
-Msngr hides it from the active session list (so sibling presence checks and automatic
-sign-out-other-sessions ignore it), sends a single best-effort `UUN` logout for that
-stale GUID, and prunes it once the server drops it.
+Msngr skips it for sibling presence checks and own-display-picture fetches, sends a
+single bounded best-effort `UUN` logout for that stale GUID (suppressing it from the
+active session dialog only while cleanup is in flight), and prunes it once the server
+drops it. If best-effort retirement is rejected (such as MSNP `217`) or times out while
+the server still lists that predecessor, it reappears in the session dialog so it stays
+manually actionable. The opt-in **Sign me out of all other places when I sign in to
+Msngr** setting always checks and confirms logout against the full server-reported
+session list.
 
 ## Messages from other sessions
 

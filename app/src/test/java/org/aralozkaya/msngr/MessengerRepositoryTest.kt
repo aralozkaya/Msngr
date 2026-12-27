@@ -736,6 +736,50 @@ class MessengerRepositoryTest {
     }
 
     @Test
+    fun queuedReconnectReauthenticatesWhenReplacementConnectionDropsBeforeCommit() = runBlocking {
+        val client = RecordingMsnpClient()
+        val repository = MessengerRepository(client)
+        val request = SignInRequest(
+            email = MockServerData.ACCOUNT_EMAIL,
+            password = MockServerData.ACCOUNT_PASSWORD,
+            serverConfig = ServerPresets.resolveForProvider(
+                ProviderOptions.ESCARGOT,
+                ServerOverrides(),
+            ),
+        )
+        try {
+            repository.signIn(request).getOrThrow()
+            repository.setAppInForeground(false)
+            client.events.emit(MessengerEvent.ConnectionLost("initial drop"))
+            withTimeout(1_000) {
+                repository.connectionIssue.first { it != null }
+            }
+
+            // Simulate a transport failure right after client.signIn returns and before commit.
+            val enteredSignIn = CompletableDeferred<Unit>()
+            val releaseSignIn = CompletableDeferred<Unit>()
+            var failCount = 0
+            client.signInGate = {
+                if (failCount++ == 0) {
+                    enteredSignIn.complete(Unit)
+                    releaseSignIn.await()
+                }
+            }
+            val first = async { repository.reconnect(onlyIfDisconnected = true) }
+            withTimeout(1_000) { enteredSignIn.await() }
+            val second = async { repository.reconnect(onlyIfDisconnected = true) }
+            client.events.emit(MessengerEvent.ConnectionLost("replacement dropped"))
+            releaseSignIn.complete(Unit)
+
+            assertTrue(first.await().isFailure)
+            assertTrue(second.await().isSuccess)
+            assertEquals(3, client.signInRequests.size)
+        } finally {
+            repository.logout()
+        }
+    }
+
+    @Test
     fun repeatedSignInForTheSameHealthySessionDoesNotRestartTheClient() = runBlocking {
         val client = RecordingMsnpClient()
         val repository = MessengerRepository(client)
