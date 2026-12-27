@@ -113,9 +113,10 @@ native clients' direct transfers.
 All applications use MSNSLP inside `application/x-msnmsgrp2p` switchboard MSGs
 with acknowledgement type D. Both P2Pv1 and endpoint-aware P2Pv2 are supported.
 Peer sessions survive switchboard migration so acceptance and data can arrive on
-a different connection from the invitation. The installed Android endpoint GUID
-is stable, and each sign-in publishes its current MachineGuid before presence;
-native preview requests otherwise can target an obsolete endpoint.
+a different connection from the invitation. Each MSNP18 sign-in uses a fresh unique
+endpoint GUID (avoiding duplicate-endpoint `OUT OTH` kickouts when a prior TCP
+session is still half-open on the server), and publishes its current `MachineGuid`
+before presence so native preview requests route to the active endpoint.
 
 | Application | EUF GUID | AppID |
 | --- | --- | --- |

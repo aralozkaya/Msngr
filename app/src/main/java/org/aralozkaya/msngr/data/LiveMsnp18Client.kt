@@ -144,6 +144,7 @@ internal class LiveMsnp18Client(
     private val offlineRetryDelayMillis: Long = 30_000L,
     private val endpointName: () -> String = { deviceEndpointName() },
     private val endpointId: () -> String = { UUID.randomUUID().toString() },
+    private val localEndpointStore: LocalEndpointStore = InMemoryLocalEndpointStore(),
     private val matchesUploadedDisplayPicture: (uploaded: ByteArray, stored: ByteArray) -> Boolean =
         { uploaded, stored -> org.aralozkaya.msngr.matchesUploadedDisplayPicture(uploaded, stored) },
     private val encodeDisplayPictureAsPng: (ByteArray) -> ByteArray? =
@@ -200,6 +201,8 @@ internal class LiveMsnp18Client(
     private val mutableTyping = MutableStateFlow<Map<String, Boolean>>(emptyMap())
     private val mutableSessions = MutableStateFlow<List<AccountSession>>(emptyList())
     private var accountSessionsReceived: CompletableDeferred<Unit>? = null
+    private val supersededLocalEndpoints = ConcurrentHashMap.newKeySet<String>()
+    private val retirementAttemptedEndpoints = ConcurrentHashMap.newKeySet<String>()
     private val mutableEvents = MutableSharedFlow<MessengerEvent>(extraBufferCapacity = 16)
     override val nudgeCooldowns = nudgeLimiter.cooldowns
     private val transactionIds = AtomicInteger(0)
@@ -380,7 +383,18 @@ internal class LiveMsnp18Client(
         nudgeLimiter.selectAccount(accountId)
         val sameAccount = requestsAccountId == accountId
         val restoreContactPresence = presenceAccountId == accountId
-        resetConnection(preserveRequests = sameAccount, preserveContactPresence = restoreContactPresence)
+        val hadHealthySession = signedInEmail.isNotEmpty() && !notificationConnection.lossReported.get()
+        val priorLocalEndpoints = buildSet {
+            addAll(localEndpointStore.load(accountId))
+            if (signedInStorageAccount == accountId && machineGuid.isNotBlank()) {
+                normalizeEndpointId(machineGuid)?.lowercase()?.let(::add)
+            }
+        }
+        resetConnection(
+            preserveRequests = sameAccount,
+            preserveContactPresence = restoreContactPresence,
+            sendLogout = hadHealthySession,
+        )
         restoringContactPresence = restoreContactPresence
         initialPresenceSync = true
         switchboardFallbackPort = request.serverConfig.switchboardPort
@@ -392,7 +406,9 @@ internal class LiveMsnp18Client(
             challenge.policy,
             challenge.nonce,
         )
-        val endpointGuid = UUID.fromString(endpointId()).toString()
+        val endpointGuid = requireNotNull(normalizeEndpointId(endpointId())) {
+            "Invalid MSNP endpoint identifier."
+        }
         val transactionId = nextTransactionId()
         send(
             MsnpCommand(
@@ -419,6 +435,11 @@ internal class LiveMsnp18Client(
         signedInIdentity = AccountIdentity.forServer(email, request.serverConfig, false)
         currentSessionToken = Any()
         machineGuid = endpointGuid
+        supersededLocalEndpoints.clear()
+        retirementAttemptedEndpoints.clear()
+        val currentEndpointLower = endpointGuid.lowercase()
+        supersededLocalEndpoints.addAll(priorLocalEndpoints.filterNot { it == currentEndpointLower })
+        localEndpointStore.record(accountId, endpointGuid)
         accountSessionsReceived = CompletableDeferred()
         ownPresencePictureReceived = CompletableDeferred()
         mutableSessions.value = listOf(AccountSession(endpointGuid, endpointName(), isCurrent = true,
@@ -2637,7 +2658,9 @@ internal class LiveMsnp18Client(
     }
 
     override fun close() {
-        resetConnection()
+        resetConnection(
+            sendLogout = signedInEmail.isNotEmpty() && !notificationConnection.lossReported.get(),
+        )
     }
 
     override suspend fun logOutSession(sessionId: String) {
@@ -3593,12 +3616,38 @@ internal class LiveMsnp18Client(
         if (email.isEmpty()) return
         if (email.equals(signedInEmail, ignoreCase = true)) {
             val current = sessions.value.firstOrNull(AccountSession::isCurrent) ?: return
-            parseAccountSessions(payload, current, sessions.value)?.let {
-                mutableSessions.value = it
+            parseAccountSessions(payload, current, sessions.value)?.let { parsed ->
+                val reportedRemoteIds = parsed.filterNot(AccountSession::isCurrent)
+                    .map { it.id.lowercase() }
+                    .toSet()
+                val sessionEndpoint = machineGuid
+                supersededLocalEndpoints.retainAll(reportedRemoteIds)
+                if (signedInStorageAccount.isNotBlank()) {
+                    localEndpointStore.retain(
+                        signedInStorageAccount,
+                        supersededLocalEndpoints + current.id.lowercase(),
+                    )
+                }
+                for (staleId in supersededLocalEndpoints) {
+                    if (staleId in reportedRemoteIds && retirementAttemptedEndpoints.add(staleId)) {
+                        scope.launch {
+                            if (machineGuid != sessionEndpoint || signedInEmail.isEmpty()) return@launch
+                            runCatching {
+                                requestNotification(
+                                    Msnp18Protocol.logOutSession(nextTransactionId(), email, staleId),
+                                )
+                            }
+                        }
+                    }
+                }
+                mutableSessions.value = parsed.filterNot {
+                    !it.isCurrent && it.id.lowercase() in supersededLocalEndpoints
+                }
                 accountSessionsReceived?.complete(Unit)
             }
             val announced = ENDPOINT_DATA_ID.findAll(payload.toString(Charsets.UTF_8))
                 .mapNotNull { it.groupValues.getOrNull(1)?.let(::normalizeEndpointId) }
+                .filterNot { it.lowercase() in supersededLocalEndpoints }
                 .distinctBy { it.lowercase() }
                 .toList()
             ownAnnouncedEndpoints = announced
@@ -4766,7 +4815,7 @@ internal class LiveMsnp18Client(
         if (signedInEmail.isBlank()) return
         // Suppress EOF/write failures and close every switchboard before exposing the sign-out.
         notificationConnection.lossReported.set(true)
-        resetConnection()
+        resetConnection(sendLogout = false)
         mutableEvents.tryEmit(MessengerEvent.SignedOut(reason))
     }
 
@@ -4791,10 +4840,17 @@ internal class LiveMsnp18Client(
 
     private fun nextTransactionId(): Int = transactionIds.incrementAndGet()
 
-    private fun resetConnection(preserveRequests: Boolean = false, preserveContactPresence: Boolean = false) {
+    private fun resetConnection(
+        preserveRequests: Boolean = false,
+        preserveContactPresence: Boolean = false,
+        sendLogout: Boolean = false,
+    ) {
         val connection = notificationConnection
+        val shouldSendLogout = sendLogout && signedInEmail.isNotEmpty() && !connection.lossReported.get()
         connection.lossReported.set(true)
         notificationConnection = NotificationConnection()
+        supersededLocalEndpoints.clear()
+        retirementAttemptedEndpoints.clear()
         if (!preserveContactPresence) {
             knownContactPresences.clear()
             presenceAccountId = ""
@@ -4925,7 +4981,11 @@ internal class LiveMsnp18Client(
         ownPictureDownload = null
         mutablePictureStorageIssue.value = null
         switchboardFallbackPort = DEFAULT_SWITCHBOARD_PORT
-        transport.close()
+        if (shouldSendLogout) {
+            transport.closeGracefully(Msnp18Protocol.logout())
+        } else {
+            transport.close()
+        }
         mutableContacts.value = emptyList()
         mutableMessages.value = emptyMap()
         mutableTyping.value = emptyMap()

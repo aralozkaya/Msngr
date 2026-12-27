@@ -697,6 +697,45 @@ class MessengerRepositoryTest {
     }
 
     @Test
+    fun concurrentReconnectsWhileDisconnectedOnlySignInOnce() = runBlocking {
+        val client = RecordingMsnpClient()
+        val repository = MessengerRepository(client)
+        val request = SignInRequest(
+            email = MockServerData.ACCOUNT_EMAIL,
+            password = MockServerData.ACCOUNT_PASSWORD,
+            serverConfig = ServerPresets.resolveForProvider(
+                ProviderOptions.ESCARGOT,
+                ServerOverrides(),
+            ),
+        )
+        try {
+            repository.signIn(request).getOrThrow()
+            repository.setAppInForeground(false)
+            client.events.emit(MessengerEvent.ConnectionLost("dropped"))
+            withTimeout(1_000) {
+                repository.connectionIssue.first { it != null }
+            }
+
+            val entered = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            client.signInGate = {
+                entered.complete(Unit)
+                release.await()
+            }
+            val first = async { repository.reconnect(onlyIfDisconnected = true) }
+            withTimeout(1_000) { entered.await() }
+            val second = async { repository.reconnect(onlyIfDisconnected = true) }
+            release.complete(Unit)
+
+            assertTrue(first.await().isSuccess)
+            assertTrue(second.await().isSuccess)
+            assertEquals(2, client.signInRequests.size)
+        } finally {
+            repository.logout()
+        }
+    }
+
+    @Test
     fun repeatedSignInForTheSameHealthySessionDoesNotRestartTheClient() = runBlocking {
         val client = RecordingMsnpClient()
         val repository = MessengerRepository(client)
@@ -1152,6 +1191,7 @@ private class RecordingMsnpClient : MsnpClient {
     val sentMessages = Channel<SentMessage>(Channel.UNLIMITED)
     val retriedMessages = Channel<ChatMessage>(Channel.UNLIMITED)
     val signInRequests = mutableListOf<SignInRequest>()
+    var signInGate: (suspend () -> Unit)? = null
     var signInFailure: Exception? = null
     var displayPictureFailure: Exception? = null
     var personalMessageFailure: Exception? = null
@@ -1159,6 +1199,7 @@ private class RecordingMsnpClient : MsnpClient {
 
     override suspend fun signIn(request: SignInRequest): Result<UserProfileSnapshot> {
         signInRequests += request
+        signInGate?.invoke()
         signInFailure?.let { return Result.failure(it) }
         mutableMessages.value = emptyMap()
         return Result.success(

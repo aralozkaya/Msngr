@@ -29,7 +29,6 @@ class FileTransferLiveInteropInstrumentedTest {
         fun record(value: String) = synchronized(trace) { trace.appendText(value + "\n") }
         val client = LiveMsnp18Client(fileTransferDirectory = File(context.filesDir, "file-interop-transfers"),
             transport = SharingTraceTransport(::record, "NS"),
-            endpointId = { deviceEndpointId(context) },
             // This opt-in transport probe subscribes only the known reciprocal test peer.
             // Authentication, presence, switchboards and every transfer use the real service.
             fetchAddressBook = { _, _, _ -> AddressBookSnapshot(listOf(Contact(peer, "Native transfer peer", peer, Presence.Offline))) },

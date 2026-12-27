@@ -82,7 +82,7 @@ class MsngrApplication : Application() {
                         winkStore = winkStore,
                         fileTransferDirectory = File(noBackupFilesDir, "file_transfers"),
                         endpointName = { deviceEndpointName(this) },
-                        endpointId = { deviceEndpointId(this) },
+                        localEndpointStore = FileLocalEndpointStore(File(noBackupFilesDir, "msnp_session_endpoints")),
                         contactDisplayPictureCache = contactPictures,
                         categoryMembershipOverlayStore = CategoryPrefs.overlayStore(this),
                         useRoamingProfile = { account ->

@@ -636,17 +636,23 @@ class MessengerRepository(
         authenticate(request, account, generation, isRememberedCurrent, activateRemembered)
     }
 
-    suspend fun reconnect(expected: AccountIdentity? = null): Result<UserProfileSnapshot> = connectionMutex.withLock {
+    suspend fun reconnect(
+        expected: AccountIdentity? = null,
+        onlyIfDisconnected: Boolean = false,
+    ): Result<UserProfileSnapshot> = connectionMutex.withLock {
         val request = lastSignInRequest
             ?: return@withLock Result.failure(
                 SessionUnavailableException("The previous sign-in session is no longer available."),
             )
-        val reconnectRequest = request.copy(initialPresence = mutableProfile.value.presence)
         val account = AccountIdentity.forServer(request.email, request.serverConfig, useMockServer)
         val generation = synchronized(sessionLock) {
             if (request !== lastSignInRequest || retired || (expected != null && expected != account)) return@withLock expiredSession()
+            if (onlyIfDisconnected && mutableConnectionIssue.value == null) {
+                return@withLock Result.success(mutableProfile.value)
+            }
             sessionGeneration
         }
+        val reconnectRequest = request.copy(initialPresence = mutableProfile.value.presence)
         authenticate(reconnectRequest, account, generation)
     }
 
@@ -1447,7 +1453,7 @@ class MessengerRepository(
                 delay(reconnectDelayMillis(attempt++))
                 awaitNetworkAccess()
                 if (mutableConnectionIssue.value == null) break
-                reconnect()
+                reconnect(onlyIfDisconnected = true)
             }
         }
     }

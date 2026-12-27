@@ -2140,6 +2140,121 @@ class LiveMsnp18ClientContractTest {
         }
     }
 
+    @Test fun reconnectUsesFreshEndpointGuidAndPublishesMatchingMachineGuid() = runBlocking {
+        val notification = ContractNotificationTransport(email)
+        val client = LiveMsnp18Client(
+            transport = notification,
+            endpointName = { "Phone" },
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList(), ownerDisplayName = "You") },
+            fetchStorageProfile = { _, _ -> StorageProfile() },
+            useRoamingProfile = { false },
+        )
+        try {
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            val firstUsrGuid = notification.sent.last { it.verb == "USR" && it.parameters.getOrNull(1) == "S" }
+                .parameters[4]
+            val firstMachineGuid = notification.sent
+                .mapNotNull { it.payload?.toString(Charsets.UTF_8) }
+                .last { "<MachineGuid>" in it }
+            assertTrue(firstMachineGuid.contains("<MachineGuid>$firstUsrGuid</MachineGuid>"))
+
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            val secondUsrGuid = notification.sent.last { it.verb == "USR" && it.parameters.getOrNull(1) == "S" }
+                .parameters[4]
+            val secondMachineGuid = notification.sent
+                .mapNotNull { it.payload?.toString(Charsets.UTF_8) }
+                .last { "<MachineGuid>" in it }
+            assertTrue(firstUsrGuid != secondUsrGuid)
+            assertTrue(secondMachineGuid.contains("<MachineGuid>$secondUsrGuid</MachineGuid>"))
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test fun cleanCloseSendsOutButRemoteSignOutAndConnectionLossDoNot() = runBlocking {
+        val cleanTransport = ContractNotificationTransport(email)
+        val cleanClient = sessionClient(cleanTransport)
+        cleanClient.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+        cleanClient.close()
+        assertEquals(listOf("OUT"), cleanTransport.gracefulCloseCommands.map(MsnpCommand::verb))
+
+        val remoteTransport = ContractNotificationTransport(email)
+        val remoteClient = sessionClient(remoteTransport)
+        remoteClient.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+        val remoteEvent = async(start = CoroutineStart.UNDISPATCHED) { remoteClient.events.first() }
+        remoteTransport.deliver(MsnpCommand("OUT", parameters = listOf("OTH")))
+        assertTrue(withTimeout(1_000) { remoteEvent.await() } is MessengerEvent.SignedOut)
+        assertTrue(remoteTransport.gracefulCloseCommands.isEmpty())
+
+        val lostTransport = ContractNotificationTransport(email)
+        val lostClient = sessionClient(lostTransport)
+        lostClient.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+        val lostEvent = async(start = CoroutineStart.UNDISPATCHED) { lostClient.events.first() }
+        lostTransport.disconnect(IOException("network dropped"))
+        assertTrue(withTimeout(1_000) { lostEvent.await() } is MessengerEvent.ConnectionLost)
+        lostClient.close()
+        assertTrue(lostTransport.gracefulCloseCommands.isEmpty())
+    }
+
+    @Test fun supersededLocalEndpointFromPreviousSessionIsHiddenRetiredAndDoesNotBlockSignOutOthers() = runBlocking {
+        val store = org.aralozkaya.msngr.data.InMemoryLocalEndpointStore()
+        val accountId = AccountIdentity.forServer(email, serverConfig, useMockServer = false).storageId
+        val oldLocalGhost = "aaaaaaaa-1111-4111-8111-111111111111"
+        val currentGuid = "bbbbbbbb-2222-4222-8222-222222222222"
+        val desktopGuid = "cccccccc-3333-4333-8333-333333333333"
+        store.record(accountId, oldLocalGhost)
+
+        val notification = ContractNotificationTransport(email)
+        val client = LiveMsnp18Client(
+            transport = notification,
+            endpointName = { "Phone" },
+            endpointId = { currentGuid },
+            localEndpointStore = store,
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList(), ownerDisplayName = "You") },
+            fetchStorageProfile = { _, _ -> StorageProfile() },
+            useRoamingProfile = { false },
+        )
+        try {
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            fun publish(ids: List<String>) = notification.deliver(
+                MsnpCommand(
+                    "UBX",
+                    parameters = listOf("1:$email"),
+                    payload = ("<Data>" + ids.joinToString("") {
+                        "<PrivateEndpointData id=\"{$it}\"><EpName>$it</EpName><State>NLN</State></PrivateEndpointData>"
+                    } + "</Data>").toByteArray(),
+                ),
+            )
+            publish(listOf(currentGuid, oldLocalGhost, desktopGuid))
+
+            withTimeout(1_000) {
+                while (notification.sent.none { it.verb == "UUN" && it.parameters.first() == "$email;{$oldLocalGhost}" }) yield()
+            }
+            val ghostLogout = notification.sent.single { it.verb == "UUN" && it.parameters.first() == "$email;{$oldLocalGhost}" }
+            assertEquals(listOf("$email;{$oldLocalGhost}", "4", "14"), ghostLogout.parameters)
+            assertEquals("goawyplzthxbye", ghostLogout.payload?.toString(Charsets.UTF_8))
+            // Tolerate a 217 reply for the stale ghost without failing or surfacing it.
+            notification.deliver(MsnpCommand("217", ghostLogout.transactionId))
+            assertEquals(setOf(currentGuid, desktopGuid), client.sessions.value.map { it.id }.toSet())
+
+            // logOutOtherSessions must target only the desktop endpoint and ignore oldLocalGhost.
+            val logoutAll = async { client.logOutOtherSessions() }
+            withTimeout(1_000) {
+                while (notification.sent.none { it.verb == "UUN" && it.parameters.first() == "$email;{$desktopGuid}" }) yield()
+            }
+            val desktopLogout = notification.sent.single { it.verb == "UUN" && it.parameters.first() == "$email;{$desktopGuid}" }
+            notification.deliver(MsnpCommand("UUN", desktopLogout.transactionId, listOf("OK")))
+            publish(listOf(currentGuid))
+            withTimeout(1_000) { logoutAll.await() }
+            assertEquals(1, notification.sent.count { it.verb == "UUN" && it.parameters.first() == "$email;{$oldLocalGhost}" })
+            assertEquals(setOf(currentGuid), store.load(accountId))
+        } finally {
+            client.close()
+        }
+    }
+
     @Test fun desktopPresenceChangesUpdateOwnPresenceWithoutRePublishingChg() = runBlocking {
         val notification = ContractNotificationTransport(email)
         val client = LiveMsnp18Client(
@@ -4592,6 +4707,7 @@ private class ContractNotificationTransport(
     private val signedInEmail: String,
 ) : MsnpTransport {
     val sent = CopyOnWriteArrayList<MsnpCommand>()
+    val gracefulCloseCommands = CopyOnWriteArrayList<MsnpCommand>()
     private var incoming = Channel<MsnpCommand>(Channel.UNLIMITED)
     var readTimeoutMillis: Int? = null
         private set
@@ -4676,6 +4792,11 @@ private class ContractNotificationTransport(
 
     fun disconnect(error: Throwable) {
         incoming.close(error)
+    }
+
+    override fun closeGracefully(command: MsnpCommand) {
+        gracefulCloseCommands += command
+        close()
     }
 
     override fun close() {

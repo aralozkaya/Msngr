@@ -32,6 +32,11 @@ class Msnp18ProtocolTest {
     }
 
     @Test
+    fun logoutUsesTransactionlessOutCommand() {
+        assertEquals("OUT\r\n", String(MsnpFrameCodec.encode(Msnp18Protocol.logout())))
+    }
+
+    @Test
     fun incrementalDecoderWaitsForTheCompletePayload() {
         val payload = "hello".toByteArray()
         val frame = MsnpFrameCodec.encode(
