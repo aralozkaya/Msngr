@@ -822,7 +822,7 @@ class MessengerRepositoryTest {
     }
 
     @Test
-    fun reconnectWithStatusReportsReauthenticatedOnlyWhenConnectionWasRepaired() = runBlocking {
+    fun reconnectWithStatusHandsOffPendingProfileRestoreOnceAfterAutomaticReconnect() = runBlocking {
         val client = RecordingMsnpClient()
         val repository = MessengerRepository(client)
         val request = SignInRequest(
@@ -833,18 +833,33 @@ class MessengerRepositoryTest {
                 ServerOverrides(),
             ),
         )
+        val account = AccountIdentity.forServer(request.email, request.serverConfig, useMockServer = false)
         try {
-            repository.signIn(request).getOrThrow()
+            val initialProfile = repository.signIn(request).getOrThrow()
+            repository.markProfileRestored(account, initialProfile)
             val healthy = repository.reconnectWithStatus(onlyIfDisconnected = true).getOrThrow()
-            assertFalse(healthy.reauthenticated)
+            assertNull(healthy.serverProfileToRestore)
             assertEquals(1, client.signInRequests.size)
 
+            // Automatic reconnect wins before ReconnectActivity / notification action calls reconnectWithStatus.
             repository.setAppInForeground(false)
             client.events.emit(MessengerEvent.ConnectionLost("dropped"))
             withTimeout(1_000) {
                 repository.connectionIssue.first { it != null }
             }
+            val autoProfile = repository.reconnect(onlyIfDisconnected = true).getOrThrow()
+            assertEquals(2, client.signInRequests.size)
 
+            val afterAuto = repository.reconnectWithStatus(onlyIfDisconnected = true).getOrThrow()
+            assertEquals(autoProfile, afterAuto.serverProfileToRestore)
+            assertEquals(2, client.signInRequests.size)
+            assertNull(repository.reconnectWithStatus(onlyIfDisconnected = true).getOrThrow().serverProfileToRestore)
+
+            // With two concurrent profile-restoring callers, only the first receives the snapshot to restore.
+            client.events.emit(MessengerEvent.ConnectionLost("dropped again"))
+            withTimeout(1_000) {
+                repository.connectionIssue.first { it != null }
+            }
             val entered = CompletableDeferred<Unit>()
             val release = CompletableDeferred<Unit>()
             client.signInGate = {
@@ -856,9 +871,10 @@ class MessengerRepositoryTest {
             val second = async { repository.reconnectWithStatus(onlyIfDisconnected = true) }
             release.complete(Unit)
 
-            assertTrue(first.await().getOrThrow().reauthenticated)
-            assertFalse(second.await().getOrThrow().reauthenticated)
-            assertEquals(2, client.signInRequests.size)
+            val firstOutcome = first.await().getOrThrow()
+            assertEquals(firstOutcome.profile, firstOutcome.serverProfileToRestore)
+            assertNull(second.await().getOrThrow().serverProfileToRestore)
+            assertEquals(3, client.signInRequests.size)
         } finally {
             repository.logout()
         }

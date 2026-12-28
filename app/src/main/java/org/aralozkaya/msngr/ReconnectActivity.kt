@@ -62,10 +62,11 @@ class ReconnectActivity : MsngrActivity() {
                         } else {
                             val account = repository.signedInAccountIdentity
                             repository.reconnectWithStatus(account, onlyIfDisconnected = true).map { outcome ->
-                                if (outcome.reauthenticated && account != null) {
+                                val serverProfile = outcome.serverProfileToRestore
+                                if (serverProfile != null && account != null) {
                                     restoreSignedInProfile(
                                         repository = repository,
-                                        serverProfile = outcome.profile,
+                                        serverProfile = serverProfile,
                                         presence = repository.profile.value.presence,
                                         account = account,
                                     )

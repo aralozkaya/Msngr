@@ -30,6 +30,7 @@ internal suspend fun Context.restoreSignedInProfile(
     account: AccountIdentity,
 ) {
     if (repository.signedInAccountIdentity != account || SessionPrefs.activeAccount() != account) return
+    repository.markProfileRestored(account, serverProfile)
     val roamingEnabled = DisplayPictureSyncPrefs.usesSamePictureAndStatusEverywhere(this, account)
     val merged = SessionPrefs.mergeSignedInProfile(this, serverProfile, account)
     val livePresence = if (
