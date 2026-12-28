@@ -32,6 +32,7 @@ import org.aralozkaya.msngr.data.SignInRequest
 import org.aralozkaya.msngr.enums.Presence
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -815,6 +816,49 @@ class MessengerRepositoryTest {
             assertTrue(replacement.await().isSuccess)
             assertTrue(repository.hasSignedInSession)
             assertNull(repository.connectionIssue.value)
+        } finally {
+            repository.logout()
+        }
+    }
+
+    @Test
+    fun reconnectWithStatusReportsReauthenticatedOnlyWhenConnectionWasRepaired() = runBlocking {
+        val client = RecordingMsnpClient()
+        val repository = MessengerRepository(client)
+        val request = SignInRequest(
+            email = MockServerData.ACCOUNT_EMAIL,
+            password = MockServerData.ACCOUNT_PASSWORD,
+            serverConfig = ServerPresets.resolveForProvider(
+                ProviderOptions.ESCARGOT,
+                ServerOverrides(),
+            ),
+        )
+        try {
+            repository.signIn(request).getOrThrow()
+            val healthy = repository.reconnectWithStatus(onlyIfDisconnected = true).getOrThrow()
+            assertFalse(healthy.reauthenticated)
+            assertEquals(1, client.signInRequests.size)
+
+            repository.setAppInForeground(false)
+            client.events.emit(MessengerEvent.ConnectionLost("dropped"))
+            withTimeout(1_000) {
+                repository.connectionIssue.first { it != null }
+            }
+
+            val entered = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            client.signInGate = {
+                entered.complete(Unit)
+                release.await()
+            }
+            val first = async { repository.reconnectWithStatus(onlyIfDisconnected = true) }
+            withTimeout(1_000) { entered.await() }
+            val second = async { repository.reconnectWithStatus(onlyIfDisconnected = true) }
+            release.complete(Unit)
+
+            assertTrue(first.await().getOrThrow().reauthenticated)
+            assertFalse(second.await().getOrThrow().reauthenticated)
+            assertEquals(2, client.signInRequests.size)
         } finally {
             repository.logout()
         }

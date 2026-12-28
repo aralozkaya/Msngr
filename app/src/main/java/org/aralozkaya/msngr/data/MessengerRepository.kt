@@ -658,24 +658,37 @@ class MessengerRepository(
         authenticate(request, account, generation, isRememberedCurrent, activateRemembered)
     }
 
+    internal data class ReconnectOutcome(
+        val profile: UserProfileSnapshot,
+        val reauthenticated: Boolean,
+    )
+
     suspend fun reconnect(
         expected: AccountIdentity? = null,
         onlyIfDisconnected: Boolean = false,
-    ): Result<UserProfileSnapshot> = connectionMutex.withLock {
+    ): Result<UserProfileSnapshot> =
+        reconnectWithStatus(expected, onlyIfDisconnected).map(ReconnectOutcome::profile)
+
+    internal suspend fun reconnectWithStatus(
+        expected: AccountIdentity? = null,
+        onlyIfDisconnected: Boolean = false,
+    ): Result<ReconnectOutcome> = connectionMutex.withLock {
         val request = lastSignInRequest
             ?: return@withLock Result.failure(
                 SessionUnavailableException("The previous sign-in session is no longer available."),
             )
         val account = AccountIdentity.forServer(request.email, request.serverConfig, useMockServer)
         val generation = synchronized(sessionLock) {
-            if (request !== lastSignInRequest || retired || (expected != null && expected != account)) return@withLock expiredSession()
+            if (request !== lastSignInRequest || retired || (expected != null && expected != account)) {
+                return@withLock expiredSession().map { ReconnectOutcome(it, reauthenticated = false) }
+            }
             if (onlyIfDisconnected && mutableConnectionIssue.value == null) {
-                return@withLock Result.success(mutableProfile.value)
+                return@withLock Result.success(ReconnectOutcome(mutableProfile.value, reauthenticated = false))
             }
             sessionGeneration
         }
         val reconnectRequest = request.copy(initialPresence = mutableProfile.value.presence)
-        authenticate(reconnectRequest, account, generation)
+        authenticate(reconnectRequest, account, generation).map { ReconnectOutcome(it, reauthenticated = true) }
     }
 
     private fun expiredSession() = Result.failure<UserProfileSnapshot>(

@@ -2222,7 +2222,8 @@ class LiveMsnp18ClientContractTest {
             endpointName = { "Phone" },
             endpointId = { currentGuid },
             localEndpointStore = store,
-            staleEndpointRetirementTimeoutMillis = 100L,
+            staleEndpointRetirementTimeoutMillis = 5_000L,
+            staleEndpointRetirementDisappearanceTimeoutMillis = 100L,
             authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
             fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList(), ownerDisplayName = "You") },
             fetchStorageProfile = { _, _ -> StorageProfile() },
@@ -2251,10 +2252,11 @@ class LiveMsnp18ClientContractTest {
                 client.sessions.first { it.map(AccountSession::id).toSet() == setOf(currentGuid, oldLocalGhost, desktopGuid) }
             }
 
-            val manual = async { runCatching { client.logOutSession(oldLocalGhost) } }
-            delay(30)
-            // Acknowledge background UUN, then send only a provisional zero-byte UBX (no non-empty confirmation).
+            // Queue manual logout before delivering UUN OK so it deterministically waits on logoutMutex.
+            val manual = async(start = CoroutineStart.UNDISPATCHED) { runCatching { client.logOutSession(oldLocalGhost) } }
             notification.deliver(MsnpCommand("UUN", firstLogout.transactionId, listOf("OK")))
+            withTimeout(2_000) { client.awaitBackgroundRetirementAcknowledged(oldLocalGhost) }
+            // Send only a provisional zero-byte UBX (no non-empty confirmation).
             notification.deliver(MsnpCommand("UBX", parameters = listOf("1:$email"), payload = byteArrayOf()))
 
             withTimeout(2_000) {

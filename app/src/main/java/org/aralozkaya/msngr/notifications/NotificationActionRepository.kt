@@ -126,12 +126,14 @@ internal suspend fun Context.connectedRepositoryForNotificationAction(
     var reconnectFailure: Throwable? = null
     if (existing?.hasSignedInSession == true) {
         val owner = existing.signedInAccountIdentity?.takeIf { it.storageKey == accountKey } ?: return null
-        val reconnect = existing.reconnect(owner, onlyIfDisconnected = true)
+        val reconnect = existing.reconnectWithStatus(owner, onlyIfDisconnected = true)
         reconnectFailure = reconnect.exceptionOrNull()
         if (reconnectFailure is CancellationException) throw reconnectFailure
-        val refreshed = reconnect.getOrNull()
-        if (refreshed != null) {
-            appContext.restoreSignedInProfile(existing, refreshed, refreshed.presence, owner)
+        val outcome = reconnect.getOrNull()
+        if (outcome != null) {
+            if (outcome.reauthenticated) {
+                appContext.restoreSignedInProfile(existing, outcome.profile, outcome.profile.presence, owner)
+            }
             return existing
         }
     }
