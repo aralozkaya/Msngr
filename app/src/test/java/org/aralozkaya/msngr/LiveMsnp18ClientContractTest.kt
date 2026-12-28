@@ -14,6 +14,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
+import org.aralozkaya.msngr.data.AccountSession
 import org.aralozkaya.msngr.data.AddressBookSnapshot
 import org.aralozkaya.msngr.data.CachedContactDisplayPicture
 import org.aralozkaya.msngr.data.ClearedUserTile
@@ -2112,6 +2113,164 @@ class LiveMsnp18ClientContractTest {
         } finally { client.close() }
     }
 
+    @Test fun rejectedLogoutStillFailsAfterProvisionalEmptyOwnUbx() = runBlocking {
+        val notification = ContractNotificationTransport(email)
+        val client = sessionClient(notification)
+        val desktop = "12345678-90ab-cdef-0123-456789abcdef"
+        try {
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            val own = client.sessions.value.single().id
+            notification.deliver(
+                MsnpCommand(
+                    "UBX",
+                    parameters = listOf("1:$email"),
+                    payload = (
+                        "<Data>" +
+                            "<EndpointData id=\"{$own}\"/>" +
+                            "<PrivateEndpointData id=\"{$desktop}\"><EpName>Desktop</EpName><State>NLN</State></PrivateEndpointData>" +
+                            "</Data>"
+                        ).toByteArray(),
+                ),
+            )
+            withTimeout(1_000) { client.sessions.first { it.size == 2 } }
+            val action = async { runCatching { client.logOutSession(desktop) } }
+            withTimeout(1_000) { while (notification.sent.none { it.verb == "UUN" }) yield() }
+            val sent = notification.sent.last { it.verb == "UUN" }
+            // A provisional zero-byte UBX must not mask a subsequent rejection of the pending UUN.
+            notification.deliver(MsnpCommand("UBX", parameters = listOf("1:$email"), payload = byteArrayOf()))
+            withTimeout(1_000) { client.sessions.first { it.size == 1 } }
+            notification.deliver(MsnpCommand("217", sent.transactionId))
+            val failure = withTimeout(1_000) { action.await() }.exceptionOrNull()
+            assertTrue(requireNotNull(failure).message.orEmpty().contains("MSNP 217"))
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test fun manualLogoutStillSendsRequestWhenProvisionalEmptyUbxArrivesDuringFailedBackgroundRetirement(): Unit = runBlocking {
+        val store = org.aralozkaya.msngr.data.InMemoryLocalEndpointStore()
+        val accountId = AccountIdentity.forServer(email, serverConfig, useMockServer = false).storageId
+        val oldLocalGhost = "14141414-1111-4111-8111-111111111111"
+        val currentGuid = "25252525-2222-4222-8222-222222222222"
+        val desktopGuid = "36363636-3333-4333-8333-333333333333"
+        store.record(accountId, oldLocalGhost)
+
+        val notification = ContractNotificationTransport(email)
+        val client = LiveMsnp18Client(
+            transport = notification,
+            endpointName = { "Phone" },
+            endpointId = { currentGuid },
+            localEndpointStore = store,
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList(), ownerDisplayName = "You") },
+            fetchStorageProfile = { _, _ -> StorageProfile() },
+            useRoamingProfile = { false },
+        )
+        try {
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            notification.deliver(
+                MsnpCommand(
+                    "UBX",
+                    parameters = listOf("1:$email"),
+                    payload = (
+                        "<Data>" +
+                            "<PrivateEndpointData id=\"{$currentGuid}\"><EpName>Phone</EpName><State>NLN</State></PrivateEndpointData>" +
+                            "<PrivateEndpointData id=\"{$oldLocalGhost}\"><EpName>OldPhone</EpName><State>NLN</State></PrivateEndpointData>" +
+                            "<PrivateEndpointData id=\"{$desktopGuid}\"><EpName>Desktop</EpName><State>NLN</State></PrivateEndpointData>" +
+                            "</Data>"
+                        ).toByteArray(),
+                ),
+            )
+            withTimeout(1_000) {
+                while (notification.sent.none { it.verb == "UUN" && it.parameters.first() == "$email;{$oldLocalGhost}" }) yield()
+            }
+            val firstLogout = notification.sent.single { it.verb == "UUN" && it.parameters.first() == "$email;{$oldLocalGhost}" }
+            withTimeout(1_000) {
+                client.sessions.first { it.map(AccountSession::id).toSet() == setOf(currentGuid, oldLocalGhost, desktopGuid) }
+            }
+
+            val manual = async { runCatching { client.logOutSession(oldLocalGhost) } }
+            delay(30)
+            // Provisional empty UBX hides the predecessor while background UUN is still pending.
+            notification.deliver(MsnpCommand("UBX", parameters = listOf("1:$email"), payload = byteArrayOf()))
+            withTimeout(1_000) { client.sessions.first { it.size == 1 } }
+            notification.deliver(MsnpCommand("217", firstLogout.transactionId))
+
+            withTimeout(1_000) {
+                while (notification.sent.count { it.verb == "UUN" && it.parameters.first() == "$email;{$oldLocalGhost}" } < 2) yield()
+            }
+            val secondLogout = notification.sent.last { it.verb == "UUN" && it.parameters.first() == "$email;{$oldLocalGhost}" }
+            notification.deliver(MsnpCommand("217", secondLogout.transactionId))
+            val failure = withTimeout(1_000) { manual.await() }.exceptionOrNull()
+            assertTrue(requireNotNull(failure).message.orEmpty().contains("MSNP 217"))
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test fun manualLogoutStillSendsRequestWhenProvisionalEmptyUbxArrivesAfterBackgroundAck(): Unit = runBlocking {
+        val store = org.aralozkaya.msngr.data.InMemoryLocalEndpointStore()
+        val accountId = AccountIdentity.forServer(email, serverConfig, useMockServer = false).storageId
+        val oldLocalGhost = "47474747-1111-4111-8111-111111111111"
+        val currentGuid = "58585858-2222-4222-8222-222222222222"
+        val desktopGuid = "69696969-3333-4333-8333-333333333333"
+        store.record(accountId, oldLocalGhost)
+
+        val notification = ContractNotificationTransport(email)
+        val client = LiveMsnp18Client(
+            transport = notification,
+            endpointName = { "Phone" },
+            endpointId = { currentGuid },
+            localEndpointStore = store,
+            staleEndpointRetirementTimeoutMillis = 5_000L,
+            staleEndpointRetirementDisappearanceTimeoutMillis = 100L,
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList(), ownerDisplayName = "You") },
+            fetchStorageProfile = { _, _ -> StorageProfile() },
+            useRoamingProfile = { false },
+        )
+        try {
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            notification.deliver(
+                MsnpCommand(
+                    "UBX",
+                    parameters = listOf("1:$email"),
+                    payload = (
+                        "<Data>" +
+                            "<PrivateEndpointData id=\"{$currentGuid}\"><EpName>Phone</EpName><State>NLN</State></PrivateEndpointData>" +
+                            "<PrivateEndpointData id=\"{$oldLocalGhost}\"><EpName>OldPhone</EpName><State>NLN</State></PrivateEndpointData>" +
+                            "<PrivateEndpointData id=\"{$desktopGuid}\"><EpName>Desktop</EpName><State>NLN</State></PrivateEndpointData>" +
+                            "</Data>"
+                        ).toByteArray(),
+                ),
+            )
+            withTimeout(1_000) {
+                while (notification.sent.none { it.verb == "UUN" && it.parameters.first() == "$email;{$oldLocalGhost}" }) yield()
+            }
+            val firstLogout = notification.sent.single { it.verb == "UUN" && it.parameters.first() == "$email;{$oldLocalGhost}" }
+            withTimeout(1_000) {
+                client.sessions.first { it.map(AccountSession::id).toSet() == setOf(currentGuid, oldLocalGhost, desktopGuid) }
+            }
+
+            // Queue manual logout before delivering UUN OK so it deterministically waits on logoutMutex.
+            val manual = async(start = CoroutineStart.UNDISPATCHED) { runCatching { client.logOutSession(oldLocalGhost) } }
+            notification.deliver(MsnpCommand("UUN", firstLogout.transactionId, listOf("OK")))
+            withTimeout(2_000) { client.awaitBackgroundRetirementAcknowledged(oldLocalGhost) }
+            // Send only a provisional zero-byte UBX (no non-empty confirmation).
+            notification.deliver(MsnpCommand("UBX", parameters = listOf("1:$email"), payload = byteArrayOf()))
+
+            withTimeout(2_000) {
+                while (notification.sent.count { it.verb == "UUN" && it.parameters.first() == "$email;{$oldLocalGhost}" } < 2) yield()
+            }
+            val secondLogout = notification.sent.last { it.verb == "UUN" && it.parameters.first() == "$email;{$oldLocalGhost}" }
+            notification.deliver(MsnpCommand("217", secondLogout.transactionId))
+            val failure = withTimeout(1_000) { manual.await() }.exceptionOrNull()
+            assertTrue(requireNotNull(failure).message.orEmpty().contains("MSNP 217"))
+        } finally {
+            client.close()
+        }
+    }
+
     @Test fun remoteLogoutClosesConnectionWithoutReportingConnectionLoss() = runBlocking {
         val notification = ContractNotificationTransport(email)
         val client = sessionClient(notification)
@@ -2138,6 +2297,564 @@ class LiveMsnp18ClientContractTest {
                     else received is MessengerEvent.ConnectionLost)
             } finally { client.close() }
         }
+    }
+
+    @Test fun reconnectUsesFreshEndpointGuidAndPublishesMatchingMachineGuid() = runBlocking {
+        val notification = ContractNotificationTransport(email)
+        val client = LiveMsnp18Client(
+            transport = notification,
+            endpointName = { "Phone" },
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList(), ownerDisplayName = "You") },
+            fetchStorageProfile = { _, _ -> StorageProfile() },
+            useRoamingProfile = { false },
+        )
+        try {
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            val firstUsrGuid = notification.sent.last { it.verb == "USR" && it.parameters.getOrNull(1) == "S" }
+                .parameters[4]
+            val firstMachineGuid = notification.sent
+                .mapNotNull { it.payload?.toString(Charsets.UTF_8) }
+                .last { "<MachineGuid>" in it }
+            assertTrue(firstMachineGuid.contains("<MachineGuid>$firstUsrGuid</MachineGuid>"))
+
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            val secondUsrGuid = notification.sent.last { it.verb == "USR" && it.parameters.getOrNull(1) == "S" }
+                .parameters[4]
+            val secondMachineGuid = notification.sent
+                .mapNotNull { it.payload?.toString(Charsets.UTF_8) }
+                .last { "<MachineGuid>" in it }
+            assertTrue(firstUsrGuid != secondUsrGuid)
+            assertTrue(secondMachineGuid.contains("<MachineGuid>$secondUsrGuid</MachineGuid>"))
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test fun cleanCloseSendsOutButRemoteSignOutAndConnectionLossDoNot() = runBlocking {
+        val cleanTransport = ContractNotificationTransport(email)
+        val cleanClient = sessionClient(cleanTransport)
+        cleanClient.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+        cleanClient.close()
+        assertEquals(listOf("OUT"), cleanTransport.gracefulCloseCommands.map(MsnpCommand::verb))
+
+        val remoteTransport = ContractNotificationTransport(email)
+        val remoteClient = sessionClient(remoteTransport)
+        remoteClient.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+        val remoteEvent = async(start = CoroutineStart.UNDISPATCHED) { remoteClient.events.first() }
+        remoteTransport.deliver(MsnpCommand("OUT", parameters = listOf("OTH")))
+        assertTrue(withTimeout(1_000) { remoteEvent.await() } is MessengerEvent.SignedOut)
+        assertTrue(remoteTransport.gracefulCloseCommands.isEmpty())
+
+        val lostTransport = ContractNotificationTransport(email)
+        val lostClient = sessionClient(lostTransport)
+        lostClient.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+        val lostEvent = async(start = CoroutineStart.UNDISPATCHED) { lostClient.events.first() }
+        lostTransport.disconnect(IOException("network dropped"))
+        assertTrue(withTimeout(1_000) { lostEvent.await() } is MessengerEvent.ConnectionLost)
+        lostClient.close()
+        assertTrue(lostTransport.gracefulCloseCommands.isEmpty())
+    }
+
+    @Test fun supersededLocalEndpointFromPreviousSessionStaysListedUntilConfirmedAndCoordinatesLogout() = runBlocking {
+        val store = org.aralozkaya.msngr.data.InMemoryLocalEndpointStore()
+        val accountId = AccountIdentity.forServer(email, serverConfig, useMockServer = false).storageId
+        val oldLocalGhost = "aaaaaaaa-1111-4111-8111-111111111111"
+        val currentGuid = "bbbbbbbb-2222-4222-8222-222222222222"
+        val desktopGuid = "cccccccc-3333-4333-8333-333333333333"
+        store.record(accountId, oldLocalGhost)
+
+        val notification = ContractNotificationTransport(email)
+        val client = LiveMsnp18Client(
+            transport = notification,
+            endpointName = { "Phone" },
+            endpointId = { currentGuid },
+            localEndpointStore = store,
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList(), ownerDisplayName = "You") },
+            fetchStorageProfile = { _, _ -> StorageProfile() },
+            useRoamingProfile = { false },
+        )
+        try {
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            fun publish(ids: List<String>) = notification.deliver(
+                MsnpCommand(
+                    "UBX",
+                    parameters = listOf("1:$email"),
+                    payload = ("<Data>" + ids.joinToString("") {
+                        "<PrivateEndpointData id=\"{$it}\"><EpName>$it</EpName><State>NLN</State></PrivateEndpointData>"
+                    } + "</Data>").toByteArray(),
+                ),
+            )
+            publish(listOf(currentGuid, oldLocalGhost, desktopGuid))
+
+            withTimeout(1_000) {
+                while (notification.sent.none { it.verb == "UUN" && it.parameters.first() == "$email;{$oldLocalGhost}" }) yield()
+            }
+            val ghostLogout = notification.sent.single { it.verb == "UUN" && it.parameters.first() == "$email;{$oldLocalGhost}" }
+            assertEquals(listOf("$email;{$oldLocalGhost}", "4", "14"), ghostLogout.parameters)
+            assertEquals("goawyplzthxbye", ghostLogout.payload?.toString(Charsets.UTF_8))
+            // Keep still-listed predecessors visible and manually actionable while background retirement is in flight.
+            withTimeout(1_000) {
+                client.sessions.first { it.map(AccountSession::id).toSet() == setOf(currentGuid, oldLocalGhost, desktopGuid) }
+            }
+            // A 217 rejection leaves the unretired predecessor listed.
+            notification.deliver(MsnpCommand("217", ghostLogout.transactionId))
+            delay(30)
+            assertEquals(setOf(currentGuid, oldLocalGhost, desktopGuid), client.sessions.value.map(AccountSession::id).toSet())
+
+            // logOutOtherSessions checks the full server-reported list, including the predecessor.
+            val logoutAll = async { runCatching { client.logOutOtherSessions() } }
+            withTimeout(1_000) {
+                while (notification.sent.count { it.verb == "UUN" && it.parameters.first() == "$email;{$oldLocalGhost}" } < 2) yield()
+            }
+            val secondGhostLogout = notification.sent.last { it.verb == "UUN" && it.parameters.first() == "$email;{$oldLocalGhost}" }
+            notification.deliver(MsnpCommand("217", secondGhostLogout.transactionId))
+            val failed = withTimeout(1_000) { logoutAll.await() }.exceptionOrNull()
+            assertTrue(requireNotNull(failed).message.orEmpty().contains("MSNP 217"))
+
+            // Once both remote endpoints confirm logout and disappear from UBX, logOutOtherSessions succeeds and prunes history.
+            val retryAll = async { client.logOutOtherSessions() }
+            withTimeout(1_000) {
+                while (notification.sent.count { it.verb == "UUN" && it.parameters.first() == "$email;{$oldLocalGhost}" } < 3) yield()
+            }
+            val thirdGhostLogout = notification.sent.last { it.verb == "UUN" && it.parameters.first() == "$email;{$oldLocalGhost}" }
+            notification.deliver(MsnpCommand("UUN", thirdGhostLogout.transactionId, listOf("OK")))
+            publish(listOf(currentGuid, desktopGuid))
+            withTimeout(1_000) {
+                while (notification.sent.none { it.verb == "UUN" && it.parameters.first() == "$email;{$desktopGuid}" }) yield()
+            }
+            val desktopLogout = notification.sent.single { it.verb == "UUN" && it.parameters.first() == "$email;{$desktopGuid}" }
+            notification.deliver(MsnpCommand("UUN", desktopLogout.transactionId, listOf("OK")))
+            publish(listOf(currentGuid))
+            withTimeout(1_000) { retryAll.await() }
+            assertEquals(setOf(currentGuid), store.load(accountId))
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test fun staleEndpointRetirementTimeoutDoesNotTriggerConnectionLoss() = runBlocking {
+        val store = org.aralozkaya.msngr.data.InMemoryLocalEndpointStore()
+        val accountId = AccountIdentity.forServer(email, serverConfig, useMockServer = false).storageId
+        val oldLocalGhost = "11111111-4444-4444-8444-111111111111"
+        val currentGuid = "22222222-5555-4555-8555-555555555555"
+        val desktopGuid = "33333333-6666-4666-8666-666666666666"
+        store.record(accountId, oldLocalGhost)
+
+        val notification = ContractNotificationTransport(email)
+        val client = LiveMsnp18Client(
+            transport = notification,
+            endpointName = { "Phone" },
+            endpointId = { currentGuid },
+            localEndpointStore = store,
+            staleEndpointRetirementTimeoutMillis = 100L,
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList(), ownerDisplayName = "You") },
+            fetchStorageProfile = { _, _ -> StorageProfile() },
+            useRoamingProfile = { false },
+        )
+        val events = mutableListOf<MessengerEvent>()
+        val collector = launch(start = CoroutineStart.UNDISPATCHED) { client.events.collect { events += it } }
+        try {
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            notification.deliver(
+                MsnpCommand(
+                    "UBX",
+                    parameters = listOf("1:$email"),
+                    payload = (
+                        "<Data>" +
+                            "<PrivateEndpointData id=\"{$currentGuid}\"><EpName>Phone</EpName><State>NLN</State></PrivateEndpointData>" +
+                            "<PrivateEndpointData id=\"{$oldLocalGhost}\"><EpName>OldPhone</EpName><State>NLN</State></PrivateEndpointData>" +
+                            "<PrivateEndpointData id=\"{$desktopGuid}\"><EpName>Desktop</EpName><State>NLN</State></PrivateEndpointData>" +
+                            "</Data>"
+                        ).toByteArray(),
+                ),
+            )
+            withTimeout(1_000) {
+                while (notification.sent.none { it.verb == "UUN" && it.parameters.first() == "$email;{$oldLocalGhost}" }) yield()
+            }
+            withTimeout(1_000) {
+                client.sessions.first { it.map(AccountSession::id).toSet() == setOf(currentGuid, oldLocalGhost, desktopGuid) }
+            }
+            // Never reply to the retirement UUN; wait deterministically for retirement completion.
+            withTimeout(2_000) { client.awaitBackgroundEndpointRetirements() }
+            assertEquals(setOf(currentGuid, oldLocalGhost, desktopGuid), client.sessions.value.map(AccountSession::id).toSet())
+            assertTrue(events.none { it is MessengerEvent.ConnectionLost })
+        } finally {
+            collector.cancel()
+            client.close()
+        }
+    }
+
+    @Test fun supersededReceiverCannotEraseNewSessionsStoredEndpoint() = runBlocking {
+        val store = org.aralozkaya.msngr.data.InMemoryLocalEndpointStore()
+        val accountId = AccountIdentity.forServer(email, serverConfig, useMockServer = false).storageId
+        val firstGuid = "44444444-1111-4111-8111-111111111111"
+        val secondGuid = "55555555-2222-4222-8222-222222222222"
+        val desktopGuid = "66666666-3333-4333-8333-333333333333"
+        var nextGuid = firstGuid
+
+        val notification = ContractNotificationTransport(email)
+        val client = LiveMsnp18Client(
+            transport = notification,
+            endpointName = { "Phone" },
+            endpointId = { nextGuid },
+            localEndpointStore = store,
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList(), ownerDisplayName = "You") },
+            fetchStorageProfile = { _, _ -> StorageProfile() },
+            useRoamingProfile = { false },
+        )
+        try {
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            // Queue a stale UBX for the first session just as replacement sign-in begins.
+            notification.deliver(
+                MsnpCommand(
+                    "UBX",
+                    parameters = listOf("1:$email"),
+                    payload = (
+                        "<Data>" +
+                            "<PrivateEndpointData id=\"{$firstGuid}\"><EpName>OldPhone</EpName><State>NLN</State></PrivateEndpointData>" +
+                            "<PrivateEndpointData id=\"{$desktopGuid}\"><EpName>Desktop</EpName><State>NLN</State></PrivateEndpointData>" +
+                            "</Data>"
+                        ).toByteArray(),
+                ),
+            )
+            nextGuid = secondGuid
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            assertEquals(setOf(firstGuid, secondGuid), store.load(accountId))
+            // Deliver a valid publication for secondGuid (without firstGuid) and confirm only firstGuid is pruned.
+            notification.deliver(
+                MsnpCommand(
+                    "UBX",
+                    parameters = listOf("1:$email"),
+                    payload = (
+                        "<Data>" +
+                            "<PrivateEndpointData id=\"{$secondGuid}\"><EpName>Phone</EpName><State>NLN</State></PrivateEndpointData>" +
+                            "<PrivateEndpointData id=\"{$desktopGuid}\"><EpName>Desktop</EpName><State>NLN</State></PrivateEndpointData>" +
+                            "</Data>"
+                        ).toByteArray(),
+                ),
+            )
+            withTimeout(1_000) {
+                client.sessions.first { it.map(AccountSession::id).toSet() == setOf(secondGuid, desktopGuid) }
+            }
+            assertEquals(setOf(secondGuid), store.load(accountId))
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test fun emptyOwnUbxDoesNotPrematurelyPruneSupersededLocalEndpoint(): Unit = runBlocking {
+        val store = org.aralozkaya.msngr.data.InMemoryLocalEndpointStore()
+        val accountId = AccountIdentity.forServer(email, serverConfig, useMockServer = false).storageId
+        val oldLocalGhost = "dddddddd-4444-4444-8444-444444444444"
+        val currentGuid = "eeeeeeee-5555-4555-8555-555555555555"
+        val desktopGuid = "ffffffff-6666-4666-8666-666666666666"
+        store.record(accountId, oldLocalGhost)
+
+        val notification = ContractNotificationTransport(email)
+        val client = LiveMsnp18Client(
+            transport = notification,
+            endpointName = { "Phone" },
+            endpointId = { currentGuid },
+            localEndpointStore = store,
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList(), ownerDisplayName = "You") },
+            fetchStorageProfile = { _, _ -> StorageProfile() },
+            useRoamingProfile = { false },
+        )
+        try {
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            // An empty UBX payload arrives before the full <Data> session list.
+            notification.deliver(
+                MsnpCommand("UBX", parameters = listOf("1:$email"), payload = byteArrayOf()),
+            )
+            delay(30)
+            assertEquals(setOf(oldLocalGhost, currentGuid), store.load(accountId))
+
+            fun publish(ids: List<String>) = notification.deliver(
+                MsnpCommand(
+                    "UBX",
+                    parameters = listOf("1:$email"),
+                    payload = ("<Data>" + ids.joinToString("") {
+                        "<PrivateEndpointData id=\"{$it}\"><EpName>$it</EpName><State>NLN</State></PrivateEndpointData>"
+                    } + "</Data>").toByteArray(),
+                ),
+            )
+            publish(listOf(currentGuid, oldLocalGhost, desktopGuid))
+            withTimeout(1_000) {
+                while (notification.sent.none { it.verb == "UUN" && it.parameters.first() == "$email;{$oldLocalGhost}" }) yield()
+            }
+            withTimeout(1_000) {
+                client.sessions.first { it.map(AccountSession::id).toSet() == setOf(currentGuid, oldLocalGhost, desktopGuid) }
+            }
+            val ghostLogout = notification.sent.single { it.verb == "UUN" && it.parameters.first() == "$email;{$oldLocalGhost}" }
+            notification.deliver(MsnpCommand("UUN", ghostLogout.transactionId, listOf("OK")))
+            publish(listOf(currentGuid, desktopGuid))
+            withTimeout(1_000) {
+                client.sessions.first { it.map(AccountSession::id).toSet() == setOf(currentGuid, desktopGuid) }
+            }
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test fun optInSignOutSharesInFlightBackgroundRetirementWithoutDuplicateUun(): Unit = runBlocking {
+        val store = org.aralozkaya.msngr.data.InMemoryLocalEndpointStore()
+        val accountId = AccountIdentity.forServer(email, serverConfig, useMockServer = false).storageId
+        val oldLocalGhost = "77777777-1111-4111-8111-111111111111"
+        val currentGuid = "88888888-2222-4222-8222-222222222222"
+        val desktopGuid = "99999999-3333-4333-8333-333333333333"
+        store.record(accountId, oldLocalGhost)
+
+        val notification = ContractNotificationTransport(email)
+        val client = LiveMsnp18Client(
+            transport = notification,
+            endpointName = { "Phone" },
+            endpointId = { currentGuid },
+            localEndpointStore = store,
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList(), ownerDisplayName = "You") },
+            fetchStorageProfile = { _, _ -> StorageProfile() },
+            useRoamingProfile = { false },
+        )
+        val repository = MessengerRepository(client, signOutOtherSessionsOnSignIn = { true })
+        try {
+            val login = async { repository.signIn(SignInRequest(email, password, serverConfig)) }
+            withTimeout(1_000) { client.sessions.first { it.any(AccountSession::isCurrent) } }
+            withTimeout(1_000) { while (notification.sent.none { it.verb == "CHG" }) yield() }
+            fun publish(ids: List<String>) = notification.deliver(
+                MsnpCommand(
+                    "UBX",
+                    parameters = listOf("1:$email"),
+                    payload = ("<Data>" + ids.joinToString("") {
+                        "<PrivateEndpointData id=\"{$it}\"><EpName>$it</EpName><State>NLN</State></PrivateEndpointData>"
+                    } + "</Data>").toByteArray(),
+                ),
+            )
+            publish(listOf(currentGuid, oldLocalGhost, desktopGuid))
+
+            withTimeout(1_000) {
+                while (notification.sent.none { it.verb == "UUN" && it.parameters.first() == "$email;{$oldLocalGhost}" }) yield()
+            }
+            delay(50)
+            assertEquals(
+                1,
+                notification.sent.count { it.verb == "UUN" && it.parameters.first() == "$email;{$oldLocalGhost}" },
+            )
+            val ghostLogout = notification.sent.single { it.verb == "UUN" && it.parameters.first() == "$email;{$oldLocalGhost}" }
+            notification.deliver(MsnpCommand("UUN", ghostLogout.transactionId, listOf("OK")))
+            publish(listOf(currentGuid, desktopGuid))
+
+            withTimeout(1_000) {
+                while (notification.sent.none { it.verb == "UUN" && it.parameters.first() == "$email;{$desktopGuid}" }) yield()
+            }
+            val desktopLogout = notification.sent.single { it.verb == "UUN" && it.parameters.first() == "$email;{$desktopGuid}" }
+            notification.deliver(MsnpCommand("UUN", desktopLogout.transactionId, listOf("OK")))
+            publish(listOf(currentGuid))
+
+            withTimeout(1_000) { login.await().getOrThrow() }
+            assertTrue(repository.hasSignedInSession)
+            assertEquals(
+                1,
+                notification.sent.count { it.verb == "UUN" && it.parameters.first() == "$email;{$oldLocalGhost}" },
+            )
+            assertEquals(setOf(currentGuid), store.load(accountId))
+        } finally {
+            repository.logout()
+        }
+    }
+
+    @Test fun automaticLogoutCompletesWhenProviderSendsOnlyEmptyOwnUbx(): Unit = runBlocking {
+        val store = org.aralozkaya.msngr.data.InMemoryLocalEndpointStore()
+        val accountId = AccountIdentity.forServer(email, serverConfig, useMockServer = false).storageId
+        val oldLocalGhost = "12121212-1111-4111-8111-111111111111"
+        val currentGuid = "34343434-2222-4222-8222-222222222222"
+        store.record(accountId, oldLocalGhost)
+
+        val notification = ContractNotificationTransport(email)
+        val client = LiveMsnp18Client(
+            transport = notification,
+            endpointName = { "Phone" },
+            endpointId = { currentGuid },
+            localEndpointStore = store,
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList(), ownerDisplayName = "You") },
+            fetchStorageProfile = { _, _ -> StorageProfile() },
+            useRoamingProfile = { false },
+        )
+        val repository = MessengerRepository(client, signOutOtherSessionsOnSignIn = { true })
+        try {
+            val login = async { repository.signIn(SignInRequest(email, password, serverConfig)) }
+            withTimeout(1_000) { client.sessions.first { it.any(AccountSession::isCurrent) } }
+            withTimeout(1_000) { while (notification.sent.none { it.verb == "CHG" }) yield() }
+            notification.deliver(
+                MsnpCommand("UBX", parameters = listOf("1:$email"), payload = byteArrayOf()),
+            )
+            withTimeout(1_000) { login.await().getOrThrow() }
+            assertTrue(repository.hasSignedInSession)
+            assertTrue(client.sessions.value.single().isCurrent)
+            assertTrue(notification.sent.none { it.verb == "UUN" })
+            assertEquals(setOf(oldLocalGhost, currentGuid), store.load(accountId))
+        } finally {
+            repository.logout()
+        }
+    }
+
+    @Test fun acknowledgedBackgroundRetirementWithoutDisappearanceAllowsFreshManualLogout(): Unit = runBlocking {
+        val store = org.aralozkaya.msngr.data.InMemoryLocalEndpointStore()
+        val accountId = AccountIdentity.forServer(email, serverConfig, useMockServer = false).storageId
+        val oldLocalGhost = "abababab-1111-4111-8111-111111111111"
+        val currentGuid = "cdcdcdcd-2222-4222-8222-222222222222"
+        val desktopGuid = "efefefef-3333-4333-8333-333333333333"
+        store.record(accountId, oldLocalGhost)
+
+        val notification = ContractNotificationTransport(email)
+        val client = LiveMsnp18Client(
+            transport = notification,
+            endpointName = { "Phone" },
+            endpointId = { currentGuid },
+            localEndpointStore = store,
+            staleEndpointRetirementTimeoutMillis = 100L,
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList(), ownerDisplayName = "You") },
+            fetchStorageProfile = { _, _ -> StorageProfile() },
+            useRoamingProfile = { false },
+        )
+        try {
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            fun publish(ids: List<String>) = notification.deliver(
+                MsnpCommand(
+                    "UBX",
+                    parameters = listOf("1:$email"),
+                    payload = ("<Data>" + ids.joinToString("") {
+                        "<PrivateEndpointData id=\"{$it}\"><EpName>$it</EpName><State>NLN</State></PrivateEndpointData>"
+                    } + "</Data>").toByteArray(),
+                ),
+            )
+            publish(listOf(currentGuid, oldLocalGhost, desktopGuid))
+
+            withTimeout(1_000) {
+                while (notification.sent.none { it.verb == "UUN" && it.parameters.first() == "$email;{$oldLocalGhost}" }) yield()
+            }
+            val firstLogout = notification.sent.single { it.verb == "UUN" && it.parameters.first() == "$email;{$oldLocalGhost}" }
+            // Acknowledge UUN OK without removing the predecessor from UBX; let background retirement time out.
+            notification.deliver(MsnpCommand("UUN", firstLogout.transactionId, listOf("OK")))
+            withTimeout(2_000) { client.awaitBackgroundEndpointRetirements() }
+            assertEquals(setOf(currentGuid, oldLocalGhost, desktopGuid), client.sessions.value.map(AccountSession::id).toSet())
+
+            val manual = async { client.logOutSession(oldLocalGhost) }
+            withTimeout(1_000) {
+                while (notification.sent.count { it.verb == "UUN" && it.parameters.first() == "$email;{$oldLocalGhost}" } < 2) yield()
+            }
+            val secondLogout = notification.sent.last { it.verb == "UUN" && it.parameters.first() == "$email;{$oldLocalGhost}" }
+            notification.deliver(MsnpCommand("UUN", secondLogout.transactionId, listOf("OK")))
+            publish(listOf(currentGuid, desktopGuid))
+            withTimeout(1_000) { manual.await() }
+            assertEquals(setOf(currentGuid, desktopGuid), client.sessions.value.map(AccountSession::id).toSet())
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test fun backgroundRetirementCannotWriteToReplacementConnectionAfterSignIn(): Unit = runBlocking {
+        val store = org.aralozkaya.msngr.data.InMemoryLocalEndpointStore()
+        val accountId = AccountIdentity.forServer(email, serverConfig, useMockServer = false).storageId
+        val oldLocalGhost = "13131313-1111-4111-8111-111111111111"
+        val currentGuid = "24242424-2222-4222-8222-222222222222"
+        val otherEmail = "other@example.com"
+        val otherServerConfig = serverConfig.copy(mainServer = "replacement.example.com")
+        store.record(accountId, oldLocalGhost)
+
+        val base = ContractNotificationTransport(email)
+        val uunInSend = CompletableDeferred<Unit>()
+        val releaseUunSend = CompletableDeferred<Unit>()
+        val connectionIndex = java.util.concurrent.atomic.AtomicInteger(0)
+        val sendsByConnection = java.util.concurrent.CopyOnWriteArrayList<Pair<Int, MsnpCommand>>()
+        var pausedFirstUun = false
+        val notification = object : MsnpTransport by base {
+            override suspend fun connect(host: String, port: Int, timeoutMillis: Int) {
+                base.connect(host, port, timeoutMillis)
+                connectionIndex.incrementAndGet()
+            }
+
+            override suspend fun send(command: MsnpCommand) {
+                val idx = connectionIndex.get()
+                if (!pausedFirstUun && command.verb == "UUN" && command.parameters.firstOrNull() == "$email;{$oldLocalGhost}") {
+                    pausedFirstUun = true
+                    sendsByConnection += idx to command
+                    base.send(command)
+                    uunInSend.complete(Unit)
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { releaseUunSend.await() }
+                    return
+                }
+                sendsByConnection += idx to command
+                base.send(command)
+            }
+        }
+        val client = LiveMsnp18Client(
+            transport = notification,
+            endpointName = { "Phone" },
+            endpointId = { currentGuid },
+            localEndpointStore = store,
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> AddressBookSnapshot(emptyList(), ownerDisplayName = "You") },
+            fetchStorageProfile = { _, _ -> StorageProfile() },
+            useRoamingProfile = { false },
+        )
+        try {
+            client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
+            base.deliver(
+                MsnpCommand(
+                    "UBX",
+                    parameters = listOf("1:$email"),
+                    payload = (
+                        "<Data>" +
+                            "<PrivateEndpointData id=\"{$currentGuid}\"><EpName>Phone</EpName><State>NLN</State></PrivateEndpointData>" +
+                            "<PrivateEndpointData id=\"{$oldLocalGhost}\"><EpName>OldPhone</EpName><State>NLN</State></PrivateEndpointData>" +
+                            "</Data>"
+                        ).toByteArray(),
+                ),
+            )
+            withTimeout(1_000) { uunInSend.await() }
+
+            val replacementSignIn = async { client.signIn(SignInRequest(otherEmail, password, otherServerConfig)) }
+            delay(50)
+            // connect() must wait on sendMutex until the in-flight UUN write completes.
+            assertEquals(1, connectionIndex.get())
+
+            releaseUunSend.complete(Unit)
+            withTimeout(2_000) { replacementSignIn.await().getOrThrow() }
+            assertTrue(connectionIndex.get() >= 2)
+            val replacementSends = sendsByConnection.filter { (idx, _) -> idx >= 2 }.map { it.second }
+            assertTrue(
+                "Expected no stale UUN on replacement connection, got $replacementSends",
+                replacementSends.none { cmd ->
+                    cmd.verb == "UUN" ||
+                        cmd.parameters.any { it.contains(oldLocalGhost, ignoreCase = true) || it.contains(email, ignoreCase = true) }
+                },
+            )
+        } finally {
+            releaseUunSend.complete(Unit)
+            client.close()
+        }
+    }
+
+    @Test fun signInFailureAfterUsrOkSendsGracefulOut() = runBlocking {
+        val notification = ContractNotificationTransport(email)
+        val client = LiveMsnp18Client(
+            transport = notification,
+            endpointName = { "Phone" },
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchAddressBook = { _, _, _ -> throw IOException("address book unavailable") },
+            fetchStorageProfile = { _, _ -> StorageProfile() },
+            useRoamingProfile = { false },
+        )
+        val result = client.signIn(SignInRequest(email, password, serverConfig))
+        assertTrue(result.isFailure)
+        assertEquals(listOf("OUT"), notification.gracefulCloseCommands.map(MsnpCommand::verb))
     }
 
     @Test fun desktopPresenceChangesUpdateOwnPresenceWithoutRePublishingChg() = runBlocking {
@@ -4592,6 +5309,7 @@ private class ContractNotificationTransport(
     private val signedInEmail: String,
 ) : MsnpTransport {
     val sent = CopyOnWriteArrayList<MsnpCommand>()
+    val gracefulCloseCommands = CopyOnWriteArrayList<MsnpCommand>()
     private var incoming = Channel<MsnpCommand>(Channel.UNLIMITED)
     var readTimeoutMillis: Int? = null
         private set
@@ -4676,6 +5394,11 @@ private class ContractNotificationTransport(
 
     fun disconnect(error: Throwable) {
         incoming.close(error)
+    }
+
+    override fun closeGracefully(command: MsnpCommand) {
+        gracefulCloseCommands += command
+        close()
     }
 
     override fun close() {

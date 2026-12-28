@@ -44,6 +44,42 @@ internal fun normalizeEndpointId(value: String): String? = runCatching {
     UUID.fromString(id).toString().takeIf { it.equals(id, ignoreCase = true) }
 }.getOrNull()
 
+internal interface LocalEndpointStore {
+    fun load(accountId: String): Set<String>
+    fun record(accountId: String, endpointId: String)
+    fun retain(accountId: String, activeIds: Set<String>)
+}
+
+internal class InMemoryLocalEndpointStore : LocalEndpointStore {
+    private val lock = Any()
+    private val byAccount = HashMap<String, LinkedHashSet<String>>()
+
+    override fun load(accountId: String): Set<String> = synchronized(lock) {
+        byAccount[accountId]?.toSet().orEmpty()
+    }
+
+    override fun record(accountId: String, endpointId: String) = synchronized(lock) {
+        val normalized = normalizeEndpointId(endpointId)?.lowercase() ?: return
+        val set = byAccount.getOrPut(accountId) { LinkedHashSet() }
+        set.remove(normalized)
+        set.add(normalized)
+        while (set.size > MAX_RETAINED_LOCAL_ENDPOINTS) {
+            set.remove(set.first())
+        }
+    }
+
+    override fun retain(accountId: String, activeIds: Set<String>) = synchronized(lock) {
+        val normalized = activeIds.mapNotNull { normalizeEndpointId(it)?.lowercase() }.toSet()
+        val set = byAccount[accountId] ?: return
+        set.retainAll(normalized)
+        if (set.isEmpty()) byAccount.remove(accountId)
+    }
+
+    companion object {
+        const val MAX_RETAINED_LOCAL_ENDPOINTS = 8
+    }
+}
+
 internal fun remoteLogoutRequest(command: MsnpCommand, email: String, endpointId: String): Boolean {
     if (command.verb != "UBN" || command.parameters.getOrNull(1) !in setOf("4", "8")) return false
     val sender = command.parameters.firstOrNull().orEmpty().substringAfter(':')

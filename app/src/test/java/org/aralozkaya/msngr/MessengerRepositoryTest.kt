@@ -697,6 +697,184 @@ class MessengerRepositoryTest {
     }
 
     @Test
+    fun concurrentReconnectsWhileDisconnectedOnlySignInOnce() = runBlocking {
+        val client = RecordingMsnpClient()
+        val repository = MessengerRepository(client)
+        val request = SignInRequest(
+            email = MockServerData.ACCOUNT_EMAIL,
+            password = MockServerData.ACCOUNT_PASSWORD,
+            serverConfig = ServerPresets.resolveForProvider(
+                ProviderOptions.ESCARGOT,
+                ServerOverrides(),
+            ),
+        )
+        try {
+            repository.signIn(request).getOrThrow()
+            repository.setAppInForeground(false)
+            client.events.emit(MessengerEvent.ConnectionLost("dropped"))
+            withTimeout(1_000) {
+                repository.connectionIssue.first { it != null }
+            }
+
+            val entered = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            client.signInGate = {
+                entered.complete(Unit)
+                release.await()
+            }
+            val first = async { repository.reconnect(onlyIfDisconnected = true) }
+            withTimeout(1_000) { entered.await() }
+            val second = async { repository.reconnect(onlyIfDisconnected = true) }
+            release.complete(Unit)
+
+            assertTrue(first.await().isSuccess)
+            assertTrue(second.await().isSuccess)
+            assertEquals(2, client.signInRequests.size)
+        } finally {
+            repository.logout()
+        }
+    }
+
+    @Test
+    fun queuedReconnectReauthenticatesWhenReplacementConnectionDropsBeforeCommit() = runBlocking {
+        val client = RecordingMsnpClient()
+        val repository = MessengerRepository(client)
+        val request = SignInRequest(
+            email = MockServerData.ACCOUNT_EMAIL,
+            password = MockServerData.ACCOUNT_PASSWORD,
+            serverConfig = ServerPresets.resolveForProvider(
+                ProviderOptions.ESCARGOT,
+                ServerOverrides(),
+            ),
+        )
+        try {
+            repository.signIn(request).getOrThrow()
+            repository.setAppInForeground(false)
+            client.events.emit(MessengerEvent.ConnectionLost("initial drop"))
+            withTimeout(1_000) {
+                repository.connectionIssue.first { it != null }
+            }
+
+            // Simulate a transport failure right after client.signIn returns and before commit.
+            val enteredSignIn = CompletableDeferred<Unit>()
+            val releaseSignIn = CompletableDeferred<Unit>()
+            var failCount = 0
+            client.signInGate = {
+                if (failCount++ == 0) {
+                    enteredSignIn.complete(Unit)
+                    releaseSignIn.await()
+                }
+            }
+            val first = async { repository.reconnect(onlyIfDisconnected = true) }
+            withTimeout(1_000) { enteredSignIn.await() }
+            val second = async { repository.reconnect(onlyIfDisconnected = true) }
+            client.events.emit(MessengerEvent.ConnectionLost("replacement dropped"))
+            releaseSignIn.complete(Unit)
+
+            assertTrue(first.await().isFailure)
+            assertTrue(second.await().isSuccess)
+            assertEquals(3, client.signInRequests.size)
+        } finally {
+            repository.logout()
+        }
+    }
+
+    @Test
+    fun stalePredecessorConnectionLostDoesNotVetoReplacementSignIn() = runBlocking {
+        val client = RecordingMsnpClient()
+        val repository = MessengerRepository(client)
+        val serverConfig = ServerPresets.resolveForProvider(
+            ProviderOptions.ESCARGOT,
+            ServerOverrides(),
+        )
+        val firstRequest = SignInRequest(
+            email = MockServerData.ACCOUNT_EMAIL,
+            password = MockServerData.ACCOUNT_PASSWORD,
+            serverConfig = serverConfig,
+        )
+        val replacementRequest = firstRequest.copy(email = "replacement@example.com")
+        val oldToken = Any()
+        val replacementToken = Any()
+        try {
+            client.activeSessionToken = oldToken
+            repository.signIn(firstRequest).getOrThrow()
+
+            val enteredSignIn = CompletableDeferred<Unit>()
+            val releaseSignIn = CompletableDeferred<Unit>()
+            client.signInGate = {
+                client.activeSessionToken = replacementToken
+                enteredSignIn.complete(Unit)
+                releaseSignIn.await()
+            }
+            val replacement = async { repository.signIn(replacementRequest) }
+            withTimeout(1_000) { enteredSignIn.await() }
+            // A delayed loss reported by the predecessor carries oldToken, not replacementToken.
+            client.events.emit(MessengerEvent.ConnectionLost("old connection dropped", sessionToken = oldToken))
+            releaseSignIn.complete(Unit)
+
+            assertTrue(replacement.await().isSuccess)
+            assertTrue(repository.hasSignedInSession)
+            assertNull(repository.connectionIssue.value)
+        } finally {
+            repository.logout()
+        }
+    }
+
+    @Test
+    fun automaticReconnectRunsOnReconnectedOnceAndConcurrentCallersAwaitIt() = runBlocking {
+        val client = RecordingMsnpClient()
+        val restoreStarted = CompletableDeferred<Unit>()
+        val releaseRestore = CompletableDeferred<Unit>()
+        var restoreCount = 0
+        val repository = MessengerRepository(
+            client = client,
+            onReconnected = { _, _, _ ->
+                restoreCount++
+                restoreStarted.complete(Unit)
+                releaseRestore.await()
+            },
+        )
+        val request = SignInRequest(
+            email = MockServerData.ACCOUNT_EMAIL,
+            password = MockServerData.ACCOUNT_PASSWORD,
+            serverConfig = ServerPresets.resolveForProvider(
+                ProviderOptions.ESCARGOT,
+                ServerOverrides(),
+            ),
+        )
+        try {
+            repository.signIn(request).getOrThrow()
+            assertEquals(0, restoreCount)
+            assertTrue(repository.reconnect(onlyIfDisconnected = true).isSuccess)
+            assertEquals(1, client.signInRequests.size)
+            assertEquals(0, restoreCount)
+
+            // Keep app in foreground so startAutomaticReconnect() launches automatically.
+            repository.setAppInForeground(true)
+            client.events.emit(MessengerEvent.ConnectionLost("dropped"))
+            withTimeout(5_000) { restoreStarted.await() }
+            assertEquals(2, client.signInRequests.size)
+
+            val waitingCaller = async { repository.reconnect(onlyIfDisconnected = true) }
+            kotlinx.coroutines.delay(30)
+            assertTrue(!waitingCaller.isCompleted)
+            assertEquals(2, client.signInRequests.size)
+
+            releaseRestore.complete(Unit)
+            assertTrue(withTimeout(1_000) { waitingCaller.await().isSuccess })
+            assertEquals(1, restoreCount)
+            assertEquals(2, client.signInRequests.size)
+
+            assertTrue(repository.reconnect(onlyIfDisconnected = true).isSuccess)
+            assertEquals(1, restoreCount)
+            assertEquals(2, client.signInRequests.size)
+        } finally {
+            releaseRestore.complete(Unit)
+            repository.logout()
+        }
+    }
+
+    @Test
     fun repeatedSignInForTheSameHealthySessionDoesNotRestartTheClient() = runBlocking {
         val client = RecordingMsnpClient()
         val repository = MessengerRepository(client)
@@ -1141,6 +1319,7 @@ private class RecordingMsnpClient : MsnpClient {
     override val messages: StateFlow<Map<String, List<ChatMessage>>> = mutableMessages
     override val typing: StateFlow<Map<String, Boolean>> = MutableStateFlow(emptyMap())
     override val events = MutableSharedFlow<MessengerEvent>()
+    override var activeSessionToken: Any? = null
     override val sessions = MutableStateFlow<List<org.aralozkaya.msngr.data.AccountSession>>(emptyList())
     val loggedOutSessions = mutableListOf<String>()
     val sessionActions = mutableListOf<String>()
@@ -1152,6 +1331,7 @@ private class RecordingMsnpClient : MsnpClient {
     val sentMessages = Channel<SentMessage>(Channel.UNLIMITED)
     val retriedMessages = Channel<ChatMessage>(Channel.UNLIMITED)
     val signInRequests = mutableListOf<SignInRequest>()
+    var signInGate: (suspend () -> Unit)? = null
     var signInFailure: Exception? = null
     var displayPictureFailure: Exception? = null
     var personalMessageFailure: Exception? = null
@@ -1159,6 +1339,7 @@ private class RecordingMsnpClient : MsnpClient {
 
     override suspend fun signIn(request: SignInRequest): Result<UserProfileSnapshot> {
         signInRequests += request
+        signInGate?.invoke()
         signInFailure?.let { return Result.failure(it) }
         mutableMessages.value = emptyMap()
         return Result.success(

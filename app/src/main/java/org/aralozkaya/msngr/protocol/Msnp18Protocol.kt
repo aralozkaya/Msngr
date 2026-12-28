@@ -73,6 +73,8 @@ object Msnp18Protocol {
 
     fun ping() = MsnpCommand(verb = "PNG")
 
+    fun logout() = MsnpCommand(verb = "OUT")
+
     /** Builds the MSNP11+ QRY response for a server CHL challenge. */
     fun challengeResponse(
         transactionId: Int,
@@ -617,6 +619,7 @@ interface MsnpTransport : Closeable {
     suspend fun send(command: MsnpCommand)
     suspend fun receive(): MsnpCommand
     fun setReadTimeout(timeoutMillis: Int) = Unit
+    fun closeGracefully(command: MsnpCommand) = close()
 }
 
 internal interface WriteAwareMsnpTransport : MsnpTransport {
@@ -681,6 +684,7 @@ class MsnpFrameDecoder {
  */
 class Msnp18SocketTransport : WriteAwareMsnpTransport {
     private val traceId = nextTraceId.incrementAndGet()
+    private val stateLock = Any()
     @Volatile private var socket: Socket? = null
     @Volatile private var input: BufferedInputStream? = null
     @Volatile private var output: BufferedOutputStream? = null
@@ -699,21 +703,28 @@ class Msnp18SocketTransport : WriteAwareMsnpTransport {
         }
         newSocket.connect(InetSocketAddress(host, port), timeoutMillis)
         newSocket.soTimeout = timeoutMillis
-        socket = newSocket
-        input = BufferedInputStream(newSocket.getInputStream())
-        output = BufferedOutputStream(newSocket.getOutputStream())
+        val newInput = BufferedInputStream(newSocket.getInputStream())
+        val newOutput = BufferedOutputStream(newSocket.getOutputStream())
+        synchronized(stateLock) {
+            socket = newSocket
+            input = newInput
+            output = newOutput
+        }
         trace("CONNECT ready port=$port")
     }
 
     override suspend fun send(command: MsnpCommand) = send(command) {}
 
     override suspend fun send(command: MsnpCommand, onWriteStart: () -> Unit) = withContext(Dispatchers.IO) {
-        val stream = output ?: throw MessageNotSubmittedException("MSNP socket is not connected")
+        val stream = synchronized(stateLock) { output }
+            ?: throw MessageNotSubmittedException("MSNP socket is not connected")
         val encoded = MsnpFrameCodec.encode(command)
         trace("SEND ${command.verb} payload=${command.payload?.size ?: 0}")
         onWriteStart()
-        stream.write(encoded)
-        stream.flush()
+        synchronized(stream) {
+            stream.write(encoded)
+            stream.flush()
+        }
     }
 
     override suspend fun receive(): MsnpCommand = withContext(Dispatchers.IO) {
@@ -721,7 +732,8 @@ class Msnp18SocketTransport : WriteAwareMsnpTransport {
             trace("RECV ${queued.verb} payload=${queued.payload?.size ?: 0}")
             return@withContext queued
         }
-        val stream = checkNotNull(input) { "MSNP socket is not connected" }
+        val stream = synchronized(stateLock) { input }
+            ?: error("MSNP socket is not connected")
         val readBuffer = ByteArray(8 * 1024)
         while (true) {
             val count = stream.read(readBuffer)
@@ -737,24 +749,100 @@ class Msnp18SocketTransport : WriteAwareMsnpTransport {
     }
 
     override fun setReadTimeout(timeoutMillis: Int) {
-        socket?.soTimeout = timeoutMillis
+        synchronized(stateLock) { socket }?.soTimeout = timeoutMillis
+    }
+
+    override fun closeGracefully(command: MsnpCommand) {
+        val oldSocket: Socket?
+        val oldInput: BufferedInputStream?
+        val oldOutput: BufferedOutputStream?
+        synchronized(stateLock) {
+            oldSocket = socket
+            oldInput = input
+            oldOutput = output
+            input = null
+            output = null
+            socket = null
+            decoder = MsnpFrameDecoder()
+            decodedQueue.clear()
+        }
+        if (oldSocket == null) return
+        if (oldOutput == null) {
+            runCatching { oldSocket.close() }
+            runCatching { oldInput?.close() }
+            return
+        }
+        // Unblock a concurrent receive immediately while OUT is written on a daemon thread.
+        runCatching { oldSocket.shutdownInput() }
+        trace("SEND ${command.verb} payload=${command.payload?.size ?: 0}")
+        val encoded = MsnpFrameCodec.encode(command)
+        val closed = java.util.concurrent.atomic.AtomicBoolean(false)
+        val deadline = gracefulCloseDeadlineScheduler.schedule(
+            {
+                if (closed.compareAndSet(false, true)) {
+                    runCatching { oldSocket.close() }
+                }
+            },
+            GRACEFUL_CLOSE_TIMEOUT_MILLIS.toLong(),
+            java.util.concurrent.TimeUnit.MILLISECONDS,
+        )
+        gracefulCloseExecutor.execute {
+            try {
+                if (!closed.get()) {
+                    runCatching { oldSocket.soTimeout = GRACEFUL_CLOSE_TIMEOUT_MILLIS }
+                    runCatching {
+                        synchronized(oldOutput) {
+                            if (!closed.get()) {
+                                oldOutput.write(encoded)
+                                oldOutput.flush()
+                            }
+                        }
+                    }
+                }
+            } finally {
+                deadline.cancel(false)
+                closed.set(true)
+                runCatching { oldSocket.close() }
+                runCatching { oldOutput.close() }
+                runCatching { oldInput?.close() }
+            }
+        }
     }
 
     override fun close() {
+        val oldSocket: Socket?
+        val oldInput: BufferedInputStream?
+        val oldOutput: BufferedOutputStream?
+        synchronized(stateLock) {
+            oldSocket = socket
+            oldInput = input
+            oldOutput = output
+            input = null
+            output = null
+            socket = null
+            decoder = MsnpFrameDecoder()
+            decodedQueue.clear()
+        }
         // Unblock a concurrent receive before closing its buffered stream.
-        runCatching { socket?.close() }
-        runCatching { input?.close() }
-        runCatching { output?.close() }
-        input = null
-        output = null
-        socket = null
-        decoder = MsnpFrameDecoder()
-        decodedQueue.clear()
+        runCatching { oldSocket?.close() }
+        runCatching { oldInput?.close() }
+        runCatching { oldOutput?.close() }
     }
 
     private fun trace(message: String) {
-        if (BuildConfig.DEBUG) Log.i("MsnpWire", "$traceId $message")
+        if (BuildConfig.DEBUG) runCatching { Log.i("MsnpWire", "$traceId $message") }
     }
 
-    private companion object { val nextTraceId = java.util.concurrent.atomic.AtomicInteger() }
+    private companion object {
+        val nextTraceId = java.util.concurrent.atomic.AtomicInteger()
+        const val GRACEFUL_CLOSE_TIMEOUT_MILLIS = 1_500
+        val gracefulCloseExecutor: java.util.concurrent.ExecutorService =
+            java.util.concurrent.Executors.newCachedThreadPool { runnable ->
+                Thread(runnable, "msnp-graceful-close").apply { isDaemon = true }
+            }
+        val gracefulCloseDeadlineScheduler: java.util.concurrent.ScheduledExecutorService =
+            java.util.concurrent.Executors.newSingleThreadScheduledExecutor { runnable ->
+                Thread(runnable, "msnp-graceful-close-deadline").apply { isDaemon = true }
+            }
+    }
 }

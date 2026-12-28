@@ -10,6 +10,26 @@ The name belongs to the device, so switching accounts does not change it. Device
 with identical configured names can still have identical labels; their protocol
 endpoint GUIDs distinguish their sessions. Names retain Unicode and are XML escaped.
 
+Each MSNP18 sign-in (including reconnections and background restores) generates a
+fresh endpoint GUID for `USR SSO S` and publishes that same GUID in `UUX MachineGuid`
+before presence. This prevents MSNP18 servers (such as Escargot and CrossTalk Azul)
+from interpreting a reconnect over a half-open network drop as a duplicate-endpoint
+login and booting all other sessions with `OUT OTH`. Graceful local disconnects send
+MSNP `OUT` before closing the socket, and legacy `msnp_endpoint.xml` preferences are
+excluded from Android cloud backup and device transfer. Recent local endpoint GUIDs
+are tracked per account in `noBackupFilesDir` (`msnp_session_endpoints`) so that if an
+abrupt drop or process restart leaves a stale session from this device listed in `UBX`,
+Msngr skips it for sibling presence checks and own-display-picture fetches, sends a
+single bounded best-effort `UUN` logout for that stale GUID, and prunes it once a
+non-empty account `UBX` publication drops it. Still-listed predecessors remain visible
+and manually actionable in the active session list until the server confirms removal.
+Best-effort background retirement shares per-endpoint revocation coordination with manual
+and opt-in sign-out so they do not issue competing `UUN` requests for the same
+predecessor. The opt-in **Sign me out of all other places when I sign in to Msngr**
+setting always checks and confirms logout against the full server-reported session list,
+and still accepts a zero-byte own-account `UBX` as a current-device-only publication
+without prematurely pruning stored endpoint history.
+
 ## Messages from other sessions
 
 While Msngr is signed in and joined to a private conversation (or group chat), text,

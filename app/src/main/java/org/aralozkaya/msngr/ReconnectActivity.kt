@@ -60,16 +60,7 @@ class ReconnectActivity : MsngrActivity() {
                             delay(MOCK_RECONNECT_DELAY_MILLIS)
                             Result.success(repository.profile.value)
                         } else {
-                            val account = repository.signedInAccountIdentity
-                            repository.reconnect(account).onSuccess { serverProfile ->
-                                if (account == null) return@onSuccess
-                                restoreSignedInProfile(
-                                    repository = repository,
-                                    serverProfile = serverProfile,
-                                    presence = repository.profile.value.presence,
-                                    account = account,
-                                )
-                            }
+                            repository.reconnect(repository.signedInAccountIdentity, onlyIfDisconnected = true)
                         }
                     },
                     onConnected = ::openMain,

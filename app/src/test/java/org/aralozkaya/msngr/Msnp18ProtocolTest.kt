@@ -2,6 +2,7 @@ package org.aralozkaya.msngr
 
 import org.aralozkaya.msngr.data.MockServerData
 import org.aralozkaya.msngr.enums.Presence
+import org.aralozkaya.msngr.protocol.MessageNotSubmittedException
 import org.aralozkaya.msngr.protocol.MsnDisplayPicture
 import org.aralozkaya.msngr.protocol.Msnp18Protocol
 import org.aralozkaya.msngr.protocol.MsnpCommand
@@ -10,9 +11,12 @@ import org.aralozkaya.msngr.protocol.MsnpFrameDecoder
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
 import java.nio.charset.StandardCharsets
 
 class Msnp18ProtocolTest {
@@ -29,6 +33,11 @@ class Msnp18ProtocolTest {
     @Test
     fun notificationHeartbeatUsesTheTransactionlessPngCommand() {
         assertEquals("PNG\r\n", String(MsnpFrameCodec.encode(Msnp18Protocol.ping())))
+    }
+
+    @Test
+    fun logoutUsesTransactionlessOutCommand() {
+        assertEquals("OUT\r\n", String(MsnpFrameCodec.encode(Msnp18Protocol.logout())))
     }
 
     @Test
@@ -412,6 +421,66 @@ class Msnp18ProtocolTest {
         assertEquals(listOf("49712575236804373782"), decoded[0].parameters)
         assertEquals(10, decoded[1].transactionId)
         assertTrue(decoded[1].parameters.isEmpty())
+    }
+
+    @Test
+    fun socketTransportGracefulCloseEnforcesDeadlineWhenWriteStalls() {
+        java.net.ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress()).use { server ->
+            server.receiveBufferSize = 16_384
+            val transport = org.aralozkaya.msngr.protocol.Msnp18SocketTransport()
+            val accepted = java.util.concurrent.atomic.AtomicReference<java.net.Socket?>()
+            val acceptThread = Thread {
+                runCatching { accepted.set(server.accept()) }
+            }.apply { isDaemon = true; start() }
+            try {
+                kotlinx.coroutines.runBlocking {
+                    transport.connect("127.0.0.1", server.localPort, timeoutMillis = 2_000)
+                }
+                acceptThread.join(2_000)
+                val largePayload = ByteArray(16 * 1024 * 1024) { 'A'.code.toByte() }
+                val writerFailed = java.util.concurrent.CountDownLatch(1)
+                val writeStarted = java.util.concurrent.CountDownLatch(1)
+                val sendFailure = java.util.concurrent.atomic.AtomicReference<Throwable?>()
+                val writerThread = Thread {
+                    try {
+                        kotlinx.coroutines.runBlocking {
+                            transport.send(
+                                MsnpCommand("MSG", parameters = listOf(largePayload.size.toString()), payload = largePayload),
+                                onWriteStart = { writeStarted.countDown() },
+                            )
+                        }
+                    } catch (error: Throwable) {
+                        sendFailure.set(error)
+                    } finally {
+                        writerFailed.countDown()
+                    }
+                }.apply { isDaemon = true; start() }
+                assertTrue(writeStarted.await(2, java.util.concurrent.TimeUnit.SECONDS))
+                val peer = requireNotNull(accepted.get()) { "Expected accepted peer socket" }
+                val waitUntil = System.nanoTime() + 2_000_000_000L
+                while (peer.getInputStream().available() == 0 && System.nanoTime() < waitUntil) {
+                    Thread.sleep(10)
+                }
+                assertTrue("Expected the write to reach the peer before close", peer.getInputStream().available() > 0)
+                assertEquals("Expected writer to remain stalled before graceful close", 1L, writerFailed.count)
+                assertNull("Expected no pre-close send failure", sendFailure.get())
+                val startedAt = System.nanoTime()
+                transport.closeGracefully(Msnp18Protocol.logout())
+                assertTrue(
+                    "Expected stalled write to be released by the independent graceful-close deadline",
+                    writerFailed.await(4, java.util.concurrent.TimeUnit.SECONDS),
+                )
+                val elapsedMillis = (System.nanoTime() - startedAt) / 1_000_000L
+                val failure = sendFailure.get()
+                assertNotNull("Expected stalled write to fail when deadline closes the socket", failure)
+                assertFalse("Expected deadline socket close, not pre-send MessageNotSubmittedException", failure is MessageNotSubmittedException)
+                assertTrue("Expected IOException from closed socket, got $failure", failure is IOException)
+                assertTrue("Expected deadline near 1500ms, was ${elapsedMillis}ms", elapsedMillis >= 1_000L && elapsedMillis < 4_000L)
+            } finally {
+                transport.close()
+                runCatching { accepted.get()?.close() }
+            }
+        }
     }
 }
 

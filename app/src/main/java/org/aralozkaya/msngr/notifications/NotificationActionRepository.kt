@@ -21,7 +21,6 @@ import org.aralozkaya.msngr.data.MessengerRepository
 import org.aralozkaya.msngr.protocol.MessageNotSubmittedException
 import org.aralozkaya.msngr.data.SessionUnavailableException
 import org.aralozkaya.msngr.restoreRememberedRepository
-import org.aralozkaya.msngr.restoreSignedInProfile
 import java.util.UUID
 
 internal const val NOTIFICATION_ACCOUNT = "notification_account"
@@ -126,14 +125,10 @@ internal suspend fun Context.connectedRepositoryForNotificationAction(
     var reconnectFailure: Throwable? = null
     if (existing?.hasSignedInSession == true) {
         val owner = existing.signedInAccountIdentity?.takeIf { it.storageKey == accountKey } ?: return null
-        val reconnect = existing.reconnect(owner)
+        val reconnect = existing.reconnect(owner, onlyIfDisconnected = true)
         reconnectFailure = reconnect.exceptionOrNull()
         if (reconnectFailure is CancellationException) throw reconnectFailure
-        val refreshed = reconnect.getOrNull()
-        if (refreshed != null) {
-            appContext.restoreSignedInProfile(existing, refreshed, refreshed.presence, owner)
-            return existing
-        }
+        if (reconnect.isSuccess) return existing
     }
 
     val snapshot = SessionPrefs.readLoginSnapshot(appContext)
