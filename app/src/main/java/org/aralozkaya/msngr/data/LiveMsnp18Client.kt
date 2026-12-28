@@ -217,6 +217,7 @@ internal class LiveMsnp18Client(
         val transactions = ConcurrentHashMap<Int, CompletableDeferred<MsnpCommand>>()
         val sessionLogoutMutexes = ConcurrentHashMap<String, Mutex>()
         val confirmedRetiredEndpoints = ConcurrentHashMap.newKeySet<String>()
+        val nonEmptyReportedRemoteIds = MutableStateFlow<Set<String>?>(null)
         val retirementJobs = ConcurrentHashMap.newKeySet<Job>()
     }
     @Volatile private var notificationConnection = NotificationConnection()
@@ -3700,6 +3701,7 @@ internal class LiveMsnp18Client(
                             .map { it.id.lowercase() }
                             .toSet()
                         connection.confirmedRetiredEndpoints.removeAll(reportedRemoteIds)
+                        connection.nonEmptyReportedRemoteIds.value = reportedRemoteIds
                         supersededLocalEndpoints.retainAll(reportedRemoteIds)
                         if (signedInStorageAccount.isNotBlank()) {
                             localEndpointStore.retain(
@@ -3747,8 +3749,8 @@ internal class LiveMsnp18Client(
                         }
                         if (response.verb == "UUN" && response.parameters.firstOrNull() == "OK") {
                             val retired = withTimeoutOrNull(staleEndpointRetirementTimeoutMillis) {
-                                mutableSessions.first { list ->
-                                    list.none { it.id.equals(staleId, ignoreCase = true) }
+                                connection.nonEmptyReportedRemoteIds.first { ids ->
+                                    ids != null && staleId !in ids
                                 }
                             }
                             if (
