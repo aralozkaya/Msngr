@@ -130,6 +130,14 @@ class MsngrApplication : Application() {
             onOwnPresenceChanged = { account, presence ->
                 SessionPrefs.savePresence(this, presence, account)
             },
+            onReconnected = { repository, account, serverProfile ->
+                restoreSignedInProfile(
+                    repository = repository,
+                    serverProfile = serverProfile,
+                    presence = repository.profile.value.presence,
+                    account = account,
+                )
+            },
         )
     }
 
@@ -164,6 +172,7 @@ class AppContainer(
     private val conversationStyleStore: ConversationStyleStore = ConversationStyleStore(),
     private val messageRequestStore: MessageRequestStore = MessageRequestStore(),
     private val onOwnPresenceChanged: (AccountIdentity, org.aralozkaya.msngr.enums.Presence) -> Unit = { _, _ -> },
+    private val onReconnected: suspend (MessengerRepository, AccountIdentity, UserProfileSnapshot) -> Unit = { _, _, _ -> },
 ) {
     private var repository: MessengerRepository? = null
     private var repositoryUsesMockServer: Boolean? = null
@@ -187,6 +196,7 @@ class AppContainer(
             onRemoteSignOut = onRemoteSignOut,
             signOutOtherSessionsOnSignIn = signOutOtherSessionsOnSignIn,
             onOwnPresenceChanged = onOwnPresenceChanged,
+            onReconnected = onReconnected,
         ).also {
             repository = it
             repositoryUsesMockServer = useMockServer

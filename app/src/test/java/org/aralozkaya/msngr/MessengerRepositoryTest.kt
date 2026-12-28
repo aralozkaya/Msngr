@@ -32,7 +32,6 @@ import org.aralozkaya.msngr.data.SignInRequest
 import org.aralozkaya.msngr.enums.Presence
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -822,9 +821,19 @@ class MessengerRepositoryTest {
     }
 
     @Test
-    fun reconnectWithStatusHandsOffPendingProfileRestoreOnceAfterAutomaticReconnect() = runBlocking {
+    fun automaticReconnectRunsOnReconnectedOnceAndConcurrentCallersAwaitIt() = runBlocking {
         val client = RecordingMsnpClient()
-        val repository = MessengerRepository(client)
+        val restoreStarted = CompletableDeferred<Unit>()
+        val releaseRestore = CompletableDeferred<Unit>()
+        var restoreCount = 0
+        val repository = MessengerRepository(
+            client = client,
+            onReconnected = { _, _, _ ->
+                restoreCount++
+                restoreStarted.complete(Unit)
+                releaseRestore.await()
+            },
+        )
         val request = SignInRequest(
             email = MockServerData.ACCOUNT_EMAIL,
             password = MockServerData.ACCOUNT_PASSWORD,
@@ -833,49 +842,34 @@ class MessengerRepositoryTest {
                 ServerOverrides(),
             ),
         )
-        val account = AccountIdentity.forServer(request.email, request.serverConfig, useMockServer = false)
         try {
-            val initialProfile = repository.signIn(request).getOrThrow()
-            repository.markProfileRestored(account, initialProfile)
-            val healthy = repository.reconnectWithStatus(onlyIfDisconnected = true).getOrThrow()
-            assertNull(healthy.serverProfileToRestore)
+            repository.signIn(request).getOrThrow()
+            assertEquals(0, restoreCount)
+            assertTrue(repository.reconnect(onlyIfDisconnected = true).isSuccess)
             assertEquals(1, client.signInRequests.size)
+            assertEquals(0, restoreCount)
 
-            // Automatic reconnect wins before ReconnectActivity / notification action calls reconnectWithStatus.
-            repository.setAppInForeground(false)
+            // Keep app in foreground so startAutomaticReconnect() launches automatically.
+            repository.setAppInForeground(true)
             client.events.emit(MessengerEvent.ConnectionLost("dropped"))
-            withTimeout(1_000) {
-                repository.connectionIssue.first { it != null }
-            }
-            val autoProfile = repository.reconnect(onlyIfDisconnected = true).getOrThrow()
+            withTimeout(5_000) { restoreStarted.await() }
             assertEquals(2, client.signInRequests.size)
 
-            val afterAuto = repository.reconnectWithStatus(onlyIfDisconnected = true).getOrThrow()
-            assertEquals(autoProfile, afterAuto.serverProfileToRestore)
+            val waitingCaller = async { repository.reconnect(onlyIfDisconnected = true) }
+            kotlinx.coroutines.delay(30)
+            assertTrue(!waitingCaller.isCompleted)
             assertEquals(2, client.signInRequests.size)
-            assertNull(repository.reconnectWithStatus(onlyIfDisconnected = true).getOrThrow().serverProfileToRestore)
 
-            // With two concurrent profile-restoring callers, only the first receives the snapshot to restore.
-            client.events.emit(MessengerEvent.ConnectionLost("dropped again"))
-            withTimeout(1_000) {
-                repository.connectionIssue.first { it != null }
-            }
-            val entered = CompletableDeferred<Unit>()
-            val release = CompletableDeferred<Unit>()
-            client.signInGate = {
-                entered.complete(Unit)
-                release.await()
-            }
-            val first = async { repository.reconnectWithStatus(onlyIfDisconnected = true) }
-            withTimeout(1_000) { entered.await() }
-            val second = async { repository.reconnectWithStatus(onlyIfDisconnected = true) }
-            release.complete(Unit)
+            releaseRestore.complete(Unit)
+            assertTrue(withTimeout(1_000) { waitingCaller.await().isSuccess })
+            assertEquals(1, restoreCount)
+            assertEquals(2, client.signInRequests.size)
 
-            val firstOutcome = first.await().getOrThrow()
-            assertEquals(firstOutcome.profile, firstOutcome.serverProfileToRestore)
-            assertNull(second.await().getOrThrow().serverProfileToRestore)
-            assertEquals(3, client.signInRequests.size)
+            assertTrue(repository.reconnect(onlyIfDisconnected = true).isSuccess)
+            assertEquals(1, restoreCount)
+            assertEquals(2, client.signInRequests.size)
         } finally {
+            releaseRestore.complete(Unit)
             repository.logout()
         }
     }

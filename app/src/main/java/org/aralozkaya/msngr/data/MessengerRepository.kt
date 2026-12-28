@@ -278,6 +278,7 @@ class MessengerRepository(
     private val styleStore: ConversationStyleStore = ConversationStyleStore(),
     private val messageRequestStore: MessageRequestStore = MessageRequestStore(),
     private val onOwnPresenceChanged: (AccountIdentity, Presence) -> Unit = { _, _ -> },
+    private val onReconnected: suspend (MessengerRepository, AccountIdentity, UserProfileSnapshot) -> Unit = { _, _, _ -> },
 ) {
     private val repositoryScope = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]))
     private var nicknameJob: Job? = null
@@ -316,7 +317,7 @@ class MessengerRepository(
     private var pendingSignInAccount: AccountIdentity? = null
     private var pendingSignInPreviousToken: Any? = null
     private var pendingSignInConnectionLost: String? = null
-    private var pendingServerProfileRestore: UserProfileSnapshot? = null
+    private var activeReconnectRestoreJob: Job? = null
     private val pendingMessageRequestEvents = mutableListOf<PendingMessageRequestEvent>()
     private val mutableConnectionIssue = MutableStateFlow<String?>(null)
     private val mutableSignOutReason = MutableStateFlow<String?>(null)
@@ -659,69 +660,61 @@ class MessengerRepository(
         authenticate(request, account, generation, isRememberedCurrent, activateRemembered)
     }
 
-    internal data class ReconnectOutcome(
-        val profile: UserProfileSnapshot,
-        val serverProfileToRestore: UserProfileSnapshot?,
-    )
-
     suspend fun reconnect(
         expected: AccountIdentity? = null,
         onlyIfDisconnected: Boolean = false,
-    ): Result<UserProfileSnapshot> =
-        reconnectWithStatus(
-            expected = expected,
-            onlyIfDisconnected = onlyIfDisconnected,
-            claimProfileRestore = false,
-        ).map(ReconnectOutcome::profile)
-
-    internal suspend fun reconnectWithStatus(
-        expected: AccountIdentity? = null,
-        onlyIfDisconnected: Boolean = false,
-        claimProfileRestore: Boolean = true,
-    ): Result<ReconnectOutcome> = connectionMutex.withLock {
-        val request = lastSignInRequest
-            ?: return@withLock Result.failure(
-                SessionUnavailableException("The previous sign-in session is no longer available."),
-            )
-        val account = AccountIdentity.forServer(request.email, request.serverConfig, useMockServer)
-        val generation = synchronized(sessionLock) {
-            if (request !== lastSignInRequest || retired || (expected != null && expected != account)) {
-                return@withLock expiredSession().map { ReconnectOutcome(it, serverProfileToRestore = null) }
-            }
-            if (onlyIfDisconnected && mutableConnectionIssue.value == null) {
-                val toRestore = if (claimProfileRestore) {
-                    pendingServerProfileRestore.also { pendingServerProfileRestore = null }
-                } else {
-                    null
-                }
-                return@withLock Result.success(
-                    ReconnectOutcome(mutableProfile.value, serverProfileToRestore = toRestore),
+    ): Result<UserProfileSnapshot> {
+        var restoreJobToAwait: Job? = null
+        val result = connectionMutex.withLock {
+            val request = lastSignInRequest
+                ?: return@withLock Result.failure(
+                    SessionUnavailableException("The previous sign-in session is no longer available."),
                 )
+            val account = AccountIdentity.forServer(request.email, request.serverConfig, useMockServer)
+            val generation = synchronized(sessionLock) {
+                if (request !== lastSignInRequest || retired || (expected != null && expected != account)) {
+                    return@withLock expiredSession()
+                }
+                if (onlyIfDisconnected && mutableConnectionIssue.value == null) {
+                    restoreJobToAwait = activeReconnectRestoreJob
+                    return@withLock Result.success(mutableProfile.value)
+                }
+                sessionGeneration
             }
-            sessionGeneration
-        }
-        val reconnectRequest = request.copy(initialPresence = mutableProfile.value.presence)
-        authenticate(reconnectRequest, account, generation).map { serverProfile ->
-            val toRestore = if (claimProfileRestore) {
-                synchronized(sessionLock) {
-                    if (pendingServerProfileRestore === serverProfile) {
-                        pendingServerProfileRestore = null
+            val reconnectRequest = request.copy(initialPresence = mutableProfile.value.presence)
+            authenticate(reconnectRequest, account, generation).onSuccess { serverProfile ->
+                val restoreJob = repositoryScope.launch(start = CoroutineStart.LAZY) {
+                    try {
+                        onReconnected(this@MessengerRepository, account, serverProfile)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        // Keep the reconnected session active if profile restoration hits a transient fault.
                     }
                 }
-                serverProfile
-            } else {
-                null
+                synchronized(sessionLock) {
+                    if (!retired && sessionGeneration == generation) {
+                        activeReconnectRestoreJob?.cancel()
+                        activeReconnectRestoreJob = restoreJob
+                        restoreJobToAwait = restoreJob
+                    }
+                }
+                if (restoreJobToAwait === restoreJob) {
+                    restoreJob.invokeOnCompletion {
+                        synchronized(sessionLock) {
+                            if (activeReconnectRestoreJob === restoreJob) {
+                                activeReconnectRestoreJob = null
+                            }
+                        }
+                    }
+                    restoreJob.start()
+                } else {
+                    restoreJob.cancel()
+                }
             }
-            ReconnectOutcome(serverProfile, serverProfileToRestore = toRestore)
         }
-    }
-
-    internal fun markProfileRestored(account: AccountIdentity, serverProfile: UserProfileSnapshot) {
-        synchronized(sessionLock) {
-            if (signedInAccountIdentity == account && pendingServerProfileRestore === serverProfile) {
-                pendingServerProfileRestore = null
-            }
-        }
+        restoreJobToAwait?.join()
+        return result
     }
 
     private fun expiredSession() = Result.failure<UserProfileSnapshot>(
@@ -790,7 +783,8 @@ class MessengerRepository(
                     lastSignInRequest = request
                     mutableRequestAccount.value = account.storageId
                     mutableProfile.value = committedProfile
-                    pendingServerProfileRestore = committedProfile
+                    activeReconnectRestoreJob?.cancel()
+                    activeReconnectRestoreJob = null
                     mutableConnectionIssue.value = null
                     val buffered = pendingMessageRequestEvents.filter { it.generation == generation }
                     pendingMessageRequestEvents.clear()
@@ -875,7 +869,6 @@ class MessengerRepository(
         account: AccountIdentity? = null,
     ): Unit = synchronized(sessionLock) {
         if (account != null && signedInAccountIdentity != account) return
-        pendingServerProfileRestore = null
         mutableProfile.value = if (
             profile.email.equals(mutableProfile.value.email, ignoreCase = true) &&
             profile.currentMedia == null
@@ -935,9 +928,6 @@ class MessengerRepository(
     suspend fun updateStatusMessage(statusMessage: String, account: AccountIdentity? = null): Result<Unit> = connectionMutex.withLock {
         if (account != null && signedInAccountIdentity != account) {
             return@withLock Result.failure(SessionUnavailableException("The signed-in account changed."))
-        }
-        synchronized(sessionLock) {
-            pendingServerProfileRestore = null
         }
         val normalized = statusMessage
             .replace('\r', ' ')
@@ -1488,7 +1478,8 @@ class MessengerRepository(
         pendingSignInAccount = null
         pendingSignInPreviousToken = null
         pendingSignInConnectionLost = null
-        pendingServerProfileRestore = null
+        activeReconnectRestoreJob?.cancel()
+        activeReconnectRestoreJob = null
         pendingMessageRequestEvents.clear()
         if (mutableRequestAccount.value != null) deselectStores()
         mutablePendingWinks.value = emptyMap()
