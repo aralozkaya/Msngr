@@ -1,5 +1,6 @@
 package org.aralozkaya.msngr
 
+import androidx.compose.runtime.saveable.SaverScope
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -43,6 +44,8 @@ import org.xml.sax.InputSource
 import java.io.StringReader
 import java.io.StringWriter
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import javax.xml.parsers.DocumentBuilderFactory
 import javax.xml.transform.OutputKeys
@@ -731,11 +734,271 @@ class DismissedRequestsTest {
             assertEquals(samples[i], elem.textContent)
         }
     }
+
+    @Test
+    fun blockContactClearsDismissalOnlyAfterBlockSucceedsAndRespectsSessionGuard(): Unit = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val dismissedStore = DismissedRequestStore()
+        val contactReq = ContactRequest(peer, "Pending/1", "Peer")
+        val mock = MockMsnp18Client(
+            signInDelayMillis = 0L,
+            requestFixtures = { listOf(contactReq) },
+        )
+        val blockStarted = AtomicReference<CompletableDeferred<Unit>?>(null)
+        val blockGate = AtomicReference<CompletableDeferred<Result<Unit>>>(CompletableDeferred())
+        val client = object : MsnpClient by mock {
+            override suspend fun blockContact(contactId: String) {
+                blockStarted.get()?.complete(Unit)
+                blockGate.get().await().getOrThrow()
+            }
+        }
+        val repository = MessengerRepository(
+            client = client,
+            scope = scope,
+            useMockServer = true,
+            dismissedRequestStore = dismissedStore,
+        )
+        try {
+            repository.signIn(SignInRequest(owner, "mock-only", config)).getOrThrow()
+
+            // 1. Failed block keeps the contact request dismissal stored.
+            assertTrue(repository.dismissContactRequest(contactReq))
+            assertEquals(mapOf(peer to "Pending/1"), dismissedStore.state.value.contactRequests)
+            val failStarted = CompletableDeferred<Unit>()
+            val failGate = CompletableDeferred<Result<Unit>>()
+            blockStarted.set(failStarted)
+            blockGate.set(failGate)
+            repository.blockContact(peer)
+            withTimeout(2_000) { failStarted.await() }
+            failGate.complete(Result.failure(IllegalStateException("network failure")))
+            delay(100)
+            assertEquals(mapOf(peer to "Pending/1"), dismissedStore.state.value.contactRequests)
+
+            // 2. Successful block clears the dismissal.
+            val okStarted = CompletableDeferred<Unit>()
+            val okGate = CompletableDeferred<Result<Unit>>()
+            blockStarted.set(okStarted)
+            blockGate.set(okGate)
+            repository.blockContact(peer)
+            withTimeout(2_000) { okStarted.await() }
+            okGate.complete(Result.success(Unit))
+            withTimeout(2_000) {
+                dismissedStore.state.first { it.contactRequests.isEmpty() }
+            }
+
+            // 3. Session change while block is in flight prevents clearing the new session's dismissal.
+            assertTrue(repository.dismissContactRequest(contactReq))
+            val raceStarted = CompletableDeferred<Unit>()
+            val raceGate = CompletableDeferred<Result<Unit>>()
+            blockStarted.set(raceStarted)
+            blockGate.set(raceGate)
+            repository.blockContact(peer)
+            withTimeout(2_000) { raceStarted.await() }
+            repository.logout()
+            repository.signIn(SignInRequest("other@example.test", "mock-only", config)).getOrThrow()
+            assertTrue(repository.dismissContactRequest(contactReq))
+            raceGate.complete(Result.success(Unit))
+            delay(100)
+            assertEquals(mapOf(peer to "Pending/1"), dismissedStore.state.value.contactRequests)
+        } finally {
+            repository.logout()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun backgroundRefreshPrunesWithdrawnInvitationAndContactDismissalsButIgnoresFailuresAndSignOut(): Unit = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val transport = DismissLiveTransport()
+        val persistedContacts = mutableMapOf<String, MutableMap<String, String>>()
+        val persistedGroups = mutableMapOf<String, MutableMap<String, String>>()
+        val dismissedStore = DismissedRequestStore(
+            loadAccount = { account ->
+                DismissedRequestsSnapshot(
+                    contactRequests = persistedContacts[account]?.toMap().orEmpty(),
+                    groupInvitations = persistedGroups[account]?.toMap().orEmpty(),
+                )
+            },
+            writeContactRequest = { account, key, membershipId ->
+                val map = persistedContacts.getOrPut(account) { mutableMapOf() }
+                if (membershipId == null) map.remove(key) else map[key] = membershipId
+            },
+            writeGroupInvitation = { account, key, fingerprint ->
+                val map = persistedGroups.getOrPut(account) { mutableMapOf() }
+                if (fingerprint == null) map.remove(key) else map[key] = fingerprint
+            },
+            clearAccountStorage = { account ->
+                persistedContacts.remove(account)
+                persistedGroups.remove(account)
+            },
+        )
+        val initialReq = ContactRequest(peer, "Pending/1", "Peer")
+        val initialInv = GroupInvitation(groupId, "Weekend plans", "friend@example.test", "Friend", "Join us")
+        val pendingRef = AtomicReference(listOf(initialReq))
+        val invitationsRef = AtomicReference(listOf(initialInv))
+        val failedBlockedLookup = AtomicBoolean(false)
+        val failAddressBook = AtomicBoolean(false)
+        val fetchCount = AtomicInteger(0)
+        val lastFetchCompleted = AtomicReference<CompletableDeferred<Unit>?>(null)
+
+        val client = LiveMsnp18Client(
+            scope = scope,
+            transport = transport,
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchStorageProfile = { _, _ -> StorageProfile() },
+            fetchAddressBook = { _, _, _ ->
+                fetchCount.incrementAndGet()
+                try {
+                    if (failAddressBook.get()) error("address book unavailable")
+                    AddressBookSnapshot(
+                        contacts = emptyList(),
+                        circleTicket = "signed",
+                        failedBlockedLookup = failedBlockedLookup.get(),
+                        contactRequests = pendingRef.get(),
+                        groupInvitations = invitationsRef.get(),
+                    )
+                } finally {
+                    lastFetchCompleted.get()?.complete(Unit)
+                }
+            },
+        )
+        val repository = MessengerRepository(
+            client = client,
+            scope = scope,
+            useMockServer = false,
+            dismissedRequestStore = dismissedStore,
+        )
+        try {
+            repository.signIn(SignInRequest(owner, "test-only", config)).getOrThrow()
+            assertTrue(repository.dismissContactRequest(initialReq))
+            assertTrue(repository.dismissGroupInvitation(initialInv))
+            assertEquals(mapOf(peer to "Pending/1"), dismissedStore.state.value.contactRequests)
+            assertEquals(1, dismissedStore.state.value.groupInvitations.size)
+
+            // 1. Failed background fetch must NOT prune dismissals.
+            val failedDone = CompletableDeferred<Unit>()
+            lastFetchCompleted.set(failedDone)
+            failAddressBook.set(true)
+            pendingRef.set(emptyList())
+            invitationsRef.set(emptyList())
+            transport.deliverIncoming(MsnpCommand("ADL", null, emptyList(), payload = "<ml/>".toByteArray(Charsets.UTF_8)))
+            withTimeout(5_000) { failedDone.await() }
+            delay(100)
+            assertEquals(mapOf(peer to "Pending/1"), dismissedStore.state.value.contactRequests)
+            assertEquals(1, dismissedStore.state.value.groupInvitations.size)
+
+            // 2. Partial failure (failedBlockedLookup=true) must NOT prune contact request dismissals,
+            // while authoritative groupInvitations snapshot still prunes the withdrawn invitation.
+            val partialDone = CompletableDeferred<Unit>()
+            lastFetchCompleted.set(partialDone)
+            failAddressBook.set(false)
+            failedBlockedLookup.set(true)
+            transport.deliverIncoming(MsnpCommand("ADL", null, emptyList(), payload = "<ml/>".toByteArray(Charsets.UTF_8)))
+            withTimeout(5_000) { partialDone.await() }
+            withTimeout(5_000) {
+                dismissedStore.state.first { it.groupInvitations.isEmpty() }
+            }
+            assertEquals(mapOf(peer to "Pending/1"), dismissedStore.state.value.contactRequests)
+
+            // 3. Re-invite with identical fingerprint reappears immediately on next background refresh.
+            invitationsRef.set(listOf(initialInv))
+            val reinviteDone = CompletableDeferred<Unit>()
+            lastFetchCompleted.set(reinviteDone)
+            failedBlockedLookup.set(false)
+            pendingRef.set(emptyList())
+            transport.deliverIncoming(MsnpCommand("ADL", null, emptyList(), payload = "<ml/>".toByteArray(Charsets.UTF_8)))
+            withTimeout(5_000) { reinviteDone.await() }
+            withTimeout(5_000) {
+                repository.groupInvitations.first { it == listOf(initialInv) }
+                dismissedStore.state.first { it.contactRequests.isEmpty() }
+            }
+
+            // 4. Re-sent identical contact request reappears on next background refresh.
+            pendingRef.set(listOf(initialReq))
+            val rerequestDone = CompletableDeferred<Unit>()
+            lastFetchCompleted.set(rerequestDone)
+            transport.deliverIncoming(MsnpCommand("ADL", null, emptyList(), payload = "<ml/>".toByteArray(Charsets.UTF_8)))
+            withTimeout(5_000) { rerequestDone.await() }
+            withTimeout(5_000) {
+                repository.contactRequests.first { it == listOf(initialReq) }
+            }
+
+            // 5. Logout must NOT prune persisted dismissals.
+            assertTrue(repository.dismissContactRequest(initialReq))
+            assertTrue(repository.dismissGroupInvitation(initialInv))
+            val accountStorageId = AccountIdentity.forServer(owner, config, useMockServer = false).storageId
+            assertEquals(mapOf(peer to "Pending/1"), persistedContacts[accountStorageId])
+            assertEquals(1, persistedGroups[accountStorageId]?.size)
+            repository.logout()
+            assertEquals(mapOf(peer to "Pending/1"), persistedContacts[accountStorageId])
+            assertEquals(1, persistedGroups[accountStorageId]?.size)
+        } finally {
+            repository.logout()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun pendingRequestDismissalUndoSaverRoundTripsAllVariantsAndRejectsMalformedData() {
+        val scope = SaverScope { value -> value == null || value is String }
+        val saver = PendingRequestDismissalUndoSaver
+        val cases = listOf(
+            null,
+            PendingRequestDismissalUndo.Contact(
+                token = 1L,
+                accountId = "acc-1",
+                request = ContactRequest(peer, "Pending/1", "Peer", "Add me"),
+            ),
+            PendingRequestDismissalUndo.Contact(
+                token = 2L,
+                accountId = null,
+                request = ContactRequest(peer, "Pending/2", null, null),
+            ),
+            PendingRequestDismissalUndo.Group(
+                token = 3L,
+                accountId = "acc-1",
+                invitation = GroupInvitation(groupId, "Plans", "friend@example.test", "Alex", "Join us"),
+            ),
+            PendingRequestDismissalUndo.Group(
+                token = 4L,
+                accountId = "acc-2",
+                invitation = GroupInvitation(groupId, "Minimal", null, null, null),
+            ),
+            PendingRequestDismissalUndo.Message(
+                token = 5L,
+                accountId = "acc-1",
+                request = MessageRequest(stranger, "Hello", 123456L, 3, "conv-stranger"),
+            ),
+        )
+        cases.forEach { original ->
+            val saved = with(saver) { scope.save(original) }
+            val restored = saved?.let { saver.restore(it) }
+            assertEquals(original, restored)
+        }
+
+        // Malformed saved payloads safely restore to null instead of throwing.
+        val malformed = listOf<Any>(
+            listOf("unknown", "1", "acc"),
+            listOf("contact", "not-a-long", "acc", peer, "Pending/1", null, null),
+            listOf("contact", "1", "acc", peer),
+            listOf("contact", "1", "acc", null, "Pending/1", null, null),
+            listOf("group", "1", "acc", groupId, null, null, null, null),
+            listOf("message", "1", "acc", stranger, "Hi", "bad-ts", "1", stranger),
+            listOf("message", "1", "acc", stranger, "Hi", "100", "bad-count", stranger),
+        )
+        malformed.forEach { bad ->
+            assertNull(saver.restore(bad))
+        }
+    }
 }
 
 private class DismissLiveTransport : MsnpTransport {
     val sent = CopyOnWriteArrayList<MsnpCommand>()
     private var incoming = Channel<MsnpCommand>(Channel.UNLIMITED)
+
+    suspend fun deliverIncoming(command: MsnpCommand) {
+        incoming.send(command)
+    }
 
     override suspend fun connect(host: String, port: Int, timeoutMillis: Int) {
         incoming = Channel(Channel.UNLIMITED)

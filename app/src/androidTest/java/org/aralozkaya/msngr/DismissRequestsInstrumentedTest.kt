@@ -13,6 +13,7 @@ import androidx.compose.ui.test.assertContentDescriptionEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
@@ -339,6 +340,59 @@ class DismissRequestsInstrumentedTest {
             SessionPrefs.disableRememberedCredentials(context, account = bobAccount)
             AccountPreferences.clear(context, aliceAccount)
             AccountPreferences.clear(context, bobAccount)
+        }
+    }
+
+    @Test
+    fun pendingUndoSurvivesStateRestorationAndRestoresDismissedRequest(): Unit = runBlocking {
+        val contactReq = ContactRequest(peer, "Pending/1", "Peer")
+        val client = MockMsnp18Client(
+            signInDelayMillis = 0L,
+            requestFixtures = { listOf(contactReq) },
+        )
+        val repository = MessengerRepository(
+            client = client,
+            scope = repositoryScope,
+            useMockServer = true,
+            messageRequestStore = MessageRequestStore(),
+            dismissedRequestStore = DismissedRequestStore(),
+        )
+        repository.signIn(SignInRequest(owner, "mock-only", config)).getOrThrow()
+        try {
+            val restorationTester = StateRestorationTester(compose)
+            restorationTester.setContent {
+                MsngrTheme {
+                    RequestsRoute(
+                        repository = repository,
+                        onBack = {},
+                        refreshing = false,
+                        refreshError = null,
+                        onRefresh = {},
+                        onJoined = {},
+                    )
+                }
+            }
+
+            val undoLabel = compose.activity.getString(R.string.request_dismiss_undo)
+            val contactDismissedLabel = compose.activity.getString(R.string.contact_request_dismissed)
+
+            compose.onNodeWithTag("contact-request-$peer").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithTag("dismiss-request-$peer").performScrollTo().performClick()
+            compose.onNodeWithTag("contact-request-$peer").assertDoesNotExist()
+            compose.waitUntil(3_000) {
+                compose.onAllNodesWithText(contactDismissedLabel).fetchSemanticsNodes().isNotEmpty()
+            }
+
+            restorationTester.emulateSavedInstanceStateRestore()
+
+            compose.onNodeWithTag("contact-request-$peer").assertDoesNotExist()
+            compose.waitUntil(3_000) {
+                compose.onAllNodesWithText(contactDismissedLabel).fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNodeWithText(undoLabel).performClick()
+            compose.onNodeWithTag("contact-request-$peer").performScrollTo().assertIsDisplayed()
+        } finally {
+            repository.logout()
         }
     }
 }

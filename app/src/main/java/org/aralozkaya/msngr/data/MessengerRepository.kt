@@ -637,6 +637,26 @@ class MessengerRepository(
                 }
             }
         }
+        repositoryScope.launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+            client.authoritativeContactRequests.collect { snapshot ->
+                if (snapshot == null) return@collect
+                synchronized(sessionLock) {
+                    if (!retired && mutableRequestAccount.value != null && matchesActiveSession(snapshot.account, snapshot.sessionToken)) {
+                        dismissedRequestStore.retainActiveContactRequests(snapshot.items)
+                    }
+                }
+            }
+        }
+        repositoryScope.launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+            client.authoritativeGroupInvitations.collect { snapshot ->
+                if (snapshot == null) return@collect
+                synchronized(sessionLock) {
+                    if (!retired && mutableRequestAccount.value != null && matchesActiveSession(snapshot.account, snapshot.sessionToken)) {
+                        dismissedRequestStore.retainActiveGroupInvitations(snapshot.items)
+                    }
+                }
+            }
+        }
     }
 
     private fun pruneResolvedMessageRequests(currentContacts: List<Contact>) {
@@ -789,6 +809,16 @@ class MessengerRepository(
                     historyStore.merge(client.messages.value)
                     if (activateRemembered?.invoke() == false) throw SessionUnavailableException("The selected account has changed.")
                     pruneResolvedMessageRequests(client.contacts.value)
+                    client.authoritativeContactRequests.value?.let { snapshot ->
+                        if (matchesActiveSession(snapshot.account, snapshot.sessionToken)) {
+                            dismissedRequestStore.retainActiveContactRequests(snapshot.items)
+                        }
+                    }
+                    client.authoritativeGroupInvitations.value?.let { snapshot ->
+                        if (matchesActiveSession(snapshot.account, snapshot.sessionToken)) {
+                            dismissedRequestStore.retainActiveGroupInvitations(snapshot.items)
+                        }
+                    }
                     val existingObserved = mutableObservedAccountMedia.value
                     if (existingObserved != null &&
                         existingObserved.account == account &&
@@ -1275,14 +1305,22 @@ class MessengerRepository(
         contactId.trim().lowercase(Locale.ROOT)
 
     fun blockContact(contactId: String) {
-        synchronized(sessionLock) {
+        val blockGeneration = synchronized(sessionLock) {
             if (!retired && mutableRequestAccount.value != null) {
                 messageRequestStore.remove(contactId)
-                dismissedRequestStore.clearContactRequest(contactId)
-            }
+                sessionGeneration
+            } else null
         }
         clearPendingNudgeShake(contactId)
-        repositoryScope.launch { runCatching { client.blockContact(contactId) } }
+        repositoryScope.launch {
+            if (runCatching { client.blockContact(contactId) }.isSuccess && blockGeneration != null) {
+                synchronized(sessionLock) {
+                    if (!retired && blockGeneration == sessionGeneration && mutableRequestAccount.value != null) {
+                        dismissedRequestStore.clearContactRequest(contactId)
+                    }
+                }
+            }
+        }
     }
 
     fun unblockContact(contactId: String) {

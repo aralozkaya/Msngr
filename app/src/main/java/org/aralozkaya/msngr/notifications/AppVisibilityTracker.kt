@@ -17,8 +17,9 @@ internal class AppVisibilityTracker(
     val foreground = mutableForeground.asStateFlow()
     @Volatile var activeConversationId: String? = null
         private set
-    @Volatile var isRequestsScreenActive: Boolean = false
-        private set
+    private var resumedRequestsScreens = 0
+    val isRequestsScreenActive: Boolean
+        @Synchronized get() = resumedRequestsScreens > 0
 
     val isForeground: Boolean
         @Synchronized get() = startedActivities > 0
@@ -51,11 +52,17 @@ internal class AppVisibilityTracker(
     override fun onActivityCreated(activity: Activity, state: Bundle?) = Unit
     override fun onActivityResumed(activity: Activity) {
         activeConversationId = (activity as? ChatActivity)?.notificationConversationId
-        isRequestsScreenActive = activity is RequestsActivity
+        if (activity is RequestsActivity) {
+            synchronized(this) { resumedRequestsScreens++ }
+        }
     }
     override fun onActivityPaused(activity: Activity) {
         activeConversationId = null
-        if (activity is RequestsActivity) isRequestsScreenActive = false
+        if (activity is RequestsActivity) {
+            synchronized(this) {
+                if (resumedRequestsScreens > 0) resumedRequestsScreens--
+            }
+        }
     }
     override fun onActivitySaveInstanceState(activity: Activity, state: Bundle) = Unit
     override fun onActivityDestroyed(activity: Activity) = Unit
