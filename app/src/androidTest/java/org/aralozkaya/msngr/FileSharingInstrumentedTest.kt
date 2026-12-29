@@ -2,6 +2,8 @@ package org.aralozkaya.msngr
 
 import android.app.Activity
 import android.os.Build
+import android.os.SystemClock
+import android.view.View
 import android.view.WindowManager
 import android.widget.EditText
 import androidx.test.filters.SdkSuppress
@@ -20,6 +22,7 @@ import androidx.compose.material3.Text
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.widthIn
@@ -42,6 +45,7 @@ import androidx.test.espresso.Espresso
 import androidx.test.espresso.action.ViewActions.click
 import androidx.test.espresso.matcher.ViewMatchers.withContentDescription
 import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -49,6 +53,7 @@ import android.graphics.Color
 import android.media.ExifInterface
 import android.net.Uri
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 import org.aralozkaya.msngr.data.*
 import org.aralozkaya.msngr.protocol.MsnDisplayPicture
 import org.aralozkaya.msngr.enums.Presence
@@ -604,6 +609,7 @@ class FileSharingInstrumentedTest {
         val share = mutableStateOf<PhotoShare?>(null)
         var launchedRequestCode = -1
         var launched = false
+        var focusAtLaunch: View? = null
         val registry = object : ActivityResultRegistry() {
             override fun <I, O> onLaunch(
                 requestCode: Int,
@@ -613,6 +619,7 @@ class FileSharingInstrumentedTest {
             ) {
                 launchedRequestCode = requestCode
                 launched = true
+                focusAtLaunch = compose.activity.window.decorView.findFocus()
             }
         }
         setChatScreenWithPhotoShare(share, registry)
@@ -626,6 +633,7 @@ class FileSharingInstrumentedTest {
         compose.waitForIdle()
 
         assertTrue("Expected photo picker contract to launch", launched)
+        assertFalse("Expected EditText focus cleared before picker launch", focusAtLaunch is EditText)
         compose.onNodeWithContentDescription("Message input").assertIsNotFocused()
         compose.runOnUiThread {
             assertFalse(
@@ -711,14 +719,54 @@ class FileSharingInstrumentedTest {
     @Test fun openingPhotoShareWhileImeIsMidAnimationDoesNotJumpAndKeepsImeHidden() {
         configureEdgeToEdgeResize()
         val share = mutableStateOf<PhotoShare?>(null)
-        setChatScreenWithPhotoShare(share)
+        val animatedImeBottom = AtomicInteger(0)
+        setChatScreenWithPhotoShare(
+            share = share,
+            onAnimatedImeBottom = { animatedImeBottom.set(it) },
+        )
         assertFalse("Expected IME initially hidden", imeVisible())
 
-        compose.onNodeWithContentDescription("Message input").performTouchInput { click() }
-        compose.waitUntil(5_000) { imeVisible() || imeBottomInset() > bottomSystemInset() }
-        val currentIme = imeBottomInset()
+        val finalImeHeight = openImeOnMessageInput()
+        compose.runOnUiThread {
+            val decorView = compose.activity.window.decorView
+            decorView.findFocus()?.clearFocus()
+            WindowCompat.getInsetsController(compose.activity.window, decorView)
+                .hide(WindowInsetsCompat.Type.ime())
+        }
+        compose.waitUntil(5_000) { !imeVisible() && imeBottomInset() == 0 && animatedImeBottom.get() == 0 }
+        compose.waitForIdle()
 
-        assertPhotoShareOpensWithoutImeJump(currentIme) {
+        val bottomInset = bottomSystemInset()
+        var midAnimationIme = 0
+        val observedHeights = mutableListOf<Int>()
+        compose.onNodeWithContentDescription("Message input").performTouchInput { click() }
+        val deadline = SystemClock.uptimeMillis() + 5_000L
+        compose.mainClock.autoAdvance = false
+        try {
+            while (SystemClock.uptimeMillis() < deadline) {
+                compose.mainClock.advanceTimeByFrame()
+                val liveAnimated = animatedImeBottom.get()
+                if (observedHeights.lastOrNull() != liveAnimated) {
+                    observedHeights.add(liveAnimated)
+                }
+                if (liveAnimated in (bottomInset + 1) until finalImeHeight) {
+                    midAnimationIme = liveAnimated
+                    break
+                }
+                if (liveAnimated >= finalImeHeight) {
+                    break
+                }
+                SystemClock.sleep(4)
+            }
+        } finally {
+            compose.mainClock.autoAdvance = true
+        }
+        assertTrue(
+            "Expected IME to reach a mid-animation height strictly between $bottomInset and $finalImeHeight, got $midAnimationIme (observed=$observedHeights)",
+            midAnimationIme in (bottomInset + 1) until finalImeHeight,
+        )
+
+        assertPhotoShareOpensWithoutImeJump(midAnimationIme) {
             compose.runOnUiThread {
                 share.value = PhotoShare("mid-anim-ime", false, PhotoShareStatus.Invited)
             }
@@ -772,14 +820,22 @@ class FileSharingInstrumentedTest {
         }
     }
 
+    @Composable
+    private fun ObserveAnimatedImeBottom(onBottomChanged: (Int) -> Unit) {
+        val bottom = WindowInsets.ime.getBottom(LocalDensity.current)
+        SideEffect { onBottomChanged(bottom) }
+    }
+
     private fun setChatScreenWithPhotoShare(
         share: MutableState<PhotoShare?>,
         registry: ActivityResultRegistry? = null,
         openPhotoShareRequest: State<Int>? = null,
+        onAnimatedImeBottom: ((Int) -> Unit)? = null,
     ) {
         compose.setContent {
             val content: @Composable () -> Unit = {
                 MsngrTheme {
+                    onAnimatedImeBottom?.let { ObserveAnimatedImeBottom(it) }
                     var draft by remember { mutableStateOf("") }
                     ChatScreen(
                         draft = draft,
