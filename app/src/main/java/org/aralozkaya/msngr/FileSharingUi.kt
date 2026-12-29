@@ -2,11 +2,14 @@
     androidx.compose.material3.ExperimentalMaterial3ExpressiveApi::class)
 package org.aralozkaya.msngr
 
+import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.ExifInterface
 import android.net.Uri
+import android.view.View
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -29,11 +32,16 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.focus.FocusManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.SoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.selected
@@ -41,6 +49,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.view.SoftwareKeyboardControllerCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -57,6 +68,31 @@ import java.security.MessageDigest
 
 private fun Context.sharingRepository() = (applicationContext as MsngrApplication).container.messengerRepository
 
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
+private fun hideKeyboardAndClearFocus(
+    view: View,
+    focusManager: FocusManager,
+    keyboardController: SoftwareKeyboardController?,
+    context: Context = view.context,
+) {
+    val activity = view.context.findActivity() ?: context.findActivity()
+    view.findFocus()?.clearFocus()
+    activity?.currentFocus?.clearFocus()
+    focusManager.clearFocus()
+    keyboardController?.hide()
+    val window = activity?.window
+    if (window != null) {
+        WindowCompat.getInsetsController(window, window.decorView).hide(WindowInsetsCompat.Type.ime())
+    } else {
+        SoftwareKeyboardControllerCompat(view).hide()
+    }
+}
+
 @Composable
 internal fun SharingMenu(
     contactId: String,
@@ -67,6 +103,9 @@ internal fun SharingMenu(
 ) {
     val context = LocalContext.current
     val resources = LocalResources.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val view = LocalView.current
     val scope = rememberCoroutineScope()
     var expanded by remember { mutableStateOf(false) }
     var gamesOpen by rememberSaveable(contactId) { mutableStateOf(false) }
@@ -119,7 +158,11 @@ internal fun SharingMenu(
                     shape = MenuDefaults.leadingItemShape,
                     enabled = enabled && photosEnabled,
                     modifier = Modifier.testTag("sharing_menu_photos"),
-                    onClick = { expanded = false; photos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+                    onClick = {
+                        expanded = false
+                        hideKeyboardAndClearFocus(view, focusManager, keyboardController, context)
+                        photos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    },
                 )
                 DropdownMenuItem(
                     text = { Text(stringResource(R.string.chat_share_menu_files_plural)) },
@@ -287,6 +330,9 @@ internal fun PhotoSharingHost(contactId: String, share: PhotoShare?,
 ) {
     val context = LocalContext.current
     val resources = LocalResources.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val view = LocalView.current
     val scope = rememberCoroutineScope()
     val ongoing = share?.status in listOf(PhotoShareStatus.Invited, PhotoShareStatus.Active)
     var visible by rememberSaveable(contactId, share?.id) {
@@ -347,6 +393,11 @@ internal fun PhotoSharingHost(contactId: String, share: PhotoShare?,
     }
     val saveRevision by context.receivedTransferStorage.revisions.collectAsState()
     if (share == null || closed) return
+    LaunchedEffect(visible) {
+        if (visible) {
+            hideKeyboardAndClearFocus(view, focusManager, keyboardController, context)
+        }
+    }
     val dismiss = {
         visible = false
         if (!ongoing) closed = true
@@ -359,7 +410,10 @@ internal fun PhotoSharingHost(contactId: String, share: PhotoShare?,
         state = rememberTooltipState(),
     ) {
         FloatingActionButton(
-            onClick = { visible = true },
+            onClick = {
+                hideKeyboardAndClearFocus(view, focusManager, keyboardController, context)
+                visible = true
+            },
             shape = FloatingActionButtonDefaults.shape,
             modifier = Modifier.animateFloatingActionButton(
                 visible = !visible,
@@ -390,8 +444,17 @@ internal fun PhotoSharingHost(contactId: String, share: PhotoShare?,
         }
     }
     if (!visible) return
-    ModalBottomSheet(onDismissRequest = dismiss, sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden,
-        enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded))) {
+    ModalBottomSheet(
+        onDismissRequest = dismiss,
+        sheetState = rememberBottomSheetState(
+            initialValue = SheetValue.Hidden,
+            enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+        ),
+        contentWindowInsets = {
+            WindowInsets.systemBars.union(WindowInsets.displayCutout)
+                .only(WindowInsetsSides.Bottom + WindowInsetsSides.Top)
+        },
+    ) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp).padding(bottom = 28.dp).testTag("photo_share"),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text(stringResource(R.string.chat_share_menu_photos), style = MaterialTheme.typography.headlineSmall)
