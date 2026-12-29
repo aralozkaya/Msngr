@@ -22,7 +22,6 @@ import androidx.compose.material3.Text
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.widthIn
@@ -46,6 +45,7 @@ import androidx.test.espresso.action.ViewActions.click
 import androidx.test.espresso.matcher.ViewMatchers.withContentDescription
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsAnimationCompat
 import androidx.core.view.WindowInsetsCompat
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -53,6 +53,7 @@ import android.graphics.Color
 import android.media.ExifInterface
 import android.net.Uri
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import org.aralozkaya.msngr.data.*
 import org.aralozkaya.msngr.protocol.MsnDisplayPicture
@@ -719,64 +720,102 @@ class FileSharingInstrumentedTest {
     @Test fun openingPhotoShareWhileImeIsMidAnimationDoesNotJumpAndKeepsImeHidden() {
         configureEdgeToEdgeResize()
         val share = mutableStateOf<PhotoShare?>(null)
-        val animatedImeBottom = AtomicInteger(0)
-        setChatScreenWithPhotoShare(
-            share = share,
-            onAnimatedImeBottom = { animatedImeBottom.set(it) },
-        )
+        setChatScreenWithPhotoShare(share)
         assertFalse("Expected IME initially hidden", imeVisible())
 
-        val finalImeHeight = openImeOnMessageInput()
+        val decorView = compose.activity.window.decorView
+        val imeAnimationActive = AtomicBoolean(false)
+        val liveImeAnimationBottom = AtomicInteger(0)
+        val animationCallback = object : WindowInsetsAnimationCompat.Callback(
+            DISPATCH_MODE_CONTINUE_ON_SUBTREE,
+        ) {
+            override fun onStart(
+                animation: WindowInsetsAnimationCompat,
+                bounds: WindowInsetsAnimationCompat.BoundsCompat,
+            ): WindowInsetsAnimationCompat.BoundsCompat {
+                if ((animation.typeMask and WindowInsetsCompat.Type.ime()) != 0) {
+                    imeAnimationActive.set(true)
+                }
+                return bounds
+            }
+
+            override fun onProgress(
+                insets: WindowInsetsCompat,
+                runningAnimations: MutableList<WindowInsetsAnimationCompat>,
+            ): WindowInsetsCompat {
+                if (runningAnimations.any { (it.typeMask and WindowInsetsCompat.Type.ime()) != 0 }) {
+                    liveImeAnimationBottom.set(insets.getInsets(WindowInsetsCompat.Type.ime()).bottom)
+                }
+                return insets
+            }
+
+            override fun onEnd(animation: WindowInsetsAnimationCompat) {
+                if ((animation.typeMask and WindowInsetsCompat.Type.ime()) != 0) {
+                    imeAnimationActive.set(false)
+                }
+            }
+        }
         compose.runOnUiThread {
-            val decorView = compose.activity.window.decorView
-            decorView.findFocus()?.clearFocus()
-            WindowCompat.getInsetsController(compose.activity.window, decorView)
-                .hide(WindowInsetsCompat.Type.ime())
+            ViewCompat.setWindowInsetsAnimationCallback(decorView, animationCallback)
         }
-        compose.waitUntil(5_000) { !imeVisible() && imeBottomInset() == 0 && animatedImeBottom.get() == 0 }
-        compose.waitForIdle()
-
-        val bottomInset = bottomSystemInset()
-        var midAnimationIme = 0
-        val observedHeights = mutableListOf<Int>()
-        compose.onNodeWithContentDescription("Message input").performTouchInput { click() }
-        val deadline = SystemClock.uptimeMillis() + 5_000L
-        compose.mainClock.autoAdvance = false
         try {
-            while (SystemClock.uptimeMillis() < deadline) {
-                compose.mainClock.advanceTimeByFrame()
-                val liveAnimated = animatedImeBottom.get()
-                if (observedHeights.lastOrNull() != liveAnimated) {
-                    observedHeights.add(liveAnimated)
-                }
-                if (liveAnimated in (bottomInset + 1) until finalImeHeight) {
-                    midAnimationIme = liveAnimated
-                    break
-                }
-                if (liveAnimated >= finalImeHeight) {
-                    break
-                }
-                SystemClock.sleep(4)
-            }
-        } finally {
-            compose.mainClock.autoAdvance = true
-        }
-        assertTrue(
-            "Expected IME to reach a mid-animation height strictly between $bottomInset and $finalImeHeight, got $midAnimationIme (observed=$observedHeights)",
-            midAnimationIme in (bottomInset + 1) until finalImeHeight,
-        )
-
-        assertPhotoShareOpensWithoutImeJump(midAnimationIme) {
+            val finalImeHeight = openImeOnMessageInput()
             compose.runOnUiThread {
-                share.value = PhotoShare("mid-anim-ime", false, PhotoShareStatus.Invited)
+                decorView.findFocus()?.clearFocus()
+                WindowCompat.getInsetsController(compose.activity.window, decorView)
+                    .hide(WindowInsetsCompat.Type.ime())
+            }
+            compose.waitUntil(5_000) { !imeVisible() && imeBottomInset() == 0 && !imeAnimationActive.get() }
+            compose.waitForIdle()
+            liveImeAnimationBottom.set(0)
+
+            val bottomInset = bottomSystemInset()
+            var insetAtTrigger = 0
+            var animationActiveAtTrigger = false
+            val observedHeights = mutableListOf<Int>()
+            compose.onNodeWithContentDescription("Message input").performTouchInput { click() }
+
+            assertPhotoShareOpensWithoutImeJump(finalImeHeight) {
+                val deadline = SystemClock.uptimeMillis() + 5_000L
+                while (SystemClock.uptimeMillis() < deadline) {
+                    compose.mainClock.advanceTimeByFrame()
+                    val liveInset = liveImeAnimationBottom.get()
+                    if (observedHeights.lastOrNull() != liveInset) {
+                        observedHeights.add(liveInset)
+                    }
+                    if (imeAnimationActive.get() && liveInset in (bottomInset + 1) until finalImeHeight) {
+                        break
+                    }
+                    if (!imeAnimationActive.get() && liveInset >= finalImeHeight) {
+                        break
+                    }
+                    SystemClock.sleep(4)
+                }
+                compose.runOnUiThread {
+                    animationActiveAtTrigger = imeAnimationActive.get()
+                    insetAtTrigger = liveImeAnimationBottom.get()
+                    share.value = PhotoShare("mid-anim-ime", false, PhotoShareStatus.Invited)
+                }
+                assertTrue(
+                    "Expected IME animation to still be active when triggering sheet open (inset=$insetAtTrigger, observed=$observedHeights)",
+                    animationActiveAtTrigger,
+                )
+                assertTrue(
+                    "Expected IME inset at trigger strictly between $bottomInset and $finalImeHeight, got $insetAtTrigger (observed=$observedHeights)",
+                    insetAtTrigger in (bottomInset + 1) until finalImeHeight,
+                )
+            }
+            compose.onNodeWithContentDescription("Message input").assertIsNotFocused()
+
+            compose.onNodeWithTag("photo_share").performTouchInput { swipeDown() }
+            compose.waitUntil(5_000) { compose.onAllNodesWithTag("photo_share").fetchSemanticsNodes().isEmpty() }
+            compose.waitForIdle()
+            assertFalse("IME must remain hidden after dismissing sheet opened mid-animation", imeVisible())
+        } finally {
+            compose.runOnUiThread {
+                ViewCompat.setWindowInsetsAnimationCallback(decorView, null)
             }
         }
-        compose.onNodeWithContentDescription("Message input").assertIsNotFocused()
-
-        compose.onNodeWithTag("photo_share").performTouchInput { swipeDown() }
-        compose.waitUntil(5_000) { compose.onAllNodesWithTag("photo_share").fetchSemanticsNodes().isEmpty() }
-        compose.waitForIdle()
-        assertFalse("IME must remain hidden after dismissing sheet opened mid-animation", imeVisible())
     }
 
     @Test fun openingPhotoShareOverEmoticonPanelSearchImeClearsSearchFocusAndAnchorsAtBottom() {
@@ -820,22 +859,14 @@ class FileSharingInstrumentedTest {
         }
     }
 
-    @Composable
-    private fun ObserveAnimatedImeBottom(onBottomChanged: (Int) -> Unit) {
-        val bottom = WindowInsets.ime.getBottom(LocalDensity.current)
-        SideEffect { onBottomChanged(bottom) }
-    }
-
     private fun setChatScreenWithPhotoShare(
         share: MutableState<PhotoShare?>,
         registry: ActivityResultRegistry? = null,
         openPhotoShareRequest: State<Int>? = null,
-        onAnimatedImeBottom: ((Int) -> Unit)? = null,
     ) {
         compose.setContent {
             val content: @Composable () -> Unit = {
                 MsngrTheme {
-                    onAnimatedImeBottom?.let { ObserveAnimatedImeBottom(it) }
                     var draft by remember { mutableStateOf("") }
                     ChatScreen(
                         draft = draft,
