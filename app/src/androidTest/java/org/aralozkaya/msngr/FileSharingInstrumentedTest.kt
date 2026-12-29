@@ -1,9 +1,17 @@
 package org.aralozkaya.msngr
 
+import android.app.Activity
 import android.os.Build
+import android.view.WindowManager
+import android.widget.EditText
 import androidx.test.filters.SdkSuppress
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.LocalActivityResultRegistryOwner
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.ActivityResultRegistry
+import androidx.activity.result.ActivityResultRegistryOwner
+import androidx.activity.result.contract.ActivityResultContract
+import androidx.core.app.ActivityOptionsCompat
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Button
 import androidx.compose.material3.OutlinedTextField
@@ -545,5 +553,361 @@ class FileSharingInstrumentedTest {
             File(area, name).outputStream().use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
             image.recycle()
         }
+    }
+
+    @Test fun reopeningMinimizedPhotosWhileKeyboardIsOpenDoesNotJumpAndKeepsImeHidden() {
+        configureEdgeToEdgeResize()
+        val share = mutableStateOf<PhotoShare?>(PhotoShare("reopen-ime", false, PhotoShareStatus.Active))
+        setChatScreenWithPhotoShare(share)
+        compose.onNodeWithTag("photo_share").performTouchInput { swipeDown() }
+        compose.waitUntil(5_000) { compose.onAllNodesWithTag("photo_share").fetchSemanticsNodes().isEmpty() }
+        compose.onNodeWithTag("reopen_photo_share").assertIsDisplayed()
+
+        val imeHeight = openImeOnMessageInput()
+        compose.onNodeWithTag("reopen_photo_share").assertIsDisplayed()
+
+        assertPhotoShareOpensWithoutImeJump(imeHeight) {
+            compose.onNodeWithTag("reopen_photo_share").performClick()
+        }
+        compose.onNodeWithContentDescription("Message input").assertIsNotFocused()
+
+        compose.onNodeWithTag("photo_share").performTouchInput { swipeDown() }
+        compose.waitUntil(5_000) { compose.onAllNodesWithTag("photo_share").fetchSemanticsNodes().isEmpty() }
+        compose.onNodeWithTag("reopen_photo_share").assertIsDisplayed()
+        compose.waitForIdle()
+        assertFalse("IME must remain hidden after minimizing Photos sheet", imeVisible())
+        compose.onNodeWithContentDescription("Message input").assertIsNotFocused()
+    }
+
+    @Test fun openingPhotoShareDirectlyWhileKeyboardIsOpenAnchorsAtBottomAndClosesIme() {
+        configureEdgeToEdgeResize()
+        val share = mutableStateOf<PhotoShare?>(null)
+        setChatScreenWithPhotoShare(share)
+
+        val imeHeight = openImeOnMessageInput()
+
+        assertPhotoShareOpensWithoutImeJump(imeHeight) {
+            compose.runOnUiThread {
+                share.value = PhotoShare("direct-ime", false, PhotoShareStatus.Invited)
+            }
+        }
+        compose.onNodeWithContentDescription("Message input").assertIsNotFocused()
+
+        compose.onNodeWithTag("photo_share").performTouchInput { swipeDown() }
+        compose.waitUntil(5_000) { compose.onAllNodesWithTag("photo_share").fetchSemanticsNodes().isEmpty() }
+        compose.waitForIdle()
+        assertFalse("IME must remain hidden after dismissing directly opened Photos sheet", imeVisible())
+    }
+
+    @Test fun sharingMenuPhotosClearsFocusAndHidesImeBeforeLaunchingPicker() {
+        configureEdgeToEdgeResize()
+        val share = mutableStateOf<PhotoShare?>(null)
+        var launchedRequestCode = -1
+        var launched = false
+        val registry = object : ActivityResultRegistry() {
+            override fun <I, O> onLaunch(
+                requestCode: Int,
+                contract: ActivityResultContract<I, O>,
+                input: I,
+                options: ActivityOptionsCompat?,
+            ) {
+                launchedRequestCode = requestCode
+                launched = true
+            }
+        }
+        setChatScreenWithPhotoShare(share, registry)
+
+        val imeHeight = openImeOnMessageInput()
+        compose.onNodeWithContentDescription("Message input").assertIsFocused()
+
+        compose.onNodeWithContentDescription("Share or start an activity").performClick()
+        compose.onNodeWithTag("sharing_menu_photos").assertIsDisplayed().performClick()
+        compose.waitUntil(5_000) { launched && !imeVisible() }
+        compose.waitForIdle()
+
+        assertTrue("Expected photo picker contract to launch", launched)
+        compose.onNodeWithContentDescription("Message input").assertIsNotFocused()
+        compose.runOnUiThread {
+            assertFalse(
+                "Expected EditText focus to be cleared before picker return",
+                compose.activity.window.decorView.findFocus() is EditText,
+            )
+        }
+
+        compose.runOnIdle { registry.dispatchResult(launchedRequestCode, Activity.RESULT_CANCELED, null) }
+        compose.waitForIdle()
+        assertFalse("IME must stay hidden when picker returns cancelled", imeVisible())
+        compose.onNodeWithContentDescription("Message input").assertIsNotFocused()
+
+        assertPhotoShareOpensWithoutImeJump(imeHeight) {
+            compose.runOnUiThread {
+                share.value = PhotoShare("picked-ime", true, PhotoShareStatus.Active)
+            }
+        }
+    }
+
+    @Test fun populatedPhotoCarouselReopensWithoutImeJumpAndRecoversTypingAfterDismiss() {
+        configureEdgeToEdgeResize()
+        val files = carouselFixtures()
+        val photos = files.take(2).mapIndexed { index, file ->
+            val metadata = MsnDisplayPicture.create("peer@example.test", file.readBytes(), 15)
+            SharedPhoto("carousel-ime-$index", "photo-$index.png", "hash", metadata, metadata, file.absolutePath)
+        }
+        val share = mutableStateOf<PhotoShare?>(
+            PhotoShare("carousel-ime", false, PhotoShareStatus.Active, photos, photos.first().id),
+        )
+        try {
+            setChatScreenWithPhotoShare(share)
+            compose.waitUntil(5_000) { compose.onAllNodesWithTag("photo_carousel").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("photo_share").performTouchInput { swipeDown() }
+            compose.waitUntil(5_000) { compose.onAllNodesWithTag("photo_share").fetchSemanticsNodes().isEmpty() }
+            compose.onNodeWithTag("reopen_photo_share").assertIsDisplayed()
+
+            val imeHeight = openImeOnMessageInput()
+
+            assertPhotoShareOpensWithoutImeJump(imeHeight) {
+                compose.onNodeWithTag("reopen_photo_share").performClick()
+            }
+            compose.onNodeWithTag("photo_carousel").assertIsDisplayed()
+            compose.onNodeWithText("photo-0.png").assertIsDisplayed()
+            compose.onNodeWithContentDescription("Message input").assertIsNotFocused()
+
+            compose.onNodeWithTag("photo_share").performTouchInput { swipeDown() }
+            compose.waitUntil(5_000) { compose.onAllNodesWithTag("photo_share").fetchSemanticsNodes().isEmpty() }
+            compose.waitForIdle()
+            assertFalse("IME must remain hidden after minimizing populated Photos sheet", imeVisible())
+            compose.onNodeWithContentDescription("Message input").assertIsNotFocused()
+
+            // Post-dismissal typing recovery: tapping message input must still reopen the IME normally.
+            val recoveredImeHeight = openImeOnMessageInput()
+            assertTrue("Expected IME to reopen on tap after Photos sheet dismissal", recoveredImeHeight > bottomSystemInset())
+        } finally {
+            files.forEach { it.delete() }
+        }
+    }
+
+    @Test fun openPhotoShareRequestOpensStoppedSheetWithoutImeJump() {
+        configureEdgeToEdgeResize()
+        val share = mutableStateOf<PhotoShare?>(PhotoShare("stopped-req", false, PhotoShareStatus.Stopped))
+        val openRequest = mutableIntStateOf(0)
+        setChatScreenWithPhotoShare(share, openPhotoShareRequest = openRequest)
+        compose.onNodeWithTag("photo_share").assertDoesNotExist()
+        compose.onNodeWithTag("reopen_photo_share").assertDoesNotExist()
+
+        val imeHeight = openImeOnMessageInput()
+
+        assertPhotoShareOpensWithoutImeJump(imeHeight) {
+            compose.runOnUiThread {
+                openRequest.intValue++
+            }
+        }
+        compose.onNodeWithContentDescription("Message input").assertIsNotFocused()
+        compose.onNodeWithText("Close").performScrollTo().performClick()
+        compose.waitUntil(5_000) { compose.onAllNodesWithTag("photo_share").fetchSemanticsNodes().isEmpty() }
+        compose.waitForIdle()
+        assertFalse("IME must stay hidden after closing requested Photos sheet", imeVisible())
+    }
+
+    @Test fun openingPhotoShareWhileImeIsMidAnimationDoesNotJumpAndKeepsImeHidden() {
+        configureEdgeToEdgeResize()
+        val share = mutableStateOf<PhotoShare?>(null)
+        setChatScreenWithPhotoShare(share)
+        assertFalse("Expected IME initially hidden", imeVisible())
+
+        compose.onNodeWithContentDescription("Message input").performTouchInput { click() }
+        compose.waitUntil(5_000) { imeVisible() || imeBottomInset() > bottomSystemInset() }
+        val currentIme = imeBottomInset()
+
+        assertPhotoShareOpensWithoutImeJump(currentIme) {
+            compose.runOnUiThread {
+                share.value = PhotoShare("mid-anim-ime", false, PhotoShareStatus.Invited)
+            }
+        }
+        compose.onNodeWithContentDescription("Message input").assertIsNotFocused()
+
+        compose.onNodeWithTag("photo_share").performTouchInput { swipeDown() }
+        compose.waitUntil(5_000) { compose.onAllNodesWithTag("photo_share").fetchSemanticsNodes().isEmpty() }
+        compose.waitForIdle()
+        assertFalse("IME must remain hidden after dismissing sheet opened mid-animation", imeVisible())
+    }
+
+    @Test fun openingPhotoShareOverEmoticonPanelSearchImeClearsSearchFocusAndAnchorsAtBottom() {
+        configureEdgeToEdgeResize()
+        val share = mutableStateOf<PhotoShare?>(null)
+        setChatScreenWithPhotoShare(share)
+
+        compose.onNodeWithTag(EMOTICON_MODE_BUTTON_TAG).performClick()
+        compose.waitUntil(5_000) { compose.onAllNodesWithTag(EMOTICON_PICKER_TAG).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag(EMOTICON_PICKER_TAG).assertIsDisplayed()
+
+        val searchHint = compose.activity.getString(R.string.emoticon_search_hint)
+        Espresso.onView(withContentDescription(searchHint)).perform(click())
+        compose.waitUntil(5_000) { imeVisible() && imeBottomInset() > bottomSystemInset() }
+        compose.waitForIdle()
+        val imeHeight = imeBottomInset()
+
+        assertPhotoShareOpensWithoutImeJump(imeHeight) {
+            compose.runOnUiThread {
+                share.value = PhotoShare("over-emoticon-ime", false, PhotoShareStatus.Invited)
+            }
+        }
+        compose.runOnUiThread {
+            assertFalse(
+                "Expected emoticon search EditText focus to be cleared",
+                compose.activity.window.decorView.findFocus() is EditText,
+            )
+        }
+
+        compose.onNodeWithTag("photo_share").performTouchInput { swipeDown() }
+        compose.waitUntil(5_000) { compose.onAllNodesWithTag("photo_share").fetchSemanticsNodes().isEmpty() }
+        compose.waitForIdle()
+        assertFalse("IME must remain hidden after dismissing Photos sheet over EmoticonPanel", imeVisible())
+    }
+
+    private fun configureEdgeToEdgeResize() {
+        compose.runOnUiThread {
+            compose.activity.enableEdgeToEdge()
+            @Suppress("DEPRECATION")
+            compose.activity.window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        }
+    }
+
+    private fun setChatScreenWithPhotoShare(
+        share: MutableState<PhotoShare?>,
+        registry: ActivityResultRegistry? = null,
+        openPhotoShareRequest: State<Int>? = null,
+    ) {
+        compose.setContent {
+            val content: @Composable () -> Unit = {
+                MsngrTheme {
+                    var draft by remember { mutableStateOf("") }
+                    ChatScreen(
+                        draft = draft,
+                        onDraftChange = { draft = it },
+                        contact = Contact(
+                            "photo-ime-peer",
+                            "Photo sharing",
+                            "peer@example.test",
+                            Presence.Online,
+                            clientCapabilities = org.aralozkaya.msngr.protocol.Msnp18Protocol.CLIENT_ID,
+                            extendedCapabilities = org.aralozkaya.msngr.protocol.Msnp18Protocol.EXTENDED_CAPABILITIES.toLong(),
+                        ),
+                        messages = listOf(
+                            ChatMessage(
+                                1,
+                                "photo-ime-peer",
+                                MessageAuthor.Contact,
+                                "Share a photo",
+                                System.currentTimeMillis(),
+                            ),
+                        ),
+                        isHistoryLoaded = true,
+                        canLoadOlderMessages = false,
+                        isTyping = false,
+                        onBack = {},
+                        onSendMessage = { _, _ -> },
+                        onRetryMessage = {},
+                        onSendTyping = {},
+                        onSendNudge = {},
+                        onLoadOlderMessages = {},
+                        photoShare = share.value,
+                        openPhotoShareRequest = openPhotoShareRequest?.value ?: 0,
+                    )
+                }
+            }
+            if (registry != null) {
+                CompositionLocalProvider(
+                    LocalActivityResultRegistryOwner provides object : ActivityResultRegistryOwner {
+                        override val activityResultRegistry: ActivityResultRegistry = registry
+                    },
+                ) { content() }
+            } else {
+                content()
+            }
+        }
+    }
+
+    private fun rootWindowInsets(): WindowInsetsCompat? =
+        ViewCompat.getRootWindowInsets(compose.activity.window.decorView)
+
+    private fun imeVisible(): Boolean =
+        rootWindowInsets()?.isVisible(WindowInsetsCompat.Type.ime()) == true
+
+    private fun imeBottomInset(): Int =
+        rootWindowInsets()?.getInsets(WindowInsetsCompat.Type.ime())?.bottom ?: 0
+
+    private fun bottomSystemInset(): Int =
+        rootWindowInsets()?.getInsets(
+            WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout(),
+        )?.bottom ?: 0
+
+    private fun openImeOnMessageInput(): Int {
+        Espresso.onView(withContentDescription("Message input")).perform(click())
+        compose.waitUntil(5_000) { imeVisible() && imeBottomInset() > 0 }
+        compose.waitForIdle()
+        val imeHeight = imeBottomInset()
+        val minExpectedIme = with(compose.density) { 100.dp.toPx() }
+        assertTrue(
+            "Expected software keyboard height ($imeHeight px) to exceed nav inset (${bottomSystemInset()} px) + 100dp",
+            imeHeight > bottomSystemInset() + minExpectedIme,
+        )
+        return imeHeight
+    }
+
+    private fun assertPhotoShareOpensWithoutImeJump(imeHeightPx: Int, triggerOpen: () -> Unit) {
+        var minTop = Float.POSITIVE_INFINITY
+        var minBottom = Float.POSITIVE_INFINITY
+        var stableFrames = 0
+        var lastTop = Float.NaN
+        var lastBottom = Float.NaN
+        compose.mainClock.autoAdvance = false
+        try {
+            triggerOpen()
+            var frames = 0
+            while (frames++ < 180) {
+                compose.mainClock.advanceTimeByFrame()
+                val bounds = compose.onAllNodesWithTag("photo_share").fetchSemanticsNodes()
+                    .firstOrNull()?.boundsInRoot ?: continue
+                if (bounds.top < minTop) minTop = bounds.top
+                if (bounds.bottom < minBottom) minBottom = bounds.bottom
+                if (bounds.top == lastTop && bounds.bottom == lastBottom && !imeVisible()) {
+                    if (++stableFrames >= 5) break
+                } else {
+                    stableFrames = 0
+                }
+                lastTop = bounds.top
+                lastBottom = bounds.bottom
+            }
+        } finally {
+            compose.mainClock.autoAdvance = true
+        }
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithTag("photo_share").fetchSemanticsNodes().firstOrNull()?.boundsInRoot?.let { bounds ->
+                if (bounds.top < minTop) minTop = bounds.top
+                if (bounds.bottom < minBottom) minBottom = bounds.bottom
+            }
+            !imeVisible() && compose.onAllNodesWithTag("photo_share").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.waitForIdle()
+        compose.onNodeWithTag("photo_share").assertIsDisplayed()
+        val settledNode = compose.onNodeWithTag("photo_share").fetchSemanticsNode()
+        val settledBounds = settledNode.boundsInRoot
+        val dialogRootHeight = compose.activity.window.decorView.height.toFloat()
+        val expectedBottom = dialogRootHeight - bottomSystemInset()
+        assertEquals(
+            "Photo sheet should settle at the bottom system inset instead of IME height ($imeHeightPx px)",
+            expectedBottom,
+            settledBounds.bottom,
+            4f,
+        )
+        val springTolerance = with(compose.density) { 40.dp.toPx() }
+        assertTrue(
+            "Photo sheet jumped above settled top during opening (minTop=$minTop, settledTop=${settledBounds.top}, imeHeight=$imeHeightPx)",
+            minTop >= settledBounds.top - springTolerance,
+        )
+        assertTrue(
+            "Photo sheet jumped above settled bottom during opening (minBottom=$minBottom, settledBottom=${settledBounds.bottom}, imeHeight=$imeHeightPx)",
+            minBottom >= settledBounds.bottom - springTolerance,
+        )
     }
 }
