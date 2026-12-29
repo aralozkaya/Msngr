@@ -13,6 +13,7 @@ internal fun accountStorageKey(email: String): String = email.normalizedAccountE
 /** User preferences share the same account boundary as remembered credentials. */
 internal object AccountPreferences {
     const val CONTACT_LIST = "msngr_contact_list"
+    const val DISMISSED_REQUESTS = "msngr_dismissed_requests"
 
     private val names = listOf(
         "msngr_profile",
@@ -26,6 +27,7 @@ internal object AccountPreferences {
         "msngr_in_app_notifications",
         "msngr_categories",
         CONTACT_LIST,
+        DISMISSED_REQUESTS,
         "background_delivery",
     )
 
@@ -49,6 +51,7 @@ internal object AccountPreferences {
         if (account == null || account.email.isBlank()) return
         names.forEach { name -> forAccount(context, name, account).edit { clear() } }
         OwnDisplayPictureStore.clear(context, account)
+        (context.applicationContext as? MsngrApplication)?.dismissedRequestStore?.clearAccount(account.storageId)
     }
 
     /** Shared and email-only preferences cannot prove which service originally saved them. */
@@ -71,5 +74,6 @@ internal object AccountPreferences {
         TransferPrefs.reload(context)
         CategoryPrefs.reload(context)
         org.aralozkaya.msngr.notifications.InAppNotificationPrefs.reload(context)
+        (context.applicationContext as? MsngrApplication)?.dismissedRequestStore?.reloadSelectedAccount()
     }
 }

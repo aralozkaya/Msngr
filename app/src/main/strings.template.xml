@@ -333,6 +333,20 @@
     <!-- Note: "you/your" is singular (single person; polite "siz" in UI, "sen" in casual chat/games) -->
     <!-- Reference (en): Sent you a message. -->
     <string name="message_request_fallback_preview_you_singular"></string>
+    <!-- Reference (en): Undo -->
+    <string name="request_dismiss_undo"></string>
+    <!-- Reference (en): Dismiss contact request -->
+    <string name="contact_request_dismiss"></string>
+    <!-- Reference (en): Dismiss group invitation -->
+    <string name="group_invitation_dismiss"></string>
+    <!-- Reference (en): Dismiss message request -->
+    <string name="message_request_dismiss"></string>
+    <!-- Reference (en): Contact request dismissed -->
+    <string name="contact_request_dismissed"></string>
+    <!-- Reference (en): Group invitation dismissed -->
+    <string name="group_invitation_dismissed"></string>
+    <!-- Reference (en): Message request dismissed -->
+    <string name="message_request_dismissed"></string>
 
     <!-- Notifications and connection service -->
     <!-- Note: plural text variant (identical to singular in Turkish after a number) -->

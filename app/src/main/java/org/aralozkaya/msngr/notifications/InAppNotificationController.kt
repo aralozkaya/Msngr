@@ -18,6 +18,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
+private val REQUEST_BANNER_TYPES = setOf(
+    InAppNotificationType.ContactRequest,
+    InAppNotificationType.GroupInvitation,
+    InAppNotificationType.MessageRequest,
+)
+
 internal data class InAppNotification(
     val type: InAppNotificationType,
     val title: String,
@@ -51,6 +57,7 @@ internal class InAppNotificationController(
     fun show(notification: InAppNotification) {
         scope.launch {
             if (!visibility.isForeground) return@launch
+            if (visibility.isRequestsScreenActive && notification.type in REQUEST_BANNER_TYPES) return@launch
             val isOpenConversation = isOpenConversation(notification.contactId)
             if (isOpenConversation && notification.type != InAppNotificationType.Nudge) return@launch
             val settings = InAppNotificationPrefs.read(context)

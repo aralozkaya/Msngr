@@ -170,6 +170,13 @@
     <string name="message_requests_title_plural">Mesaj istekleri</string>
     <!-- Note: "you/your" is singular (single person; polite "siz" in UI, "sen" in casual chat/games) -->
     <string name="message_request_fallback_preview_you_singular">Size bir mesaj gönderdi.</string>
+    <string name="request_dismiss_undo">Geri al</string>
+    <string name="contact_request_dismiss">Kişi isteğini kapat</string>
+    <string name="group_invitation_dismiss">Grup davetini kapat</string>
+    <string name="message_request_dismiss">Mesaj isteğini kapat</string>
+    <string name="contact_request_dismissed">Kişi isteği kapatıldı</string>
+    <string name="group_invitation_dismissed">Grup daveti kapatıldı</string>
+    <string name="message_request_dismissed">Mesaj isteği kapatıldı</string>
 
     <!-- Notifications and connection service -->
     <!-- Note: plural text variant (identical to singular in Turkish after a number) -->

@@ -6,6 +6,7 @@ import android.os.Bundle
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.aralozkaya.msngr.ChatActivity
+import org.aralozkaya.msngr.RequestsActivity
 
 internal class AppVisibilityTracker(
     private val onForegroundChanged: (Boolean) -> Unit = {},
@@ -15,6 +16,8 @@ internal class AppVisibilityTracker(
     private val mutableForeground = MutableStateFlow(false)
     val foreground = mutableForeground.asStateFlow()
     @Volatile var activeConversationId: String? = null
+        private set
+    @Volatile var isRequestsScreenActive: Boolean = false
         private set
 
     val isForeground: Boolean
@@ -48,8 +51,12 @@ internal class AppVisibilityTracker(
     override fun onActivityCreated(activity: Activity, state: Bundle?) = Unit
     override fun onActivityResumed(activity: Activity) {
         activeConversationId = (activity as? ChatActivity)?.notificationConversationId
+        isRequestsScreenActive = activity is RequestsActivity
     }
-    override fun onActivityPaused(activity: Activity) { activeConversationId = null }
+    override fun onActivityPaused(activity: Activity) {
+        activeConversationId = null
+        if (activity is RequestsActivity) isRequestsScreenActive = false
+    }
     override fun onActivitySaveInstanceState(activity: Activity, state: Bundle) = Unit
     override fun onActivityDestroyed(activity: Activity) = Unit
 }
