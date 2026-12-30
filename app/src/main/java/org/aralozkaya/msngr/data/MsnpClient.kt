@@ -46,6 +46,7 @@ interface MsnpClient {
     val sessions: StateFlow<List<AccountSession>> get() = emptyAccountSessions
     val contactRequests: StateFlow<List<ContactRequest>> get() = emptyContactRequests
     val groupInvitations: StateFlow<List<GroupInvitation>> get() = emptyGroupInvitations
+    val providesAuthoritativeRequestSnapshots: Boolean get() = false
     val authoritativeContactRequests: StateFlow<AuthoritativeRequestSnapshot<ContactRequest>?> get() = emptyAuthoritativeContactRequests
     val authoritativeGroupInvitations: StateFlow<AuthoritativeRequestSnapshot<GroupInvitation>?> get() = emptyAuthoritativeGroupInvitations
     val categories: StateFlow<List<ContactCategory>> get() = emptyCategories

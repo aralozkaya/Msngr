@@ -377,6 +377,7 @@ internal class LiveMsnp18Client(
     override val categories = mutableCategories.asStateFlow()
     override val contactRequests = mutableContactRequests.asStateFlow()
     override val groupInvitations = mutableGroupInvitations.asStateFlow()
+    override val providesAuthoritativeRequestSnapshots: Boolean get() = true
     override val authoritativeContactRequests = mutableAuthoritativeContactRequests.asStateFlow()
     override val authoritativeGroupInvitations = mutableAuthoritativeGroupInvitations.asStateFlow()
     override val messages = mutableMessages.asStateFlow()

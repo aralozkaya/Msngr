@@ -1404,13 +1404,37 @@ class MessengerRepository(
         }
     }
 
+    private fun reconcileGroupInvitationDismissals() {
+        if (client.providesAuthoritativeRequestSnapshots) {
+            client.authoritativeGroupInvitations.value?.let { snapshot ->
+                if (matchesActiveSession(snapshot.account, snapshot.sessionToken)) {
+                    dismissedRequestStore.retainActiveGroupInvitations(snapshot.items)
+                }
+            }
+        } else {
+            dismissedRequestStore.retainActiveGroupInvitations(client.groupInvitations.value)
+        }
+    }
+
+    private fun reconcileContactRequestDismissals() {
+        if (client.providesAuthoritativeRequestSnapshots) {
+            client.authoritativeContactRequests.value?.let { snapshot ->
+                if (matchesActiveSession(snapshot.account, snapshot.sessionToken)) {
+                    dismissedRequestStore.retainActiveContactRequests(snapshot.items)
+                }
+            }
+        } else {
+            dismissedRequestStore.retainActiveContactRequests(client.contactRequests.value)
+        }
+    }
+
     suspend fun refreshGroupInvitations(): Result<Unit> {
         val generation = synchronized(sessionLock) { sessionGeneration }
         return signedInOperation { client.refreshGroupInvitations() }.also { result ->
             if (result.isSuccess) {
                 synchronized(sessionLock) {
                     if (!retired && generation == sessionGeneration && mutableRequestAccount.value != null) {
-                        dismissedRequestStore.retainActiveGroupInvitations(client.groupInvitations.value)
+                        reconcileGroupInvitationDismissals()
                     }
                 }
             }
@@ -1459,7 +1483,7 @@ class MessengerRepository(
             if (result.isSuccess) {
                 synchronized(sessionLock) {
                     if (!retired && generation == sessionGeneration && mutableRequestAccount.value != null) {
-                        dismissedRequestStore.retainActiveContactRequests(client.contactRequests.value)
+                        reconcileContactRequestDismissals()
                     }
                 }
             }

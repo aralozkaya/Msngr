@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.aralozkaya.msngr.data.AddressBookSnapshot
+import org.aralozkaya.msngr.data.AuthoritativeRequestSnapshot
 import org.aralozkaya.msngr.data.Contact
 import org.aralozkaya.msngr.data.ContactRequest
 import org.aralozkaya.msngr.data.DismissedRequestStore
@@ -1127,6 +1128,107 @@ class DismissedRequestsTest {
         )
         malformed.forEach { bad ->
             assertNull(saver.restore(bad))
+        }
+    }
+
+    @Test
+    fun remoteSignOutAfterRefreshDoesNotDeleteSavedDismissals(): Unit = runBlocking {
+        val contactReq = ContactRequest(peer, "Pending/1", "Peer")
+        val groupInv = GroupInvitation(groupId, "Weekend plans", "friend@example.test", "Friend", "Join us")
+        val account = AccountIdentity.forServer(owner, config, useMockServer = true)
+
+        // Part A: Authoritative client simulating endRemoteSession clearing raw lists & token before SignedOut is handled.
+        val scopeA = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val mockA = MockMsnp18Client(signInDelayMillis = 0L, contactRequestDelayMillis = 0L)
+        val sessionTokenRef = AtomicReference<Any?>(Any())
+        val rawContacts = MutableStateFlow(listOf(contactReq))
+        val rawGroups = MutableStateFlow(listOf(groupInv))
+        val authContacts = MutableStateFlow<AuthoritativeRequestSnapshot<ContactRequest>?>(
+            AuthoritativeRequestSnapshot(listOf(contactReq), 1L, account, sessionTokenRef.get()),
+        )
+        val authGroups = MutableStateFlow<AuthoritativeRequestSnapshot<GroupInvitation>?>(
+            AuthoritativeRequestSnapshot(listOf(groupInv), 1L, account, sessionTokenRef.get()),
+        )
+        val authClient = object : MsnpClient by mockA {
+            override val providesAuthoritativeRequestSnapshots: Boolean get() = true
+            override val activeSessionToken: Any? get() = sessionTokenRef.get()
+            override val contactRequests = rawContacts
+            override val groupInvitations = rawGroups
+            override val authoritativeContactRequests = authContacts
+            override val authoritativeGroupInvitations = authGroups
+            override suspend fun refreshContactRequests() {
+                // Simulate endRemoteSession wiping raw lists, authoritative snapshot, and session token.
+                authContacts.value = null
+                rawContacts.value = emptyList()
+                sessionTokenRef.set(null)
+            }
+            override suspend fun refreshGroupInvitations() {
+                authGroups.value = null
+                rawGroups.value = emptyList()
+                sessionTokenRef.set(null)
+            }
+        }
+        val dismissedStoreA = DismissedRequestStore()
+        val repoA = MessengerRepository(
+            client = authClient,
+            scope = scopeA,
+            useMockServer = true,
+            dismissedRequestStore = dismissedStoreA,
+        )
+        try {
+            repoA.signIn(SignInRequest(owner, "mock-only", config)).getOrThrow()
+            assertTrue(repoA.dismissContactRequest(contactReq))
+            assertTrue(repoA.dismissGroupInvitation(groupInv))
+            assertEquals(mapOf(peer to "Pending/1"), dismissedStoreA.state.value.contactRequests)
+            assertEquals(1, dismissedStoreA.state.value.groupInvitations.size)
+
+            repoA.refreshContactRequests().getOrThrow()
+            repoA.refreshGroupInvitations().getOrThrow()
+
+            // Cleared lists from remote sign-out MUST NOT prune saved dismissals.
+            assertEquals(mapOf(peer to "Pending/1"), dismissedStoreA.state.value.contactRequests)
+            assertEquals(1, dismissedStoreA.state.value.groupInvitations.size)
+        } finally {
+            repoA.logout()
+            scopeA.cancel()
+        }
+
+        // Part B: Non-authoritative client fallback still prunes withdrawn requests from raw lists.
+        val scopeB = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val mockB = MockMsnp18Client(signInDelayMillis = 0L, contactRequestDelayMillis = 0L)
+        val rawContactsB = MutableStateFlow(listOf(contactReq))
+        val rawGroupsB = MutableStateFlow(listOf(groupInv))
+        val fallbackClient = object : MsnpClient by mockB {
+            override val providesAuthoritativeRequestSnapshots: Boolean get() = false
+            override val contactRequests = rawContactsB
+            override val groupInvitations = rawGroupsB
+            override suspend fun refreshContactRequests() {
+                rawContactsB.value = emptyList()
+            }
+            override suspend fun refreshGroupInvitations() {
+                rawGroupsB.value = emptyList()
+            }
+        }
+        val dismissedStoreB = DismissedRequestStore()
+        val repoB = MessengerRepository(
+            client = fallbackClient,
+            scope = scopeB,
+            useMockServer = true,
+            dismissedRequestStore = dismissedStoreB,
+        )
+        try {
+            repoB.signIn(SignInRequest(owner, "mock-only", config)).getOrThrow()
+            assertTrue(repoB.dismissContactRequest(contactReq))
+            assertTrue(repoB.dismissGroupInvitation(groupInv))
+
+            repoB.refreshContactRequests().getOrThrow()
+            repoB.refreshGroupInvitations().getOrThrow()
+
+            assertTrue(dismissedStoreB.state.value.contactRequests.isEmpty())
+            assertTrue(dismissedStoreB.state.value.groupInvitations.isEmpty())
+        } finally {
+            repoB.logout()
+            scopeB.cancel()
         }
     }
 }
