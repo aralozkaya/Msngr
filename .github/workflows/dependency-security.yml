@@ -43,7 +43,7 @@ jobs:
       - name: Resolve app and test dependencies
         run: bash ./gradlew --no-daemon :app:writeDependencyInventory
       - name: Scan resolved Maven dependencies, bundled libraries, and Ruffle's Rust dependencies
-        uses: google/osv-scanner-action/osv-scanner-action@a2b667c3c1f146327c5e3ec33cc24173895ae77e # v2.8.0
+        uses: google/osv-scanner-action/osv-scanner-action@b063649de1d90608953d3544d68935524358a428 # v2.8.1
         with:
           scan-args: |-
             --format=json
