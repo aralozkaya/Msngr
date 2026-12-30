@@ -5,6 +5,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -267,8 +268,11 @@ class DismissedRequestsTest {
                 repository.messageRequestInbox.first { it.requests.size == 1 }
             }
 
-            // Dismiss contact request: hidden from repository flows/inbox, untouched on client/contacts.
+            // Dismiss contact request: hidden from repository flows/inbox, untouched on client/contacts, notifies banner clear once.
+            readNotifications.clear()
             assertTrue(repository.dismissContactRequest(contactReq))
+            assertFalse(repository.dismissContactRequest(contactReq))
+            assertEquals(listOf(peer), readNotifications.toList())
             assertTrue(repository.contactRequests.value.isEmpty())
             withTimeout(2_000) {
                 repository.contactRequestInbox.first { it.requests.isEmpty() }
@@ -276,8 +280,11 @@ class DismissedRequestsTest {
             assertEquals(listOf(contactReq), client.contactRequests.value)
             assertTrue(repository.contacts.value.none { it.id == peer })
 
-            // Dismiss group invitation: hidden from repository flows/inbox, untouched on client/contacts.
+            // Dismiss group invitation: hidden from repository flows/inbox, untouched on client/contacts, notifies banner clear once.
+            readNotifications.clear()
             assertTrue(repository.dismissGroupInvitation(groupInv))
+            assertFalse(repository.dismissGroupInvitation(groupInv))
+            assertEquals(listOf(groupId), readNotifications.toList())
             assertTrue(repository.groupInvitations.value.isEmpty())
             withTimeout(2_000) {
                 repository.groupInvitationInbox.first { it.invitations.isEmpty() }
@@ -939,8 +946,140 @@ class DismissedRequestsTest {
     }
 
     @Test
+    fun stalledBackgroundRefreshFromPreviousAccountDoesNotPruneNewAccountDismissals(): Unit = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val transport = DismissLiveTransport()
+        val persistedContacts = mutableMapOf<String, MutableMap<String, String>>()
+        val persistedGroups = mutableMapOf<String, MutableMap<String, String>>()
+        val dismissedStore = DismissedRequestStore(
+            loadAccount = { account ->
+                DismissedRequestsSnapshot(
+                    contactRequests = persistedContacts[account]?.toMap().orEmpty(),
+                    groupInvitations = persistedGroups[account]?.toMap().orEmpty(),
+                )
+            },
+            writeContactRequest = { account, key, membershipId ->
+                val map = persistedContacts.getOrPut(account) { mutableMapOf() }
+                if (membershipId == null) map.remove(key) else map[key] = membershipId
+            },
+            writeGroupInvitation = { account, key, fingerprint ->
+                val map = persistedGroups.getOrPut(account) { mutableMapOf() }
+                if (fingerprint == null) map.remove(key) else map[key] = fingerprint
+            },
+            clearAccountStorage = { account ->
+                persistedContacts.remove(account)
+                persistedGroups.remove(account)
+            },
+        )
+        val accountA = "account-a@example.test"
+        val accountB = "account-b@example.test"
+        val initialReq = ContactRequest(peer, "Pending/1", "Peer")
+        val initialInv = GroupInvitation(groupId, "Weekend plans", "friend@example.test", "Friend", "Join us")
+        val gateA = CompletableDeferred<Unit>()
+        val fetchAStarted = CompletableDeferred<Unit>()
+        val blockNextFetchForA = AtomicBoolean(false)
+        val membershipGateA = CompletableDeferred<Unit>()
+        val membershipAStarted = CompletableDeferred<Unit>()
+        val blockNextMembershipsForA = AtomicBoolean(false)
+
+        val client = LiveMsnp18Client(
+            scope = scope,
+            transport = transport,
+            authenticateSso = { _, _, _, _, _ -> SsoToken("ticket", "proof", "contacts", "storage") },
+            fetchStorageProfile = { _, _ -> StorageProfile() },
+            fetchAddressBook = { _, _, email ->
+                if (email.equals(accountA, ignoreCase = true) && blockNextFetchForA.getAndSet(false)) {
+                    fetchAStarted.complete(Unit)
+                    gateA.await()
+                    AddressBookSnapshot(
+                        contacts = emptyList(),
+                        circleTicket = "signed",
+                        contactRequests = emptyList(),
+                        groupInvitations = emptyList(),
+                    )
+                } else {
+                    AddressBookSnapshot(
+                        contacts = emptyList(),
+                        circleTicket = "signed",
+                        contactRequests = listOf(initialReq),
+                        groupInvitations = listOf(initialInv),
+                    )
+                }
+            },
+            fetchMessengerMemberships = { _, _, email ->
+                if (email.equals(accountA, ignoreCase = true) && blockNextMembershipsForA.getAndSet(false)) {
+                    membershipAStarted.complete(Unit)
+                    membershipGateA.await()
+                    MessengerMemberships(emptyList(), emptyList())
+                } else {
+                    MessengerMemberships(emptyList(), listOf(initialReq))
+                }
+            },
+        )
+        val repository = MessengerRepository(
+            client = client,
+            scope = scope,
+            useMockServer = false,
+            dismissedRequestStore = dismissedStore,
+        )
+        try {
+            // 1. Account A starts refreshGroupInvitations() which stalls in fetchAddressBook.
+            repository.signIn(SignInRequest(accountA, "test-only", config)).getOrThrow()
+            blockNextFetchForA.set(true)
+            val stalledGroupRefresh = async(Dispatchers.Default) {
+                runCatching { client.refreshGroupInvitations() }
+            }
+            withTimeout(5_000) { fetchAStarted.await() }
+
+            // Switch to account B while A's fetch is still in flight; dismiss both on B.
+            repository.logout()
+            repository.signIn(SignInRequest(accountB, "test-only", config)).getOrThrow()
+            assertTrue(repository.dismissContactRequest(initialReq))
+            assertTrue(repository.dismissGroupInvitation(initialInv))
+            assertEquals(mapOf(peer to "Pending/1"), dismissedStore.state.value.contactRequests)
+            assertEquals(1, dismissedStore.state.value.groupInvitations.size)
+
+            // Completing A's stalled group refresh with empty lists must NOT prune B's dismissals.
+            gateA.complete(Unit)
+            stalledGroupRefresh.await()
+            delay(100)
+            assertEquals(mapOf(peer to "Pending/1"), dismissedStore.state.value.contactRequests)
+            assertEquals(1, dismissedStore.state.value.groupInvitations.size)
+            assertTrue(repository.contactRequests.value.isEmpty())
+            assertTrue(repository.groupInvitations.value.isEmpty())
+
+            // 2. Account A starts refreshContactRequests() which stalls in fetchMessengerMemberships.
+            repository.logout()
+            repository.signIn(SignInRequest(accountA, "test-only", config)).getOrThrow()
+            blockNextMembershipsForA.set(true)
+            val stalledContactRefresh = async(Dispatchers.Default) {
+                runCatching { client.refreshContactRequests() }
+            }
+            withTimeout(5_000) { membershipAStarted.await() }
+
+            repository.logout()
+            repository.signIn(SignInRequest(accountB, "test-only", config)).getOrThrow()
+            assertEquals(mapOf(peer to "Pending/1"), dismissedStore.state.value.contactRequests)
+            assertEquals(1, dismissedStore.state.value.groupInvitations.size)
+
+            membershipGateA.complete(Unit)
+            stalledContactRefresh.await()
+            delay(100)
+            assertEquals(mapOf(peer to "Pending/1"), dismissedStore.state.value.contactRequests)
+            assertEquals(1, dismissedStore.state.value.groupInvitations.size)
+            assertTrue(repository.contactRequests.value.isEmpty())
+            assertTrue(repository.groupInvitations.value.isEmpty())
+        } finally {
+            gateA.complete(Unit)
+            membershipGateA.complete(Unit)
+            repository.logout()
+            scope.cancel()
+        }
+    }
+
+    @Test
     fun pendingRequestDismissalUndoSaverRoundTripsAllVariantsAndRejectsMalformedData() {
-        val scope = SaverScope { value -> value == null || value is String }
+        val scope = SaverScope { value -> value is String }
         val saver = PendingRequestDismissalUndoSaver
         val cases = listOf(
             null,

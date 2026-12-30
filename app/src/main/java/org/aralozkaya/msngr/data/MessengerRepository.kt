@@ -1485,9 +1485,13 @@ class MessengerRepository(
         }
     }
 
-    fun dismissContactRequest(request: ContactRequest): Boolean = synchronized(sessionLock) {
-        if (retired || mutableRequestAccount.value == null) return false
-        dismissedRequestStore.dismissContactRequest(request)
+    fun dismissContactRequest(request: ContactRequest): Boolean {
+        val dismissed = synchronized(sessionLock) {
+            if (retired || mutableRequestAccount.value == null) return false
+            dismissedRequestStore.dismissContactRequest(request)
+        }
+        if (dismissed) onConversationRead(request.id)
+        return dismissed
     }
 
     fun restoreContactRequest(request: ContactRequest): Boolean = synchronized(sessionLock) {
@@ -1500,9 +1504,13 @@ class MessengerRepository(
         dismissedRequestStore.restoreContactRequest(request)
     }
 
-    fun dismissGroupInvitation(invitation: GroupInvitation): Boolean = synchronized(sessionLock) {
-        if (retired || mutableRequestAccount.value == null) return false
-        dismissedRequestStore.dismissGroupInvitation(invitation)
+    fun dismissGroupInvitation(invitation: GroupInvitation): Boolean {
+        val dismissed = synchronized(sessionLock) {
+            if (retired || mutableRequestAccount.value == null) return false
+            dismissedRequestStore.dismissGroupInvitation(invitation)
+        }
+        if (dismissed) onConversationRead(invitation.id)
+        return dismissed
     }
 
     fun restoreGroupInvitation(invitation: GroupInvitation): Boolean = synchronized(sessionLock) {
