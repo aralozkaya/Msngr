@@ -1634,7 +1634,7 @@ class LiveMsnp18ClientContractTest {
         )
         try {
             client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
-            val pictureChanged = async(start = CoroutineStart.UNDISPATCHED) {
+            val ubxProcessed = async(start = CoroutineStart.UNDISPATCHED) {
                 client.events.first { it is MessengerEvent.OwnDisplayPictureChanged }
             }
             notification.deliver(
@@ -1653,16 +1653,20 @@ class LiveMsnp18ClientContractTest {
                         ).toByteArray(),
                 ),
             )
+            withTimeout(1_000) {
+                client.sessions.first { it.size == 3 }
+                ubxProcessed.await()
+            }
+            val pictureChanged = async(start = CoroutineStart.UNDISPATCHED) {
+                client.events.first { it is MessengerEvent.OwnDisplayPictureChanged }
+            }
             notification.deliver(
                 MsnpCommand(
                     verb = "NLN",
                     parameters = listOf("NLN", "1:$email", "You", Msnp18Protocol.CLIENT_IDENTITY, desktopMetadata.toEncodedValue()),
                 ),
             )
-            withTimeout(1_000) {
-                client.sessions.first { it.size == 3 }
-                pictureChanged.await()
-            }
+            withTimeout(1_000) { pictureChanged.await() }
             val fetched = withTimeout(3_000) { client.fetchOwnDisplayPicture() }
             assertTrue(fetched.fetched)
             assertArrayEquals(gif, fetched.bytes)
@@ -1706,7 +1710,7 @@ class LiveMsnp18ClientContractTest {
         )
         try {
             client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
-            val clearedEvent = async(start = CoroutineStart.UNDISPATCHED) {
+            val ubxProcessed = async(start = CoroutineStart.UNDISPATCHED) {
                 client.events.first { it is MessengerEvent.OwnDisplayPictureChanged }
             }
             notification.deliver(
@@ -1722,17 +1726,24 @@ class LiveMsnp18ClientContractTest {
                         ).toByteArray(),
                 ),
             )
+            withTimeout(1_000) {
+                client.sessions.first { it.size == 3 }
+                ubxProcessed.await()
+            }
+            val clearedEvent = async(start = CoroutineStart.UNDISPATCHED) {
+                client.events.first { it is MessengerEvent.OwnDisplayPictureChanged }
+            }
             notification.deliver(
                 MsnpCommand(
                     verb = "NLN",
                     parameters = listOf("NLN", "1:$email;{$siblingAGuid}", "You", Msnp18Protocol.CLIENT_IDENTITY, "0"),
                 ),
             )
-            withTimeout(1_000) {
-                client.sessions.first { it.size == 3 }
-                clearedEvent.await()
-            }
+            withTimeout(1_000) { clearedEvent.await() }
             // Sibling A signs out while sibling B stays online.
+            val signOutUbxProcessed = async(start = CoroutineStart.UNDISPATCHED) {
+                client.events.first { it is MessengerEvent.OwnDisplayPictureChanged }
+            }
             notification.deliver(
                 MsnpCommand(
                     verb = "UBX",
@@ -1745,7 +1756,10 @@ class LiveMsnp18ClientContractTest {
                         ).toByteArray(),
                 ),
             )
-            withTimeout(1_000) { client.sessions.first { it.size == 2 } }
+            withTimeout(1_000) {
+                client.sessions.first { it.size == 2 }
+                signOutUbxProcessed.await()
+            }
             val fetched = withTimeout(1_000) { client.fetchOwnDisplayPicture() }
             assertTrue(fetched.fetched)
             assertArrayEquals(storagePng, fetched.bytes)
@@ -1901,7 +1915,7 @@ class LiveMsnp18ClientContractTest {
         }
         try {
             client.signIn(SignInRequest(email, password, serverConfig)).getOrThrow()
-            val pictureChanged = async(start = CoroutineStart.UNDISPATCHED) {
+            val ubxProcessed = async(start = CoroutineStart.UNDISPATCHED) {
                 client.events.first { it is MessengerEvent.OwnDisplayPictureChanged }
             }
             notification.deliver(
@@ -1911,16 +1925,20 @@ class LiveMsnp18ClientContractTest {
                     payload = "<Data><EndpointData id=\"{$ownGuid}\"/><EndpointData id=\"{$siblingGuid}\"/></Data>".toByteArray(),
                 ),
             )
+            withTimeout(1_000) {
+                client.sessions.first { it.size == 2 }
+                ubxProcessed.await()
+            }
+            val pictureChanged = async(start = CoroutineStart.UNDISPATCHED) {
+                client.events.first { it is MessengerEvent.OwnDisplayPictureChanged }
+            }
             notification.deliver(
                 MsnpCommand(
                     verb = "NLN",
                     parameters = listOf("NLN", "1:$email", "You", Msnp18Protocol.CLIENT_IDENTITY, desktopMetadata.toEncodedValue()),
                 ),
             )
-            withTimeout(1_000) {
-                client.sessions.first { it.size == 2 }
-                pictureChanged.await()
-            }
+            withTimeout(1_000) { pictureChanged.await() }
             val result = kotlinx.coroutines.withTimeoutOrNull(250L) { client.fetchOwnDisplayPicture() }
             assertNull(result)
             assertTrue(connectionLostEvents.isEmpty())
