@@ -279,6 +279,7 @@ class MessengerRepository(
     private val messageRequestStore: MessageRequestStore = MessageRequestStore(),
     private val onOwnPresenceChanged: (AccountIdentity, Presence) -> Unit = { _, _ -> },
     private val onReconnected: suspend (MessengerRepository, AccountIdentity, UserProfileSnapshot) -> Unit = { _, _, _ -> },
+    private val dismissedRequestStore: DismissedRequestStore = DismissedRequestStore(),
 ) {
     private val repositoryScope = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]))
     private var nicknameJob: Job? = null
@@ -364,8 +365,22 @@ class MessengerRepository(
         mutablePendingWinks.update { if (it[contactId]?.id == id) it - contactId else it }
     }
     val pendingNudgeShakes: StateFlow<Set<String>> = mutablePendingNudgeShakes.asStateFlow()
-    val contactRequests: StateFlow<List<ContactRequest>> = client.contactRequests
-    val groupInvitations: StateFlow<List<GroupInvitation>> = client.groupInvitations
+    val contactRequests: StateFlow<List<ContactRequest>> = combine(
+        client.contactRequests,
+        dismissedRequestStore.state,
+    ) { requests, dismissed ->
+        requests.filterNot {
+            dismissed.contactRequests[it.id.trim().lowercase(Locale.ROOT)] == it.membershipId
+        }
+    }.stateIn(repositoryScope + Dispatchers.Unconfined, SharingStarted.Eagerly, client.contactRequests.value)
+    val groupInvitations: StateFlow<List<GroupInvitation>> = combine(
+        client.groupInvitations,
+        dismissedRequestStore.state,
+    ) { invitations, dismissed ->
+        invitations.filterNot {
+            dismissed.groupInvitations[it.id.trim().lowercase(Locale.ROOT)] == groupInvitationFingerprint(it)
+        }
+    }.stateIn(repositoryScope + Dispatchers.Unconfined, SharingStarted.Eagerly, client.groupInvitations.value)
     val categories: StateFlow<List<ContactCategory>> = client.categories
     val messageRequests: StateFlow<List<MessageRequest>> = combine(
         messageRequestStore.requests,
@@ -384,10 +399,10 @@ class MessengerRepository(
             }
             .sortedByDescending { it.timestampMillis }
     }.stateIn(repositoryScope + Dispatchers.Unconfined, SharingStarted.Eagerly, emptyList())
-    val groupInvitationInbox: StateFlow<GroupInvitationInbox> = combine(client.groupInvitations, mutableRequestAccount) { invitations, account ->
+    val groupInvitationInbox: StateFlow<GroupInvitationInbox> = combine(groupInvitations, mutableRequestAccount) { invitations, account ->
         GroupInvitationInbox(account, if (account == null) emptyList() else invitations)
     }.stateIn(repositoryScope, SharingStarted.Eagerly, GroupInvitationInbox())
-    val contactRequestInbox: StateFlow<ContactRequestInbox> = combine(client.contactRequests, mutableRequestAccount) { requests, account ->
+    val contactRequestInbox: StateFlow<ContactRequestInbox> = combine(contactRequests, mutableRequestAccount) { requests, account ->
         ContactRequestInbox(account, if (account == null) emptyList() else requests)
     }.stateIn(repositoryScope, SharingStarted.Eagerly, ContactRequestInbox())
     val messageRequestInbox: StateFlow<MessageRequestInbox> = combine(messageRequests, mutableRequestAccount) { requests, account ->
@@ -622,6 +637,26 @@ class MessengerRepository(
                 }
             }
         }
+        repositoryScope.launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+            client.authoritativeContactRequests.collect { snapshot ->
+                if (snapshot == null) return@collect
+                synchronized(sessionLock) {
+                    if (!retired && mutableRequestAccount.value != null && matchesActiveSession(snapshot.account, snapshot.sessionToken)) {
+                        dismissedRequestStore.retainActiveContactRequests(snapshot.items)
+                    }
+                }
+            }
+        }
+        repositoryScope.launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+            client.authoritativeGroupInvitations.collect { snapshot ->
+                if (snapshot == null) return@collect
+                synchronized(sessionLock) {
+                    if (!retired && mutableRequestAccount.value != null && matchesActiveSession(snapshot.account, snapshot.sessionToken)) {
+                        dismissedRequestStore.retainActiveGroupInvitations(snapshot.items)
+                    }
+                }
+            }
+        }
     }
 
     private fun pruneResolvedMessageRequests(currentContacts: List<Contact>) {
@@ -630,6 +665,14 @@ class MessengerRepository(
                 messageRequestStore.remove(contact.id)
                 if (!contact.email.equals(contact.id, ignoreCase = true)) {
                     messageRequestStore.remove(contact.email)
+                }
+            }
+            if (contact.isGroup) {
+                dismissedRequestStore.clearGroupInvitation(contact.id)
+            } else if (contact.isForwardListContact || contact.isBlocked) {
+                dismissedRequestStore.clearContactRequest(contact.id)
+                if (!contact.email.equals(contact.id, ignoreCase = true)) {
+                    dismissedRequestStore.clearContactRequest(contact.email)
                 }
             }
         }
@@ -761,10 +804,21 @@ class MessengerRepository(
                     draftStore.selectAccount(account.storageId)
                     styleStore.selectAccount(account.storageId)
                     messageRequestStore.selectAccount(account.storageId)
+                    dismissedRequestStore.selectAccount(account.storageId)
                     historyStore.selectAccount(account.storageId)
                     historyStore.merge(client.messages.value)
                     if (activateRemembered?.invoke() == false) throw SessionUnavailableException("The selected account has changed.")
                     pruneResolvedMessageRequests(client.contacts.value)
+                    client.authoritativeContactRequests.value?.let { snapshot ->
+                        if (matchesActiveSession(snapshot.account, snapshot.sessionToken)) {
+                            dismissedRequestStore.retainActiveContactRequests(snapshot.items)
+                        }
+                    }
+                    client.authoritativeGroupInvitations.value?.let { snapshot ->
+                        if (matchesActiveSession(snapshot.account, snapshot.sessionToken)) {
+                            dismissedRequestStore.retainActiveGroupInvitations(snapshot.items)
+                        }
+                    }
                     val existingObserved = mutableObservedAccountMedia.value
                     if (existingObserved != null &&
                         existingObserved.account == account &&
@@ -1251,19 +1305,26 @@ class MessengerRepository(
         contactId.trim().lowercase(Locale.ROOT)
 
     fun blockContact(contactId: String) {
-        messageRequestStore.remove(contactId)
+        val blockGeneration = synchronized(sessionLock) {
+            if (!retired && mutableRequestAccount.value != null) {
+                messageRequestStore.remove(contactId)
+                sessionGeneration
+            } else null
+        }
         clearPendingNudgeShake(contactId)
-        repositoryScope.launch { runCatching { client.blockContact(contactId) } }
+        repositoryScope.launch {
+            if (runCatching { client.blockContact(contactId) }.isSuccess && blockGeneration != null) {
+                synchronized(sessionLock) {
+                    if (!retired && blockGeneration == sessionGeneration && mutableRequestAccount.value != null) {
+                        dismissedRequestStore.clearContactRequest(contactId)
+                    }
+                }
+            }
+        }
     }
 
     fun unblockContact(contactId: String) {
         repositoryScope.launch { runCatching { client.unblockContact(contactId) } }
-    }
-
-    private fun removeMessageRequestIfCurrent(generation: Long, identifier: String) {
-        synchronized(sessionLock) {
-            if (generation == sessionGeneration) messageRequestStore.remove(identifier)
-        }
     }
 
     suspend fun addContact(email: String, message: String = ""): Result<Unit> {
@@ -1271,13 +1332,22 @@ class MessengerRepository(
         return signedInOperation("Sign in before adding a contact.") {
             client.addContact(email, message)
         }.also { result ->
-            if (result.isSuccess) removeMessageRequestIfCurrent(generation, email)
+            if (result.isSuccess) {
+                synchronized(sessionLock) {
+                    if (!retired && generation == sessionGeneration && mutableRequestAccount.value != null) {
+                        messageRequestStore.remove(email)
+                        dismissedRequestStore.clearContactRequest(email)
+                    }
+                }
+            }
         }
     }
 
     suspend fun addContactFromConversation(email: String): Result<Unit> {
         val normalized = email.trim().lowercase(Locale.ROOT)
-        val pendingRequest = contactRequests.value.firstOrNull { it.id == normalized }
+        val pendingRequest = client.contactRequests.value.firstOrNull {
+            it.id.trim().lowercase(Locale.ROOT) == normalized
+        }
         return if (pendingRequest != null) {
             respondToContactRequest(pendingRequest.id, accept = true, block = false)
         } else {
@@ -1317,13 +1387,72 @@ class MessengerRepository(
         }
     }
     suspend fun inviteGroupMembers(groupId: String, emails: List<String>, message: String = ""): Result<Unit> = signedInOperation { client.inviteGroupMembers(groupId, emails, message) }
-    suspend fun leaveGroup(groupId: String): Result<Unit> = signedInOperation {
-        client.leaveGroup(groupId)
-        clearPendingNudgeShake(groupId)
-        onConversationRead(groupId)
+    suspend fun leaveGroup(groupId: String): Result<Unit> {
+        val generation = synchronized(sessionLock) { sessionGeneration }
+        return signedInOperation {
+            client.leaveGroup(groupId)
+            clearPendingNudgeShake(groupId)
+            onConversationRead(groupId)
+        }.also { result ->
+            if (result.isSuccess) {
+                synchronized(sessionLock) {
+                    if (!retired && generation == sessionGeneration && mutableRequestAccount.value != null) {
+                        dismissedRequestStore.clearGroupInvitation(groupId)
+                    }
+                }
+            }
+        }
     }
-    suspend fun refreshGroupInvitations(): Result<Unit> = signedInOperation { client.refreshGroupInvitations() }
-    suspend fun respondToGroupInvitation(groupId: String, accept: Boolean): Result<Unit> = signedInOperation { client.respondToGroupInvitation(groupId, accept) }
+
+    private fun reconcileGroupInvitationDismissals() {
+        if (client.providesAuthoritativeRequestSnapshots) {
+            client.authoritativeGroupInvitations.value?.let { snapshot ->
+                if (matchesActiveSession(snapshot.account, snapshot.sessionToken)) {
+                    dismissedRequestStore.retainActiveGroupInvitations(snapshot.items)
+                }
+            }
+        } else {
+            dismissedRequestStore.retainActiveGroupInvitations(client.groupInvitations.value)
+        }
+    }
+
+    private fun reconcileContactRequestDismissals() {
+        if (client.providesAuthoritativeRequestSnapshots) {
+            client.authoritativeContactRequests.value?.let { snapshot ->
+                if (matchesActiveSession(snapshot.account, snapshot.sessionToken)) {
+                    dismissedRequestStore.retainActiveContactRequests(snapshot.items)
+                }
+            }
+        } else {
+            dismissedRequestStore.retainActiveContactRequests(client.contactRequests.value)
+        }
+    }
+
+    suspend fun refreshGroupInvitations(): Result<Unit> {
+        val generation = synchronized(sessionLock) { sessionGeneration }
+        return signedInOperation { client.refreshGroupInvitations() }.also { result ->
+            if (result.isSuccess) {
+                synchronized(sessionLock) {
+                    if (!retired && generation == sessionGeneration && mutableRequestAccount.value != null) {
+                        reconcileGroupInvitationDismissals()
+                    }
+                }
+            }
+        }
+    }
+
+    suspend fun respondToGroupInvitation(groupId: String, accept: Boolean): Result<Unit> {
+        val generation = synchronized(sessionLock) { sessionGeneration }
+        return signedInOperation { client.respondToGroupInvitation(groupId, accept) }.also { result ->
+            if (result.isSuccess) {
+                synchronized(sessionLock) {
+                    if (!retired && generation == sessionGeneration && mutableRequestAccount.value != null) {
+                        dismissedRequestStore.clearGroupInvitation(groupId)
+                    }
+                }
+            }
+        }
+    }
 
     private suspend fun <T> signedInOperation(
         signInMessage: String = "Sign in before updating groups.",
@@ -1346,8 +1475,20 @@ class MessengerRepository(
             onConversationRead(contactId)
         }
 
-    suspend fun refreshContactRequests(): Result<Unit> =
-        signedInOperation("Sign in to load contact requests.") { client.refreshContactRequests() }
+    suspend fun refreshContactRequests(): Result<Unit> {
+        val generation = synchronized(sessionLock) { sessionGeneration }
+        return signedInOperation("Sign in to load contact requests.") {
+            client.refreshContactRequests()
+        }.also { result ->
+            if (result.isSuccess) {
+                synchronized(sessionLock) {
+                    if (!retired && generation == sessionGeneration && mutableRequestAccount.value != null) {
+                        reconcileContactRequestDismissals()
+                    }
+                }
+            }
+        }
+    }
 
     suspend fun refreshBlockedContacts(): Result<Unit> =
         signedInOperation("Sign in to load blocked contacts.") { client.refreshBlockedContacts() }
@@ -1357,8 +1498,75 @@ class MessengerRepository(
         return signedInOperation("Sign in before responding to a contact request.") {
             client.respondToContactRequest(requestId, accept, block)
         }.also { result ->
-            if (result.isSuccess && (accept || block)) removeMessageRequestIfCurrent(generation, requestId)
+            if (result.isSuccess) {
+                synchronized(sessionLock) {
+                    if (!retired && generation == sessionGeneration && mutableRequestAccount.value != null) {
+                        if (accept || block) messageRequestStore.remove(requestId)
+                        dismissedRequestStore.clearContactRequest(requestId)
+                    }
+                }
+            }
         }
+    }
+
+    fun dismissContactRequest(request: ContactRequest): Boolean {
+        val dismissed = synchronized(sessionLock) {
+            if (retired || mutableRequestAccount.value == null) return false
+            dismissedRequestStore.dismissContactRequest(request)
+        }
+        if (dismissed) onConversationRead(request.id)
+        return dismissed
+    }
+
+    fun restoreContactRequest(request: ContactRequest): Boolean = synchronized(sessionLock) {
+        if (retired || mutableRequestAccount.value == null) return false
+        val normalizedId = request.id.trim().lowercase(Locale.ROOT)
+        val stillActive = client.contactRequests.value.any {
+            it.id.trim().lowercase(Locale.ROOT) == normalizedId && it.membershipId == request.membershipId
+        }
+        if (!stillActive) return false
+        dismissedRequestStore.restoreContactRequest(request)
+    }
+
+    fun dismissGroupInvitation(invitation: GroupInvitation): Boolean {
+        val dismissed = synchronized(sessionLock) {
+            if (retired || mutableRequestAccount.value == null) return false
+            dismissedRequestStore.dismissGroupInvitation(invitation)
+        }
+        if (dismissed) onConversationRead(invitation.id)
+        return dismissed
+    }
+
+    fun restoreGroupInvitation(invitation: GroupInvitation): Boolean = synchronized(sessionLock) {
+        if (retired || mutableRequestAccount.value == null) return false
+        val normalizedId = invitation.id.trim().lowercase(Locale.ROOT)
+        val fingerprint = groupInvitationFingerprint(invitation)
+        val stillActive = client.groupInvitations.value.any {
+            it.id.trim().lowercase(Locale.ROOT) == normalizedId && groupInvitationFingerprint(it) == fingerprint
+        }
+        if (!stillActive) return false
+        dismissedRequestStore.restoreGroupInvitation(invitation)
+    }
+
+    fun dismissMessageRequest(contactId: String): MessageRequest? {
+        val removed = synchronized(sessionLock) {
+            if (retired || mutableRequestAccount.value == null) return null
+            messageRequestStore.remove(contactId)
+        } ?: return null
+        onConversationRead(removed.conversationId)
+        return removed
+    }
+
+    fun restoreMessageRequest(request: MessageRequest): Boolean = synchronized(sessionLock) {
+        if (retired || mutableRequestAccount.value == null) return false
+        val currentContacts = client.contacts.value
+        val existing = currentContacts.firstOrNull { it.id.equals(request.conversationId, ignoreCase = true) }
+            ?: currentContacts.firstOrNull { it.id.equals(request.id, ignoreCase = true) }
+            ?: currentContacts.firstOrNull { it.email.trim().equals(request.id, ignoreCase = true) }
+        if (!isOutsideContactList(request.conversationId, existing) || existing?.isBlocked == true) {
+            return false
+        }
+        messageRequestStore.restore(request)
     }
 
     fun markRead(contactId: String, dismissNotification: Boolean = true) {
@@ -1452,6 +1660,7 @@ class MessengerRepository(
         draftStore.deselectAccount()
         styleStore.deselectAccount()
         messageRequestStore.deselectAccount()
+        dismissedRequestStore.deselectAccount()
     }
 
     internal fun retireIfIdle(): Boolean {

@@ -192,6 +192,9 @@ internal class LiveMsnp18Client(
     private val mutableCategories = MutableStateFlow<List<ContactCategory>>(emptyList())
     private val mutableContactRequests = MutableStateFlow<List<ContactRequest>>(emptyList())
     private val mutableGroupInvitations = MutableStateFlow<List<GroupInvitation>>(emptyList())
+    private val authoritativeSnapshotSequence = AtomicLong(0L)
+    private val mutableAuthoritativeContactRequests = MutableStateFlow<AuthoritativeRequestSnapshot<ContactRequest>?>(null)
+    private val mutableAuthoritativeGroupInvitations = MutableStateFlow<AuthoritativeRequestSnapshot<GroupInvitation>?>(null)
     private var favoriteCategoryGuid: String? = null
     private var localCategoryOverlay: Map<String, Set<String>> = emptyMap()
     // Escargot's personal roster may lag behind successful create/join responses until reconnect.
@@ -374,6 +377,9 @@ internal class LiveMsnp18Client(
     override val categories = mutableCategories.asStateFlow()
     override val contactRequests = mutableContactRequests.asStateFlow()
     override val groupInvitations = mutableGroupInvitations.asStateFlow()
+    override val providesAuthoritativeRequestSnapshots: Boolean get() = true
+    override val authoritativeContactRequests = mutableAuthoritativeContactRequests.asStateFlow()
+    override val authoritativeGroupInvitations = mutableAuthoritativeGroupInvitations.asStateFlow()
     override val messages = mutableMessages.asStateFlow()
     override val typing = mutableTyping.asStateFlow()
     override val events = mutableEvents.asSharedFlow()
@@ -646,11 +652,21 @@ internal class LiveMsnp18Client(
         socialTicket = token.socialTicket
         currentDisplayName = addressBook.ownerDisplayName?.takeIf(String::isNotBlank)
             ?: storageProfile?.displayName?.takeIf(String::isNotBlank) ?: email.substringBefore('@')
-        if (!addressBook.failedBlockedLookup) mutableContactRequests.value = addressBook.contactRequests
-        mutableGroupInvitations.value = addressBook.groupInvitations
+        val signInAccount = AccountIdentity.forServer(email, request.serverConfig, false)
+        val sessionToken = connection.sessionToken
+        if (!addressBook.failedBlockedLookup) updateContactRequests(addressBook.contactRequests, signInAccount, sessionToken)
+        updateGroupInvitations(addressBook.groupInvitations, signInAccount, sessionToken)
         requestsAccountId = signedInStorageAccount
         presenceAccountId = signedInStorageAccount
-        startAddressBookRefresh(refreshRequests, request.serverConfig.addressBookServer, token.contactsTicket, email, endpointGuid)
+        startAddressBookRefresh(
+            refreshRequests,
+            request.serverConfig.addressBookServer,
+            token.contactsTicket,
+            email,
+            endpointGuid,
+            signInAccount,
+            sessionToken,
+        )
         if (addressBook.failedBlockedLookup) refreshRequests.trySend(Unit)
         startHeartbeat()
         startContactTilePolling()
@@ -2199,19 +2215,23 @@ internal class LiveMsnp18Client(
     override suspend fun refreshGroupInvitations() = rosterMutationMutex.withLock {
         val owner = signedInEmail
         val endpoint = machineGuid
+        val account = signedInIdentity ?: currentAccountIdentity()
+        val sessionToken = currentSessionToken
         check(owner.isNotBlank() && addressBookTicket.isNotBlank()) { "Sign in to load group invitations." }
         val snapshot = fetchAddressBook(addressBookServer, addressBookTicket, owner)
         checkGroupSession(owner, endpoint)
-        updateGroupInvitations(snapshot.groupInvitations)
+        updateGroupInvitations(snapshot.groupInvitations, account, sessionToken)
     }
 
     override suspend fun respondToGroupInvitation(groupId: String, accept: Boolean): Unit = rosterMutationMutex.withLock {
         val owner = signedInEmail
         val endpoint = machineGuid
+        val account = signedInIdentity ?: currentAccountIdentity()
+        val sessionToken = currentSessionToken
         check(owner.isNotBlank() && addressBookTicket.isNotBlank()) { "Sign in before responding to a group invitation." }
         val snapshot = fetchAddressBook(addressBookServer, addressBookTicket, owner)
         checkGroupSession(owner, endpoint)
-        updateGroupInvitations(snapshot.groupInvitations)
+        updateGroupInvitations(snapshot.groupInvitations, account, sessionToken)
         val invitation = mutableGroupInvitations.value.firstOrNull { it.id == groupId }
             ?: error("This group invitation has already been handled or withdrawn.")
         respondAddressBookGroupInvitation(addressBookServer, addressBookTicket, invitation.id.substringBefore('@'), accept)
@@ -2453,30 +2473,73 @@ internal class LiveMsnp18Client(
         check(signedInEmail == owner && machineGuid == endpoint) { "This session ended while updating the group." }
     }
 
-    private fun updateGroupInvitations(invitations: List<GroupInvitation>) {
+    private fun currentAccountIdentity(): AccountIdentity? {
+        val email = signedInEmail
+        val serverConfig = activeServerConfig
+        return if (email.isNotBlank() && serverConfig != null) {
+            AccountIdentity.forServer(email, serverConfig, useMockServer = false)
+        } else null
+    }
+
+    private fun updateContactRequests(
+        requests: List<ContactRequest>,
+        account: AccountIdentity?,
+        sessionToken: Any?,
+    ) {
+        if (sessionToken == null || currentSessionToken !== sessionToken) return
+        mutableContactRequests.value = requests
+        if (account != null && currentSessionToken === sessionToken) {
+            mutableAuthoritativeContactRequests.value = AuthoritativeRequestSnapshot(
+                items = requests,
+                revision = authoritativeSnapshotSequence.incrementAndGet(),
+                account = account,
+                sessionToken = sessionToken,
+            )
+        }
+    }
+
+    private fun updateGroupInvitations(
+        invitations: List<GroupInvitation>,
+        account: AccountIdentity?,
+        sessionToken: Any?,
+    ) {
+        if (sessionToken == null || currentSessionToken !== sessionToken) return
         handledGroupInvitations.retainAll(invitations.map(GroupInvitation::id).toSet())
-        mutableGroupInvitations.value = invitations.filterNot { it.id in handledGroupInvitations }
+        val active = invitations.filterNot { it.id in handledGroupInvitations }
+        mutableGroupInvitations.value = active
+        if (account != null && currentSessionToken === sessionToken) {
+            mutableAuthoritativeGroupInvitations.value = AuthoritativeRequestSnapshot(
+                items = active,
+                revision = authoritativeSnapshotSequence.incrementAndGet(),
+                account = account,
+                sessionToken = sessionToken,
+            )
+        }
     }
 
     override suspend fun refreshContactRequests() = rosterMutationMutex.withLock {
         val owner = signedInEmail
         val endpoint = machineGuid
+        val account = signedInIdentity ?: currentAccountIdentity()
+        val sessionToken = currentSessionToken
         check(owner.isNotBlank() && addressBookTicket.isNotBlank()) { "Sign in to load contact requests." }
         val memberships = fetchMessengerMemberships(addressBookServer, addressBookTicket, owner)
         check(machineGuid == endpoint && signedInEmail == owner) { "This session ended while loading requests." }
-        mutableContactRequests.value = memberships.requests
+        updateContactRequests(memberships.requests, account, sessionToken)
     }
 
     override suspend fun refreshBlockedContacts() = rosterMutationMutex.withLock {
         val owner = signedInEmail
         val endpoint = machineGuid
+        val account = signedInIdentity ?: currentAccountIdentity()
+        val sessionToken = currentSessionToken
         check(owner.isNotBlank() && addressBookTicket.isNotBlank()) { "Sign in to load blocked contacts." }
         val memberships = fetchMessengerMemberships(addressBookServer, addressBookTicket, owner)
         check(machineGuid == endpoint && signedInEmail == owner) { "This session ended while loading blocked contacts." }
         mutableContacts.update { contacts ->
             mergeBlockedContactUpdate(contacts, memberships.blockedContacts).map { it.withGroupPresence(owner) }
         }
-        mutableContactRequests.value = memberships.requests
+        updateContactRequests(memberships.requests, account, sessionToken)
         mutableContacts.value.filter(Contact::isBlocked).forEach { contact ->
             closeSwitchboards(contact.id)
             typingJobs.remove(contact.id)?.cancel()
@@ -2489,6 +2552,8 @@ internal class LiveMsnp18Client(
     override suspend fun respondToContactRequest(requestId: String, accept: Boolean, block: Boolean): Unit = rosterMutationMutex.withLock {
         val owner = signedInEmail
         val endpoint = machineGuid
+        val account = signedInIdentity ?: currentAccountIdentity()
+        val sessionToken = currentSessionToken
         val host = addressBookServer
         val ticket = addressBookTicket
         check(owner.isNotBlank() && ticket.isNotBlank()) { "Sign in before responding to a contact request." }
@@ -2499,7 +2564,7 @@ internal class LiveMsnp18Client(
         // Another signed-in client may already have answered or the sender may have withdrawn it.
         val memberships = fetchMessengerMemberships(host, ticket, owner)
         checkSession()
-        mutableContactRequests.value = memberships.requests
+        updateContactRequests(memberships.requests, account, sessionToken)
         val request = memberships.requests.firstOrNull { it.id == requestId.lowercase() }
             ?: throw LiveMsnpException("This contact request has already been handled or withdrawn.")
         val email = request.id
@@ -2965,7 +3030,15 @@ internal class LiveMsnp18Client(
         }
     }
 
-    private fun startAddressBookRefresh(requests: Channel<Unit>, host: String, ticket: String, email: String, endpoint: String) {
+    private fun startAddressBookRefresh(
+        requests: Channel<Unit>,
+        host: String,
+        ticket: String,
+        email: String,
+        endpoint: String,
+        account: AccountIdentity,
+        sessionToken: Any,
+    ) {
         subscribedContacts = mutableContacts.value.associateBy(Contact::id)
         addressBookRefreshJob = scope.launch {
             for (request in requests) {
@@ -2977,7 +3050,7 @@ internal class LiveMsnp18Client(
                         rosterMutationMutex.withLock {
                             val currentAddressBookHost = addressBookServer.ifBlank { host }
                             var snapshot = fetchAddressBook(currentAddressBookHost, ticket, email)
-                            if (machineGuid != endpoint || signedInEmail != email) return@launch
+                            if (machineGuid != endpoint || signedInEmail != email || currentSessionToken !== sessionToken) return@launch
                             leftGroupIds.retainAll(snapshot.contacts.filter(Contact::isGroup).map(Contact::id).toSet())
                             snapshot = snapshot.copy(contacts = snapshot.contacts.filterNot { it.id in leftGroupIds })
                             snapshot.contacts.filter(Contact::isGroup).forEach { pendingRosterGroups.remove(it.id) }
@@ -3010,8 +3083,8 @@ internal class LiveMsnp18Client(
                                 },
                             )
                             mutableContacts.update { mergeAddressBookUpdate(it, snapshotWithOverlay, email) }
-                            if (!snapshot.failedBlockedLookup) mutableContactRequests.value = snapshot.contactRequests
-                            updateGroupInvitations(snapshot.groupInvitations)
+                            if (!snapshot.failedBlockedLookup) updateContactRequests(snapshot.contactRequests, account, sessionToken)
+                            updateGroupInvitations(snapshot.groupInvitations, account, sessionToken)
                             val refreshed = mutableContacts.value
                             val updatedIds = refreshed.map(Contact::id).toSet()
                             (previousIds - updatedIds).forEach { id ->
@@ -5030,6 +5103,8 @@ internal class LiveMsnp18Client(
         }
         restoringContactPresence = false
         initialPresenceSync = false
+        mutableAuthoritativeContactRequests.value = null
+        mutableAuthoritativeGroupInvitations.value = null
         if (!preserveRequests) {
             mutableContactRequests.value = emptyList()
             mutableGroupInvitations.value = emptyList()

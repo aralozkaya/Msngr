@@ -4,6 +4,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import org.aralozkaya.msngr.AccountIdentity
 import org.aralozkaya.msngr.MsnEmoticonRange
 import org.aralozkaya.msngr.NativeTextStyle
 import org.aralozkaya.msngr.UserProfileSnapshot
@@ -14,6 +15,15 @@ import org.aralozkaya.msngr.protocol.InkDrawing
 private val emptyAccountSessions = MutableStateFlow<List<AccountSession>>(emptyList()).asStateFlow()
 private val emptyContactRequests = MutableStateFlow<List<ContactRequest>>(emptyList()).asStateFlow()
 private val emptyGroupInvitations = MutableStateFlow<List<GroupInvitation>>(emptyList()).asStateFlow()
+private val emptyAuthoritativeContactRequests = MutableStateFlow<AuthoritativeRequestSnapshot<ContactRequest>?>(null).asStateFlow()
+private val emptyAuthoritativeGroupInvitations = MutableStateFlow<AuthoritativeRequestSnapshot<GroupInvitation>?>(null).asStateFlow()
+
+data class AuthoritativeRequestSnapshot<T>(
+    val items: List<T>,
+    val revision: Long,
+    internal val account: AccountIdentity? = null,
+    internal val sessionToken: Any? = null,
+)
 private val emptyCategories = MutableStateFlow<List<ContactCategory>>(emptyList()).asStateFlow()
 private val noPictureStorageIssue = MutableStateFlow<String?>(null).asStateFlow()
 private val emptyPhotoShares = MutableStateFlow<Map<String, PhotoShare>>(emptyMap()).asStateFlow()
@@ -36,6 +46,9 @@ interface MsnpClient {
     val sessions: StateFlow<List<AccountSession>> get() = emptyAccountSessions
     val contactRequests: StateFlow<List<ContactRequest>> get() = emptyContactRequests
     val groupInvitations: StateFlow<List<GroupInvitation>> get() = emptyGroupInvitations
+    val providesAuthoritativeRequestSnapshots: Boolean get() = false
+    val authoritativeContactRequests: StateFlow<AuthoritativeRequestSnapshot<ContactRequest>?> get() = emptyAuthoritativeContactRequests
+    val authoritativeGroupInvitations: StateFlow<AuthoritativeRequestSnapshot<GroupInvitation>?> get() = emptyAuthoritativeGroupInvitations
     val categories: StateFlow<List<ContactCategory>> get() = emptyCategories
 
     suspend fun createCategory(name: String, memberIds: List<String> = emptyList()): String =

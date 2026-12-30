@@ -90,13 +90,29 @@ class MessageRequestStore(
     }
 
     @Synchronized
-    fun remove(contactId: String) {
-        val account = selectedAccount ?: return
-        val key = findKey(mutableRequests.value, contactId) ?: return
+    fun remove(contactId: String): MessageRequest? {
+        val account = selectedAccount ?: return null
+        val key = findKey(mutableRequests.value, contactId) ?: return null
+        val removed = mutableRequests.value[key] ?: return null
         writeRequest(account, key, null)
         val updated = mutableRequests.value - key
         accounts[account] = updated
         mutableRequests.value = updated
+        return removed
+    }
+
+    @Synchronized
+    fun restore(request: MessageRequest): Boolean {
+        val account = selectedAccount ?: return false
+        val key = request.id
+        if (key.isEmpty()) return false
+        val current = mutableRequests.value
+        if (key in current) return false
+        writeRequest(account, key, request)
+        val updated = current + (key to request)
+        accounts[account] = updated
+        mutableRequests.value = updated
+        return true
     }
 
     @Synchronized

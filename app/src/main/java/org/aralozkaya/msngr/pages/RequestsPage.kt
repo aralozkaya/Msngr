@@ -21,6 +21,7 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.GroupAdd
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material3.AlertDialogDefaults
@@ -31,6 +32,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -95,6 +97,9 @@ internal fun RequestsPage(
     onOpenMessageRequest: (String) -> Unit = {},
     invitationSettings: ContactInvitationSettings = ContactInvitationSettings(),
     onSaveDeclineDefaults: (Boolean) -> Unit = {},
+    onDismissContactRequest: (ContactRequest) -> Unit = {},
+    onDismissGroupInvitation: (GroupInvitation) -> Unit = {},
+    onDismissMessageRequest: (MessageRequest) -> Unit = {},
 ) {
     var decisionId by rememberSaveable { mutableStateOf<String?>(null) }
     var busyContactResponse by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
@@ -157,6 +162,18 @@ internal fun RequestsPage(
                                 Text(it.messengerPlusPlainText(), style = MaterialTheme.typography.titleMedium)
                             }
                             Text(request.email, style = MaterialTheme.typography.bodyLarge)
+                        },
+                        trailingAction = {
+                            IconButton(
+                                onClick = { onDismissContactRequest(request) },
+                                enabled = busyContactResponse?.first != request.id,
+                                modifier = Modifier.testTag("dismiss-request-${request.id}"),
+                            ) {
+                                Icon(
+                                    Icons.Default.Close,
+                                    contentDescription = stringResource(R.string.contact_request_dismiss),
+                                )
+                            }
                         }) {
                         Text(stringResource(R.string.contact_request_message_you_singular))
                         request.message?.takeIf(String::isNotBlank)?.let {
@@ -230,6 +247,18 @@ internal fun RequestsPage(
                                 ?: invitation.inviterEmail?.takeIf(String::isNotBlank)
                                 ?: stringResource(R.string.group_invitation_unknown_inviter)
                             Text(inviter, style = MaterialTheme.typography.bodyLarge)
+                        },
+                        trailingAction = {
+                            IconButton(
+                                onClick = { onDismissGroupInvitation(invitation) },
+                                enabled = busyGroupResponse?.first != invitation.id,
+                                modifier = Modifier.testTag("dismiss-group-${invitation.id}"),
+                            ) {
+                                Icon(
+                                    Icons.Default.Close,
+                                    contentDescription = stringResource(R.string.group_invitation_dismiss),
+                                )
+                            }
                         }) {
                         Text(stringResource(R.string.group_invitation_message_you_singular))
                         invitation.message?.takeIf(String::isNotBlank)?.let {
@@ -293,6 +322,7 @@ internal fun RequestsPage(
                     MessageRequestCard(
                         request = request,
                         onClick = { onOpenMessageRequest(request.conversationId) },
+                        onDismiss = { onDismissMessageRequest(request) },
                         modifier = Modifier.animateItem().testTag("message-request-${request.id}"),
                     )
                 }
@@ -324,6 +354,7 @@ private fun RequestSectionHeading(title: String, count: Int) {
 @Composable
 private fun RequestCard(modifier: Modifier, icon: ImageVector,
                         heading: @Composable ColumnScope.() -> Unit,
+                        trailingAction: (@Composable () -> Unit)? = null,
                         content: @Composable ColumnScope.() -> Unit) {
     Card(modifier.fillMaxWidth()) {
         Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -336,6 +367,7 @@ private fun RequestCard(modifier: Modifier, icon: ImageVector,
                     }
                 }
                 Column(Modifier.weight(1f), content = heading)
+                trailingAction?.invoke()
             }
             content()
         }
@@ -346,6 +378,7 @@ private fun RequestCard(modifier: Modifier, icon: ImageVector,
 private fun MessageRequestCard(
     request: MessageRequest,
     onClick: () -> Unit,
+    onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val resources = LocalResources.current
@@ -391,6 +424,15 @@ private fun MessageRequestCard(
                 Badge(modifier = Modifier.testTag("message-request-unread-${request.id}")) {
                     Text(request.unreadCount.toString())
                 }
+            }
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier.testTag("dismiss-message-request-${request.id}"),
+            ) {
+                Icon(
+                    Icons.Default.Close,
+                    contentDescription = stringResource(R.string.message_request_dismiss),
+                )
             }
         }
     }

@@ -5,6 +5,7 @@ import android.content.Context
 import org.aralozkaya.msngr.data.ConversationDraftStore
 import org.aralozkaya.msngr.data.ConversationHistoryStore
 import org.aralozkaya.msngr.data.ConversationStyleStore
+import org.aralozkaya.msngr.data.DismissedRequestStore
 import org.aralozkaya.msngr.data.FileContactDisplayPictureCache
 import org.aralozkaya.msngr.data.FileConversationHistoryStore
 import org.aralozkaya.msngr.data.InMemoryConversationHistoryStore
@@ -15,6 +16,7 @@ import org.aralozkaya.msngr.data.MockMsnp18Client
 import org.aralozkaya.msngr.data.MsnpClient
 import org.aralozkaya.msngr.data.persistentConversationDraftStore
 import org.aralozkaya.msngr.data.persistentConversationStyleStore
+import org.aralozkaya.msngr.data.persistentDismissedRequestStore
 import org.aralozkaya.msngr.data.persistentMessageRequestStore
 import org.aralozkaya.msngr.notifications.AppVisibilityTracker
 import org.aralozkaya.msngr.notifications.BackgroundConnectionController
@@ -49,6 +51,7 @@ class MsngrApplication : Application() {
     }
     internal val displayPictureSync by lazy { DisplayPictureSync(this) }
     internal val nowPlayingController by lazy { NowPlayingController(this) }
+    internal val dismissedRequestStore by lazy { persistentDismissedRequestStore(this) }
     val updateManager by lazy { org.aralozkaya.msngr.updates.UpdateManager(this) }
     internal val visibilityTracker: AppVisibilityTracker = AppVisibilityTracker { isForeground ->
         if (isForeground) {
@@ -113,6 +116,7 @@ class MsngrApplication : Application() {
             conversationDraftStore = persistentConversationDraftStore(this),
             conversationStyleStore = persistentConversationStyleStore(this),
             messageRequestStore = persistentMessageRequestStore(this),
+            dismissedRequestStore = dismissedRequestStore,
             onConversationRead = { contactId ->
                 notificationManager.dismissConversation(contactId)
                 inAppNotifications.dismissConversation(contactId)
@@ -171,6 +175,7 @@ class AppContainer(
     private val signOutOtherSessionsOnSignIn: (AccountIdentity) -> Boolean = { false },
     private val conversationStyleStore: ConversationStyleStore = ConversationStyleStore(),
     private val messageRequestStore: MessageRequestStore = MessageRequestStore(),
+    private val dismissedRequestStore: DismissedRequestStore = DismissedRequestStore(),
     private val onOwnPresenceChanged: (AccountIdentity, org.aralozkaya.msngr.enums.Presence) -> Unit = { _, _ -> },
     private val onReconnected: suspend (MessengerRepository, AccountIdentity, UserProfileSnapshot) -> Unit = { _, _, _ -> },
 ) {
@@ -190,6 +195,7 @@ class AppContainer(
             draftStore = conversationDraftStore,
             styleStore = conversationStyleStore,
             messageRequestStore = messageRequestStore,
+            dismissedRequestStore = dismissedRequestStore,
             messengerPlusEnabled = messengerPlusEnabled,
             onConversationRead = onConversationRead,
             useMockServer = useMockServer,

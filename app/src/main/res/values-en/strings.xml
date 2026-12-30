@@ -170,6 +170,13 @@
     <string name="message_requests_title_plural">Message requests</string>
     <!-- Note: "you/your" is singular (single person; polite "siz" in UI, "sen" in casual chat/games) -->
     <string name="message_request_fallback_preview_you_singular">Sent you a message.</string>
+    <string name="request_dismiss_undo">Undo</string>
+    <string name="contact_request_dismiss">Dismiss contact request</string>
+    <string name="group_invitation_dismiss">Dismiss group invitation</string>
+    <string name="message_request_dismiss">Dismiss message request</string>
+    <string name="contact_request_dismissed">Contact request dismissed</string>
+    <string name="group_invitation_dismissed">Group invitation dismissed</string>
+    <string name="message_request_dismissed">Message request dismissed</string>
 
     <!-- Notifications and connection service -->
     <!-- Note: plural text variant (identical to singular in Turkish after a number) -->
